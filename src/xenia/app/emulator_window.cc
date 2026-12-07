@@ -5568,7 +5568,6 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
 
                     int installed = 0;
                     int failed = 0;
-                    std::vector<std::string> installed_tu_names;
                     for (const auto& file : files) {
                       try {
                         auto abs_path = std::filesystem::absolute(file);
@@ -5578,11 +5577,6 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                                 abs_path, install_entry);
                         if (result == X_STATUS_SUCCESS) {
                           ++installed;
-                          installed_tu_names.push_back(
-                              std::filesystem::path(
-                                  install_entry.data_installation_path_)
-                                  .filename()
-                                  .string());
                           std::error_code remove_ec;
                           std::filesystem::remove(abs_path, remove_ec);
                         } else {
@@ -5593,66 +5587,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                       }
                     }
 
-                    if (!installed_tu_names.empty()) {
-                      const auto content_root =
-                          emulator_window_.emulator_->content_root();
-                      const auto installed_tu_root = content_root /
-                                                     "0000000000000000" /
-                                                     title_id / "000B0000";
-                      const auto installed_tu_headers_root = content_root /
-                                                             "0000000000000000" /
-                                                             title_id /
-                                                             "Headers" /
-                                                             "000B0000";
-
-                      auto keep_installed_tu =
-                          [&](const std::filesystem::path& path) {
-                            const auto name = path.filename().string();
-                            return std::find(installed_tu_names.begin(),
-                                             installed_tu_names.end(),
-                                             name) != installed_tu_names.end();
-                          };
-                      auto keep_installed_tu_header =
-                          [&](const std::filesystem::path& path) {
-                            const auto name = path.filename().string();
-                            return std::find_if(
-                                       installed_tu_names.begin(),
-                                       installed_tu_names.end(),
-                                       [&](const std::string& installed_name) {
-                                         return name == installed_name +
-                                                            ".header";
-                                       }) != installed_tu_names.end();
-                          };
-
-                      std::error_code cleanup_ec;
-                      if (std::filesystem::exists(installed_tu_root)) {
-                        for (const auto& entry : std::filesystem::directory_iterator(
-                                 installed_tu_root)) {
-                          if (keep_installed_tu(entry.path())) {
-                            continue;
-                          }
-                          std::filesystem::remove_all(entry.path(), cleanup_ec);
-                        }
-                      }
-                      if (!cleanup_ec &&
-                          std::filesystem::exists(installed_tu_headers_root)) {
-                        for (const auto& entry : std::filesystem::directory_iterator(
-                                 installed_tu_headers_root)) {
-                          if (keep_installed_tu_header(entry.path())) {
-                            continue;
-                          }
-                          std::filesystem::remove(entry.path(), cleanup_ec);
-                        }
-                      }
-                      if (cleanup_ec) {
-                        action_status_ = fmt::format(
-                            "Installed new title update for {}, but failed to clean up older title updates.",
-                            title_id);
-                        action_popup_mode_ = ActionPopupMode::kInfo;
-                        show_action_status_ = true;
-                        return;
-                      }
-                    }
+                    // Preserve installed updates; do not delete other packages here.
 
                     if (failed > 0) {
                       action_status_ = fmt::format(
