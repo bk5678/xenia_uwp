@@ -12,6 +12,8 @@
 
 #include <memory>
 #include <string>
+#include <mutex>
+#include <unordered_map>
 
 #include "xenia/base/mapped_memory.h"
 #include "xenia/vfs/device.h"
@@ -57,6 +59,8 @@ class DiscZarchiveDevice : public Device {
   std::filesystem::path host_path_;
   std::unique_ptr<Entry> root_entry_;
   std::unique_ptr<ZArchiveReader> reader_;
+  std::mutex resolved_path_mutex_;
+  std::unordered_map<std::string, Entry*> resolved_path_cache_;
 };
 
 }  // namespace vfs

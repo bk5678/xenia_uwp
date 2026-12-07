@@ -61,12 +61,30 @@ Entry* DiscZarchiveDevice::ResolvePath(const std::string_view path) {
     return nullptr;
   }
 
-  const ZArchiveNodeHandle handle = reader_->LookUp(path);
-  if (handle == ZARCHIVE_INVALID_NODE) {
-    return nullptr;
+  // The archive and its entry tree are read-only for this device's lifetime.
+  // Preserve exact path semantics, including failed lookups, while avoiding
+  // repeated archive and tree walks for frequently accessed game assets.
+  const std::string key(path);
+  {
+    std::lock_guard<std::mutex> lock(resolved_path_mutex_);
+    auto found = resolved_path_cache_.find(key);
+    if (found != resolved_path_cache_.end()) {
+      return found->second;
+    }
   }
 
-  return root_entry_->ResolvePath(path);
+  Entry* result = nullptr;
+  if (reader_->LookUp(path) != ZARCHIVE_INVALID_NODE) {
+    result = root_entry_->ResolvePath(path);
+  }
+  {
+    std::lock_guard<std::mutex> lock(resolved_path_mutex_);
+    // Bound memory use on consoles even when a game probes many paths.
+    if (resolved_path_cache_.size() < 8192) {
+      resolved_path_cache_.emplace(key, result);
+    }
+  }
+  return result;
 }
 
 bool DiscZarchiveDevice::ReadAllEntries(const std::string& path,
