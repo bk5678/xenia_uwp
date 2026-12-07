@@ -1351,11 +1351,19 @@ void ImGuiDrawer::UpdateGamepads() {
   }
 
   uint8_t controller_to_poke = XUserIndexNone;
-  hid::X_INPUT_STATE gamepad_state;
+  hid::X_INPUT_STATE gamepad_state{};
   for (uint8_t i = 0; i < XUserMaxUserCount; i++) {
-    if (input_system_->GetState(i, 1, &gamepad_state) == X_ERROR_SUCCESS) {
-      if (gamepad_state.gamepad.buttons != 0) {
+    hid::X_INPUT_STATE candidate{};
+    if (input_system_->GetState(i, 1, &candidate) == X_ERROR_SUCCESS) {
+      // Keep an idle connected controller so stick-only input is reported,
+      // and send release events rather than clearing all ImGui input keys.
+      if (controller_to_poke == XUserIndexNone) {
         controller_to_poke = i;
+        gamepad_state = candidate;
+      }
+      if (candidate.gamepad.buttons != 0) {
+        controller_to_poke = i;
+        gamepad_state = candidate;
         break;
       }
     }
