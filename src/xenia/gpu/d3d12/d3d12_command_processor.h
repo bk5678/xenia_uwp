@@ -36,6 +36,7 @@
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/gpu/d3d12/guest_swap_window.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/ui/d3d12/d3d12_descriptor_heap_pool.h"
 #include "xenia/ui/d3d12/d3d12_gpu_completion_timeline.h"
@@ -419,6 +420,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   // Rechecks submission number and reclaims per-submission resources. Pass 0 as
   // the submission to await to simply check status, or pass
   // GetCurrentSubmission() to wait for all queue operations to be completed.
+  void AwaitSubmissionForReport(uint64_t submission, GuestWaitCounter& counter);
   void CheckSubmissionCompletion(uint64_t await_submission);
   // If is_guest_command is true, a new full frame - with full cleanup of
   // resources and, if needed, starting capturing - is opened if pending (as
@@ -571,6 +573,10 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool frame_open_ = false;
   // Guest frame index, since some transient resources can be reused across
   // submissions. Values updated in the beginning of a frame.
+  uint64_t waw_session_ = 0;
+  GuestSwapWindow waw_window_;
+  bool waw_reporting_ = false;
+
   uint64_t frame_current_ = 1;
   uint64_t frame_completed_ = 0;
   // Submission indices of frames that have already been submitted.

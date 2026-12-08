@@ -45,6 +45,14 @@ class GraphicsSystem {
 
   virtual std::string name() const = 0;
 
+  // Low bits are immutable WaW options for this launch. All other bits identify
+  // the session, including repeat launches of the same title.
+  static constexpr uint64_t kWawFastFrameLoop = 1;
+  static constexpr uint64_t kWawFrameReport = 2;
+  uint64_t title_session() const {
+    return title_session_.load(std::memory_order_relaxed);
+  }
+
   Memory* memory() const { return memory_; }
   cpu::Processor* processor() const { return processor_; }
   kernel::KernelState* kernel_state() const { return kernel_state_; }
@@ -123,6 +131,7 @@ class GraphicsSystem {
   uint32_t interrupt_callback_ = 0;
   uint32_t interrupt_callback_data_ = 0;
 
+  std::atomic<uint64_t> title_session_{0};
   std::atomic<bool> frame_limiter_worker_running_;
   kernel::object_ref<kernel::XHostThread> frame_limiter_worker_thread_;
 

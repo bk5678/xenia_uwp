@@ -49,6 +49,13 @@ DEFINE_bool(
     "has no effect unless store_shaders is also enabled.",
     "GPU.Debug");
 
+DEFINE_bool(waw_fast_frame_loop, true,
+            "Reuse the display height between World at War vblank interrupts. "
+            "Disable to compare with the original frame loop.", "Video");
+DEFINE_bool(waw_frame_report, true,
+            "Summarize World at War guest swap intervals and D3D12 waits.",
+            "Video");
+
 namespace xe {
 namespace gpu {
 
@@ -148,16 +155,30 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
             constexpr double duration_scalar = 1.0;
 #endif
 
+            uint32_t cached_height = 0;
+            bool refresh_height = true;
+            bool cache_for_title = false;
             while (frame_limiter_worker_running_) {
               // If there is no title running then there is no need for guest
               // frame limiter thread.
               if (!kernel_state_->is_title_open()) {
+                refresh_height = true;
                 xe::threading::Sleep(std::chrono::milliseconds(100));
                 continue;
               }
 
-              register_file()->values[XE_GPU_REG_D1MODE_V_COUNTER] +=
-                  GetResolution().second;
+              // Polling the deadline may run many times per vblank. GetResolution
+              // normally performs two XConfig field lookups and takes its mutex.
+              // Sample on the first poll of each interval; keep all counter
+              // increments, guest-clock checks, interrupts and sleeps in place.
+              if (refresh_height) {
+                cache_for_title = (title_session() & kWawFastFrameLoop) != 0;
+              }
+              if (refresh_height || !cache_for_title) {
+                cached_height = GetResolution().second;
+                refresh_height = false;
+              }
+              register_file()->values[XE_GPU_REG_D1MODE_V_COUNTER] += cached_height;
 
 #if XE_PLATFORM_WIN32
               if (cvars::vsync) {
@@ -171,6 +192,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                   last_frame_time = current_time;
 
                   MarkVblank();
+                  refresh_height = true;
                   const uint64_t estimated_nanoseconds = static_cast<uint64_t>(
                       (vsync_duration_d * 1000000.0) *
                       duration_scalar);  // 1000 microseconds = 1 ms
@@ -181,6 +203,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
 
               if (!cvars::vsync) {
                 MarkVblank();
+                refresh_height = true;
                 if (normalized_framerate_limit > 0) {
                   // framerate_limit is over 0, vsync disabled
                   //  - No VSYNC + limited frames defined by user
@@ -197,6 +220,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
 #if XE_PLATFORM_LINUX
               // Linux: Use simplified timing logic to avoid oversleeping
               MarkVblank();
+              refresh_height = true;
 
               if (cvars::vsync || normalized_framerate_limit > 0) {
                 uint64_t sleep_duration_ns =
@@ -372,6 +396,16 @@ void GraphicsSystem::ClearCaches() {
 void GraphicsSystem::InitializeShaderStorage(
     const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
     std::function<void()> completion_callback) {
+  // CompleteLaunch runs on the UI thread, after per-title config is loaded.
+  // Publish all options in one word before starting the title. The command
+  // processor and vblank thread never read the UI's mutable option variables.
+  constexpr uint64_t kOptionMask = kWawFastFrameLoop | kWawFrameReport;
+  uint64_t session = (title_session() | kOptionMask) + 1;
+  if (title_id == 0x4156081C) {
+    if (cvars::waw_fast_frame_loop) session |= kWawFastFrameLoop;
+    if (cvars::waw_frame_report) session |= kWawFrameReport;
+  }
+  title_session_.store(session, std::memory_order_relaxed);
   if (!cvars::store_shaders) {
     if (completion_callback) {
       completion_callback();

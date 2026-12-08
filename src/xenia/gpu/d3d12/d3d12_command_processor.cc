@@ -8,6 +8,8 @@
  */
 
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
+
+#include <chrono>
 #include <cstring>
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
@@ -2242,6 +2244,38 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
 
+  const uint64_t session = graphics_system_->title_session();
+  if (session != waw_session_) {
+    waw_session_ = session;
+    waw_window_ = {};
+    waw_reporting_ = (session & GraphicsSystem::kWawFrameReport) != 0;
+  }
+  if (waw_reporting_) {
+    const double now = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (waw_window_.AddSwap(now)) {
+      auto& sorted = waw_window_.intervals_ms;
+      std::sort(sorted.begin(), sorted.end());
+      double total = 0.0;
+      for (double interval : sorted) total += interval;
+      const bool optimized = (session & GraphicsSystem::kWawFastFrameLoop) != 0;
+      XELOGI("WAW_FRAME fast={} n={} swap_fps={:.2f} p50_ms={:.2f} "
+             "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
+             "pending_pipeline_draws={} submission_fence_wait_ms={:.2f} "
+             "submission_fence_waits={} query_pool_wait_ms={:.2f} "
+             "query_pool_waits={} query_resolve_wait_ms={:.2f} "
+             "query_resolve_waits={}",
+             optimized, sorted.size(), sorted.size() * 1000.0 /
+             std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
+             sorted[113], sorted.back(), waw_window_.draws,
+             waw_window_.pending_pipeline_draws,
+             waw_window_.submission_wait.milliseconds, waw_window_.submission_wait.calls,
+             waw_window_.query_pool_wait.milliseconds, waw_window_.query_pool_wait.calls,
+             waw_window_.query_resolve_wait.milliseconds, waw_window_.query_resolve_wait.calls);
+      waw_window_.StartNext();
+    }
+  }
+
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
     return;
@@ -2614,6 +2648,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
+  if (waw_reporting_) ++waw_window_.draws;
   ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
@@ -2764,6 +2799,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
 
   if (cvars::async_shader_compilation) {
     if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+      if (waw_reporting_) ++waw_window_.pending_pipeline_draws;
       XELOGGPU(
           "Skipping draw - pipeline not ready: VS {:016X} mod {:016X}, PS "
           "{:016X} mod {:016X}",
@@ -3523,6 +3559,16 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   return true;
 }
 
+void D3D12CommandProcessor::AwaitSubmissionForReport(
+    uint64_t submission, GuestWaitCounter& counter) {
+  if (!waw_reporting_) {
+    completion_timeline_->AwaitSubmissionAndUpdateCompleted(submission);
+    return;
+  }
+  completion_timeline_->AwaitSubmissionAndUpdateCompleted(
+      submission, [&counter](auto wait) { counter.Measure(wait); });
+}
+
 void D3D12CommandProcessor::CheckSubmissionCompletion(
     uint64_t await_submission) {
   if (await_submission >= GetCurrentSubmission()) {
@@ -3551,7 +3597,7 @@ void D3D12CommandProcessor::CheckSubmissionCompletion(
     await_submission = GetCurrentSubmission() - 1;
   }
 
-  completion_timeline_->AwaitSubmissionAndUpdateCompleted(await_submission);
+  AwaitSubmissionForReport(await_submission, waw_window_.submission_wait);
 
   const uint64_t completed_submission = GetCompletedSubmission();
 
@@ -5758,7 +5804,7 @@ CommandProcessor::QueryOpenResult D3D12CommandProcessor::OpenZPDQuery(
         return QueryOpenResult::kDeferred;
       }
 
-      completion_timeline_->AwaitSubmissionAndUpdateCompleted(wait_for);
+      AwaitSubmissionForReport(wait_for, waw_window_.query_pool_wait);
       waited_for_submission = true;
       PumpQueryResolves();
       is_pool_exhausted = !zpd_host_query_pool_->has_free_indices();
@@ -5908,8 +5954,7 @@ bool D3D12CommandProcessor::AwaitQueryResolve(ReportHandle report_handle,
   }
 
   if (wait_for_submission > GetCompletedSubmission()) {
-    completion_timeline_->AwaitSubmissionAndUpdateCompleted(
-        wait_for_submission);
+    AwaitSubmissionForReport(wait_for_submission, waw_window_.query_resolve_wait);
   }
 
   PumpQueryResolves();

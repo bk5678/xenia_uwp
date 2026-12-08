@@ -7282,7 +7282,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           if (ImGui::Checkbox(FrontendText("Allow Variable Refresh Rate/Tearing"),
                               c_allow_vrr_tearing->current_value())) {
             c_allow_vrr_tearing->OverrideConfigValue(
-                !(*c_allow_vrr_tearing->current_value()));
+                *c_allow_vrr_tearing->current_value());
             config::SaveConfig();
           }
 
@@ -7295,7 +7295,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           if (ImGui::Checkbox(FrontendText("Clear Memory Page State"),
                               c_clear_memory_page->current_value())) {
             c_clear_memory_page->OverrideConfigValue(
-                !(*c_clear_memory_page->current_value()));
+                *c_clear_memory_page->current_value());
             config::SaveConfig();
           }
 
@@ -7343,7 +7343,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           if (ImGui::Checkbox(FrontendText("Enable D3D12 Bindless"),
                               c_d3d12_bindless->current_value())) {
             c_d3d12_bindless->OverrideConfigValue(
-                !(*c_d3d12_bindless->current_value()));
+                *c_d3d12_bindless->current_value());
             config::SaveConfig();
           }
 
@@ -7359,7 +7359,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                               c_d3d12_submit_on_primary_buffer_end
                                   ->current_value())) {
             c_d3d12_submit_on_primary_buffer_end->OverrideConfigValue(
-                !(*c_d3d12_submit_on_primary_buffer_end->current_value()));
+                *c_d3d12_submit_on_primary_buffer_end->current_value());
             config::SaveConfig();
           }
 
@@ -7375,7 +7375,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                   FrontendText("Enable D3D12 Tiled Shared Memory (On Xbox keep\\nOFF otherwise games will crash)"),
                   c_d3d12_enable_tiled_shared_memory->current_value())) {
             c_d3d12_enable_tiled_shared_memory->OverrideConfigValue(
-                !(*c_d3d12_enable_tiled_shared_memory->current_value()));
+                *c_d3d12_enable_tiled_shared_memory->current_value());
             config::SaveConfig();
           }
 
@@ -7561,7 +7561,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           if (ImGui::Checkbox(FrontendText("Letterbox Presentation"),
                               c_present_letterbox->current_value())) {
             c_present_letterbox->OverrideConfigValue(
-                !(*c_present_letterbox->current_value()));
+                *c_present_letterbox->current_value());
             config::SaveConfig();
           }
 
@@ -7601,7 +7601,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           if (ImGui::Checkbox(FrontendText("Use Presentation Render-Pass Clear"),
                               c_present_render_pass_clear->current_value())) {
             c_present_render_pass_clear->OverrideConfigValue(
-                !(*c_present_render_pass_clear->current_value()));
+                *c_present_render_pass_clear->current_value());
             config::SaveConfig();
           }
 
@@ -7617,7 +7617,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                               c_host_present_from_non_ui_thread
                                   ->current_value())) {
             c_host_present_from_non_ui_thread->OverrideConfigValue(
-                !(*c_host_present_from_non_ui_thread->current_value()));
+                *c_host_present_from_non_ui_thread->current_value());
             config::SaveConfig();
           }
 
@@ -7629,7 +7629,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
               cvar::ConfigVars->find("postprocess_dither")->second);
           if (ImGui::Checkbox(FrontendText("Postprocess Dither"),
                               c_post_dither->current_value())) {
-            c_post_dither->OverrideConfigValue(!(*c_post_dither->current_value()));
+            c_post_dither->OverrideConfigValue(*c_post_dither->current_value());
             config::SaveConfig();
           }
 
@@ -7705,7 +7705,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                     FrontendText("Disable Context Promotion"),
                     c_disable_context_promotion->current_value())) {
               c_disable_context_promotion->OverrideConfigValue(
-                  !(*c_disable_context_promotion->current_value()));
+                  *c_disable_context_promotion->current_value());
               config::SaveConfig();
             }
 
@@ -7726,7 +7726,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                     FrontendText("Allow Invalid Upload Range"),
                     c_allow_invalid_upload_range->current_value())) {
               c_allow_invalid_upload_range->OverrideConfigValue(
-                  !(*c_allow_invalid_upload_range->current_value()));
+                  *c_allow_invalid_upload_range->current_value());
               config::SaveConfig();
             }
 
@@ -7746,7 +7746,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
             if (ImGui::Checkbox(FrontendText("Allow Invalid Fetch Constants"),
                                 c_allow_invalid->current_value())) {
               c_allow_invalid->OverrideConfigValue(
-                  !(*c_allow_invalid->current_value()));
+                  *c_allow_invalid->current_value());
               config::SaveConfig();
             }
 
@@ -7760,7 +7760,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
             if (ImGui::Checkbox(FrontendText("DXBC Switch"),
                                 c_dxbc_switch->current_value())) {
               c_dxbc_switch->OverrideConfigValue(
-                  !(*c_dxbc_switch->current_value()));
+                  *c_dxbc_switch->current_value());
               config::SaveConfig();
             }
 
@@ -7772,7 +7772,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           auto c2xmsaa = FindConfigVar<bool>("native_2x_msaa");
           if (c2xmsaa) {
             if (ImGui::Checkbox(FrontendText("Native 2X MSAA"), c2xmsaa->current_value())) {
-              c2xmsaa->OverrideConfigValue(!(*c2xmsaa->current_value()));
+              c2xmsaa->OverrideConfigValue(*c2xmsaa->current_value());
               config::SaveConfig();
             }
 
@@ -7784,7 +7784,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           auto c_vsync = FindConfigVar<bool>("vsync");
           if (c_vsync) {
             if (ImGui::Checkbox(FrontendText("V-Sync"), c_vsync->current_value())) {
-              c_vsync->OverrideConfigValue(!(*c_vsync->current_value()));
+              c_vsync->OverrideConfigValue(*c_vsync->current_value());
               config::SaveConfig();
             }
 
@@ -7816,8 +7816,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                                 c_draw_resolution_scaled_texture_offsets
                                     ->current_value())) {
               c_draw_resolution_scaled_texture_offsets->OverrideConfigValue(
-                  !c_draw_resolution_scaled_texture_offsets
-                       ->GetTypedConfigValue());
+                  *c_draw_resolution_scaled_texture_offsets->current_value());
               config::SaveConfig();
             }
 
@@ -7870,7 +7869,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
           if (c_gamma_rt) {
             if (ImGui::Checkbox(FrontendText("Gamma Render Target As sRGB"),
                                 c_gamma_rt->current_value())) {
-              c_gamma_rt->OverrideConfigValue(!(*c_gamma_rt->current_value()));
+              c_gamma_rt->OverrideConfigValue(*c_gamma_rt->current_value());
               config::SaveConfig();
             }
 
@@ -7914,7 +7913,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
             if (ImGui::Checkbox(FrontendText("Use Fuzzy Alpha Epsilon"),
                                 c_fuzzy_alpha->current_value())) {
               c_fuzzy_alpha->OverrideConfigValue(
-                  !(*c_fuzzy_alpha->current_value()));
+                  *c_fuzzy_alpha->current_value());
               config::SaveConfig();
             }
 
@@ -7930,7 +7929,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                     FrontendText("Native Stencil Value Output"),
                     c_native_stencil_value_output->current_value())) {
               c_native_stencil_value_output->OverrideConfigValue(
-                  !(*c_native_stencil_value_output->current_value()));
+                  *c_native_stencil_value_output->current_value());
               config::SaveConfig();
             }
 
@@ -7946,7 +7945,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                                 c_snorm16_render_target_full_range
                                     ->current_value())) {
               c_snorm16_render_target_full_range->OverrideConfigValue(
-                  !(*c_snorm16_render_target_full_range->current_value()));
+                  *c_snorm16_render_target_full_range->current_value());
               config::SaveConfig();
             }
 
@@ -7962,7 +7961,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
                                 c_mrt_edram_used_range_clamp_to_min
                                     ->current_value())) {
               c_mrt_edram_used_range_clamp_to_min->OverrideConfigValue(
-                  !(*c_mrt_edram_used_range_clamp_to_min->current_value()));
+                  *c_mrt_edram_used_range_clamp_to_min->current_value());
               config::SaveConfig();
             }
 
@@ -7976,7 +7975,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
             if (ImGui::Checkbox(FrontendText("Store Shaders"),
                                 c_store_shaders->current_value())) {
               c_store_shaders->OverrideConfigValue(
-                  !(*c_store_shaders->current_value()));
+                  *c_store_shaders->current_value());
               config::SaveConfig();
             }
 
@@ -7991,7 +7990,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
             if (ImGui::Checkbox(FrontendText("Preload Shader Cache"),
                                 c_preload_shader_cache->current_value())) {
               c_preload_shader_cache->OverrideConfigValue(
-                  !(*c_preload_shader_cache->current_value()));
+                  *c_preload_shader_cache->current_value());
               config::SaveConfig();
             }
 
@@ -9213,26 +9212,36 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
               "These options may reduce performance or break graphics. Restart the game after changes."));
           ImGui::Separator();
 
+          const bool title_open = emulator_window_.emulator()->is_title_open();
+          if (title_open) {
+            ImGui::TextDisabled("%s", FrontendText(
+                "Close the game to change the World at War timing options."));
+          }
           struct ExperimentalToggle {
             const char* key;
             const char* label;
+            bool applies_at_launch = false;
           };
           static constexpr ExperimentalToggle kToggles[] = {
               {"async_shader_compilation", "Asynchronous shaders"},
               {"d3d12_bindless", "D3D12 bindless resources"},
               {"d3d12_submit_on_primary_buffer_end", "Early D3D12 submission"},
-              {"d3d12_clear_memory_page_state", "D3D12 page state tracking"},
+              {"clear_memory_page_state", "D3D12 page state tracking"},
+              {"waw_fast_frame_loop", "World at War frame-loop optimization", true},
+              {"waw_frame_report", "World at War timing report", true},
           };
           for (const auto& option : kToggles) {
             auto* value = FindConfigVar<bool>(option.key);
             if (!value) continue;
             const std::string label =
                 fmt::format("{}##{}", FrontendText(option.label), option.key);
+            ImGui::BeginDisabled(title_open && option.applies_at_launch);
             if (ImGui::Checkbox(label.c_str(), value->current_value())) {
-              value->OverrideConfigValue(!(*value->current_value()));
+              value->OverrideConfigValue(*value->current_value());
               config::SaveConfig();
             }
             if (ImGui::IsItemFocused()) tooltip = value->description();
+            ImGui::EndDisabled();
           }
           ImGui::Spacing();
           if (ImGui::Button(FrontendText(
@@ -9249,8 +9258,11 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
             // Restore the original upstream defaults, not a guessed
             // high-performance preset that could destabilize the Xbox.
             for (const auto& option : kToggles) {
-              if (auto* value = FindConfigVar<bool>(option.key))
-                value->OverrideConfigValue(true);
+              if (title_open && option.applies_at_launch) continue;
+              if (auto* value = FindConfigVar<bool>(option.key)) {
+                static_cast<cvar::IConfigVar*>(value)->ResetConfigValueToDefault();
+                value->OverrideConfigValue(value->GetTypedConfigValue());
+              }
             }
             config::SaveConfig();
           }
