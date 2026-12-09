@@ -51,6 +51,10 @@ DEFINE_bool(
     "has no effect unless store_shaders is also enabled.",
     "GPU.Debug");
 
+DEFINE_bool(waw_frame_report, false,
+            "Summarize World at War guest swap intervals and D3D12 waits.",
+            "Video");
+
 namespace xe {
 namespace gpu {
 
@@ -385,6 +389,9 @@ void GraphicsSystem::ClearCaches() {
 void GraphicsSystem::InitializeShaderStorage(
     const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
     std::function<void()> completion_callback) {
+  // LaunchModule calls this for every title, including when shader storage is off.
+  const uint64_t generation = (title_session() >> 32) + 1;
+  title_session_.store((generation << 32) | title_id, std::memory_order_relaxed);
   if (!cvars::store_shaders) {
     if (completion_callback) {
       completion_callback();

@@ -53,9 +53,20 @@ class GPUCompletionTimeline {
   }
 
   bool AwaitSubmissionAndUpdateCompleted(const uint64_t awaited_submission) {
+    return AwaitSubmissionAndUpdateCompleted(
+        awaited_submission, [](auto wait) { wait(); });
+  }
+
+  // observe_wait is called only when the backend enters the platform wait.
+  // Preserve both completion polls, including the final check after a failed wait.
+  template <typename ObserveWait>
+  bool AwaitSubmissionAndUpdateCompleted(const uint64_t awaited_submission,
+                                        ObserveWait&& observe_wait) {
     assert_true(awaited_submission < upcoming_submission_);
     if (UpdateAndGetCompletedSubmission() < awaited_submission) {
-      AwaitSubmissionImpl(awaited_submission);
+      observe_wait([this, awaited_submission]() {
+        AwaitSubmissionImpl(awaited_submission);
+      });
     }
     // Recheck, the wait might have been incomplete if there was an error.
     return UpdateAndGetCompletedSubmission() >= awaited_submission;
