@@ -29,6 +29,8 @@ struct GuestSwapWindow {
   size_t count = 0;
   uint64_t draws = 0;
   uint64_t pending_pipeline_draws = 0;
+  uint64_t draw_samples = 0;
+  std::array<double, 6> draw_phase_ms{};
   GuestWaitCounter submission_wait;
   GuestWaitCounter query_pool_wait;
   GuestWaitCounter query_resolve_wait;
@@ -46,10 +48,37 @@ struct GuestSwapWindow {
     count = 0;
     draws = 0;
     pending_pipeline_draws = 0;
+    draw_samples = 0;
+    draw_phase_ms = {};
     submission_wait = {};
     query_pool_wait = {};
     query_resolve_wait = {};
   }
+};
+
+// Sample one draw in 64, including early returns, to keep timing overhead low.
+class GuestDrawSample {
+ public:
+  explicit GuestDrawSample(GuestSwapWindow* window) : window_(window) {
+    if (window_) {
+      ++window_->draw_samples;
+      last_ = Clock::now();
+    }
+  }
+  ~GuestDrawSample() { Mark(phase_); }
+  void Mark(size_t phase) {
+    if (!window_) return;
+    auto now = Clock::now();
+    window_->draw_phase_ms[phase_] +=
+        std::chrono::duration<double, std::milli>(now - last_).count();
+    last_ = now;
+    phase_ = phase;
+  }
+ private:
+  using Clock = std::chrono::steady_clock;
+  GuestSwapWindow* window_;
+  Clock::time_point last_{};
+  size_t phase_ = 0;
 };
 
 }  // namespace xe::gpu::d3d12

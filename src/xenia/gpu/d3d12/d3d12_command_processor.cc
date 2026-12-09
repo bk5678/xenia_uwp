@@ -2266,14 +2266,20 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "pending_pipeline_draws={} submission_fence_wait_ms={:.2f} "
              "submission_fence_waits={} query_pool_wait_ms={:.2f} "
              "query_pool_waits={} query_resolve_wait_ms={:.2f} "
-             "query_resolve_waits={}",
+             "query_resolve_waits={} draw_samples={} draw_prep_ms={:.3f} "
+             "draw_rt_ms={:.3f} draw_pipeline_ms={:.3f} draw_texture_ms={:.3f} "
+             "draw_binding_ms={:.3f} draw_emit_ms={:.3f}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
              waw_window_.pending_pipeline_draws,
              waw_window_.submission_wait.milliseconds, waw_window_.submission_wait.calls,
              waw_window_.query_pool_wait.milliseconds, waw_window_.query_pool_wait.calls,
-             waw_window_.query_resolve_wait.milliseconds, waw_window_.query_resolve_wait.calls);
+             waw_window_.query_resolve_wait.milliseconds, waw_window_.query_resolve_wait.calls,
+             waw_window_.draw_samples, waw_window_.draw_phase_ms[0],
+             waw_window_.draw_phase_ms[1], waw_window_.draw_phase_ms[2],
+             waw_window_.draw_phase_ms[3], waw_window_.draw_phase_ms[4],
+             waw_window_.draw_phase_ms[5]);
       waw_window_.StartNext();
     }
   }
@@ -2651,6 +2657,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
   if (waw_reporting_) ++waw_window_.draws;
+  GuestDrawSample draw_sample(waw_reporting_ && (waw_window_.draws & 63) == 1
+                                  ? &waw_window_ : nullptr);
   ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
@@ -2757,6 +2765,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
           : DxbcShaderTranslator::Modification(0);
 
   // Set up the render targets - this may perform dispatches and draws.
+  draw_sample.Mark(1);
   if (!render_target_cache_->Update(is_rasterization_done,
                                     normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
@@ -2766,6 +2775,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // Create the pipeline (for this, need the actually used render target formats
   // from the render target cache), translating the shaders - doing this now to
   // obtain the used textures.
+  draw_sample.Mark(2);
   D3D12Shader::D3D12Translation* vertex_shader_translation =
       static_cast<D3D12Shader::D3D12Translation*>(
           vertex_shader->GetOrCreateTranslation(
@@ -2815,12 +2825,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   }
 
   // Update the textures - this may bind pipelines.
+  draw_sample.Mark(3);
   uint32_t used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr
            ? pixel_shader->GetUsedTextureMaskAfterTranslation()
            : 0);
   texture_cache_->RequestTextures(used_texture_mask);
+  draw_sample.Mark(4);
 
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.
@@ -2897,6 +2909,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                       memexport_used)) {
     return false;
   }
+  draw_sample.Mark(5);
   // Must not call anything that can change the descriptor heap from now on!
 
   // Ensure vertex buffers are resident.

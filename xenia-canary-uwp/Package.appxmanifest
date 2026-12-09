@@ -3,7 +3,7 @@
   <Identity
     Name="e4dcda5d-71ed-4a66-a714-eac345df60f8"
     Publisher="CN=DanP142"
-    Version="1.1.7.35" />
+    Version="1.1.7.36" />
   <mp:PhoneIdentity PhoneProductId="e4dcda5d-71ed-4a66-a714-eac345df60f8" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
   <Properties>
     <DisplayName>Xenia WAW Frame Audit</DisplayName>
