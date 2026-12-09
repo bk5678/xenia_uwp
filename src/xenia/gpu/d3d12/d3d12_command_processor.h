@@ -576,6 +576,10 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t waw_session_ = 0;
   GuestSwapWindow waw_window_;
   bool waw_reporting_ = false;
+  bool waw_cpu_baseline_valid_ = false;
+  uint64_t waw_render_cpu_ticks_ = 0;
+  uint64_t waw_process_cpu_ticks_ = 0;
+  uint64_t waw_draw_sample_serial_ = 0;
 
   uint64_t frame_current_ = 1;
   uint64_t frame_completed_ = 0;

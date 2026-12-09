@@ -18,6 +18,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/platform_win.h"
 #include "xenia/base/recent_draw_log.h"
 #include "xenia/emulator.h"
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
@@ -48,6 +49,10 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DEFINE_uint32(waw_draw_sample_interval, 0,
+              "Diagnostic draw wall-time sampling interval. 0 disables; "
+              "values below 257 are clamped to 257. Requires waw_frame_report.",
+              "GPU");
 DECLARE_bool(readback_resolve_half_pixel_offset);
 
 namespace xe {
@@ -2251,29 +2256,75 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (session != waw_session_ || report != waw_reporting_) {
     waw_session_ = session;
     waw_window_ = {};
+    waw_cpu_baseline_valid_ = false;
+    waw_draw_sample_serial_ = 0;
     waw_reporting_ = report;
   }
   if (report) {
     const double now = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+    // Read CPU accounting only at window boundaries, not on every frame/draw.
+    uint64_t render_cpu_ticks = 0, process_cpu_ticks = 0;
+    bool cpu_valid = false;
+    const bool cpu_boundary = waw_window_.previous_ms < 0.0 ||
+        waw_window_.count + 1 == GuestSwapWindow::kIntervals;
+    if (cpu_boundary) {
+      FILETIME created{}, exited{}, kernel{}, user{};
+      auto ticks = [](const FILETIME& value) -> uint64_t {
+        return (uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+      };
+      const bool thread_ok = GetThreadTimes(GetCurrentThread(), &created,
+                                            &exited, &kernel, &user) != FALSE;
+      if (thread_ok) render_cpu_ticks = ticks(kernel) + ticks(user);
+      const bool process_ok = GetProcessTimes(GetCurrentProcess(), &created,
+                                              &exited, &kernel, &user) != FALSE;
+      if (process_ok) process_cpu_ticks = ticks(kernel) + ticks(user);
+      cpu_valid = thread_ok && process_ok;
+    }
+    if (waw_window_.previous_ms < 0.0) {
+      waw_render_cpu_ticks_ = render_cpu_ticks;
+      waw_process_cpu_ticks_ = process_cpu_ticks;
+      waw_cpu_baseline_valid_ = cpu_valid;
+    }
     if (waw_window_.AddSwap(now)) {
       auto& sorted = waw_window_.intervals_ms;
       std::sort(sorted.begin(), sorted.end());
       double total = 0.0;
       for (double interval : sorted) total += interval;
+      const bool cpu_delta_valid = cpu_valid && waw_cpu_baseline_valid_ &&
+          render_cpu_ticks >= waw_render_cpu_ticks_ &&
+          process_cpu_ticks >= waw_process_cpu_ticks_;
+      const double render_cpu_ms = cpu_delta_valid
+          ? double(render_cpu_ticks - waw_render_cpu_ticks_) / 10000.0 : -1.0;
+      const double process_cpu_ms = cpu_delta_valid
+          ? double(process_cpu_ticks - waw_process_cpu_ticks_) / 10000.0 : -1.0;
       XELOGI("WAW_FRAME n={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
              "pending_pipeline_draws={} submission_fence_wait_ms={:.2f} "
              "submission_fence_waits={} query_pool_wait_ms={:.2f} "
              "query_pool_waits={} query_resolve_wait_ms={:.2f} "
-             "query_resolve_waits={}",
+             "query_resolve_waits={} cpu_timing_valid={} "
+             "render_thread_cpu_ms={:.3f} render_thread_cpu_pct={:.2f} "
+             "process_cpu_ms={:.3f} draw_samples={} "
+             "sampled_prep_wall_ms={:.3f} sampled_rt_wall_ms={:.3f} "
+             "sampled_pipeline_wall_ms={:.3f} sampled_texture_wall_ms={:.3f} "
+             "sampled_binding_wall_ms={:.3f} sampled_emit_wall_ms={:.3f}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
              waw_window_.pending_pipeline_draws,
              waw_window_.submission_wait.milliseconds, waw_window_.submission_wait.calls,
              waw_window_.query_pool_wait.milliseconds, waw_window_.query_pool_wait.calls,
-             waw_window_.query_resolve_wait.milliseconds, waw_window_.query_resolve_wait.calls);
+             waw_window_.query_resolve_wait.milliseconds, waw_window_.query_resolve_wait.calls,
+             cpu_delta_valid, render_cpu_ms,
+             cpu_delta_valid ? render_cpu_ms * 100.0 / std::max(total, 0.001) : -1.0,
+             process_cpu_ms, waw_window_.draw_samples,
+             waw_window_.draw_phase_ms[0], waw_window_.draw_phase_ms[1],
+             waw_window_.draw_phase_ms[2], waw_window_.draw_phase_ms[3],
+             waw_window_.draw_phase_ms[4], waw_window_.draw_phase_ms[5]);
+      waw_render_cpu_ticks_ = render_cpu_ticks;
+      waw_process_cpu_ticks_ = process_cpu_ticks;
+      waw_cpu_baseline_valid_ = cpu_valid;
       waw_window_.StartNext();
     }
   }
@@ -2650,7 +2701,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
-  if (waw_reporting_) ++waw_window_.draws;
+  bool sample_draw = false;
+  if (waw_reporting_) {
+    ++waw_window_.draws;
+    const uint32_t interval = cvars::waw_draw_sample_interval;
+    if (interval) {
+      sample_draw = (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1;
+    }
+  }
+  GuestDrawSample<> draw_sample(sample_draw ? &waw_window_ : nullptr);
   ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
@@ -2756,6 +2815,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                 normalized_depth_control, apply_host_depth_polygon_offset)
           : DxbcShaderTranslator::Modification(0);
 
+  draw_sample.Mark(1);
   // Set up the render targets - this may perform dispatches and draws.
   if (!render_target_cache_->Update(is_rasterization_done,
                                     normalized_depth_control,
@@ -2766,6 +2826,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // Create the pipeline (for this, need the actually used render target formats
   // from the render target cache), translating the shaders - doing this now to
   // obtain the used textures.
+  draw_sample.Mark(2);
   D3D12Shader::D3D12Translation* vertex_shader_translation =
       static_cast<D3D12Shader::D3D12Translation*>(
           vertex_shader->GetOrCreateTranslation(
@@ -2815,12 +2876,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   }
 
   // Update the textures - this may bind pipelines.
+  draw_sample.Mark(3);
   uint32_t used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr
            ? pixel_shader->GetUsedTextureMaskAfterTranslation()
            : 0);
   texture_cache_->RequestTextures(used_texture_mask);
+  draw_sample.Mark(4);
 
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.
@@ -2897,6 +2960,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                       memexport_used)) {
     return false;
   }
+  draw_sample.Mark(5);
   // Must not call anything that can change the descriptor heap from now on!
 
   // Ensure vertex buffers are resident.
