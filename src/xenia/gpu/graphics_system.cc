@@ -190,7 +190,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                 } else {
                   // framerate_limit is 0, vsync disabled
                   //  - No VSYNC + unlimited frames
-                  xe::threading::Sleep(std::chrono::milliseconds(1));
+                  xe::threading::NanoSleep(16666667);
                 }
               }
 #endif
