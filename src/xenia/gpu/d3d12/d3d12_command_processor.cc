@@ -2258,6 +2258,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_window_ = {};
     waw_cpu_baseline_valid_ = false;
     waw_draw_sample_serial_ = 0;
+    shared_memory_->ConsumeRangeRequestStats();
     waw_reporting_ = report;
   }
   if (report) {
@@ -2298,6 +2299,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
           ? double(render_cpu_ticks - waw_render_cpu_ticks_) / 10000.0 : -1.0;
       const double process_cpu_ms = cpu_delta_valid
           ? double(process_cpu_ticks - waw_process_cpu_ticks_) / 10000.0 : -1.0;
+      const auto range_stats = shared_memory_->ConsumeRangeRequestStats();
       XELOGI("WAW_FRAME n={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
              "pending_pipeline_draws={} submission_fence_wait_ms={:.2f} "
@@ -2308,7 +2310,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "process_cpu_ms={:.3f} draw_samples={} "
              "sampled_prep_wall_ms={:.3f} sampled_rt_wall_ms={:.3f} "
              "sampled_pipeline_wall_ms={:.3f} sampled_texture_wall_ms={:.3f} "
-             "sampled_binding_wall_ms={:.3f} sampled_emit_wall_ms={:.3f}",
+             "sampled_binding_wall_ms={:.3f} sampled_emit_wall_ms={:.3f} "
+             "range_requests={} range_cache_hits={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2321,7 +2324,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              process_cpu_ms, waw_window_.draw_samples,
              waw_window_.draw_phase_ms[0], waw_window_.draw_phase_ms[1],
              waw_window_.draw_phase_ms[2], waw_window_.draw_phase_ms[3],
-             waw_window_.draw_phase_ms[4], waw_window_.draw_phase_ms[5]);
+             waw_window_.draw_phase_ms[4], waw_window_.draw_phase_ms[5],
+             range_stats.requests, range_stats.cache_hits);
       waw_render_cpu_ticks_ = render_cpu_ticks;
       waw_process_cpu_ticks_ = process_cpu_ticks;
       waw_cpu_baseline_valid_ = cpu_valid;

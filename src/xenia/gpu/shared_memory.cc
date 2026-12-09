@@ -10,9 +10,14 @@
 #include "xenia/gpu/shared_memory.h"
 
 #include "xenia/base/assert.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/bit_range.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/profiling.h"
+
+DEFINE_bool(shared_memory_range_cache, false,
+            "Cache fully validated GPU memory ranges until an overlapping "
+            "page invalidation. Experimental CPU-side optimization.", "GPU");
 
 namespace xe {
 namespace gpu {
@@ -24,6 +29,8 @@ SharedMemory::SharedMemory(Memory& memory) : memory_(memory) {
 SharedMemory::~SharedMemory() { ShutdownCommon(); }
 
 bool SharedMemory::InitializeCommon() {
+  validated_range_cache_.Clear();
+  range_request_stats_ = {};
   size_t num_system_page_flags_entries =
       ((kBufferSize >> page_size_log2_) + 63) / 64;
   num_system_page_flags_ = static_cast<uint32_t>(num_system_page_flags_entries);
@@ -105,6 +112,8 @@ void SharedMemory::ShutdownCommon() {
   system_page_flags_valid_ = nullptr;
   system_page_flags_valid_and_gpu_written_ = nullptr;
   num_system_page_flags_ = 0;
+  validated_range_cache_.Clear();
+  range_request_stats_ = {};
 }
 
 void SharedMemory::ClearCache() {
@@ -129,6 +138,7 @@ void SharedMemory::ClearCache() {
 
 void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   auto global_lock = global_critical_region_.Acquire();
+  validated_range_cache_.Clear();
 
   for (unsigned i = 0; i < num_system_page_flags_; ++i) {
     system_page_flags_valid_[i] = system_page_flags_valid_and_gpu_written_[i];
@@ -374,6 +384,7 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
 }
 // todo: optimize, an enormous amount of cpu time (1.34%) is spent here.
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
+  ++range_request_stats_.requests;
   if (!length) {
     // Some texture or buffer is empty, for example - safe to draw in this case.
     return true;
@@ -404,8 +415,19 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
 
   {
     auto global_lock = global_critical_region_.Acquire();
+    // Allocation/residency checks above still run on every request. Skip only
+    // the page-flag scan when an earlier scan proved this exact range valid.
+    if (cvars::shared_memory_range_cache &&
+        validated_range_cache_.Contains(page_first, page_last)) {
+      ++range_request_stats_.cache_hits;
+      return true;
+    }
     TryFindUploadRange(block_first, block_last, page_first, page_last,
                        range_start, current_upload_range, uploads);
+    if (cvars::shared_memory_range_cache && !current_upload_range &&
+        range_start == UINT32_MAX) {
+      validated_range_cache_.Insert(page_first, page_last);
+    }
   }
   if (range_start != UINT32_MAX) {
     uploads[current_upload_range++] =
@@ -581,6 +603,8 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     }
   }
 
+  validated_range_cache_.Invalidate(page_first, page_last);
+
   for (uint32_t i = block_first; i <= block_last; ++i) {
     uint64_t invalidate_bits = UINT64_MAX;
     if (i == block_first) {
@@ -611,6 +635,7 @@ void SharedMemory::PrepareForTraceDownload() {
   uint32_t fire_watches_range_start = UINT32_MAX;
   uint32_t gpu_written_range_start = UINT32_MAX;
   auto global_lock = global_critical_region_.Acquire();
+  validated_range_cache_.Clear();
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
     uint64_t previously_valid_block = system_page_flags_valid_[i];

@@ -11,6 +11,7 @@
 #define XENIA_GPU_SHARED_MEMORY_H_
 
 #include "xenia/memory.h"
+#include "xenia/gpu/validated_range_cache.h"
 
 namespace xe {
 namespace gpu {
@@ -72,6 +73,16 @@ class SharedMemory {
   // ensures the host GPU memory backing the range are resident. Returns true if
   // the range has been fully updated and is usable.
   bool RequestRange(uint32_t start, uint32_t length);
+  struct RangeRequestStats {
+    uint64_t requests = 0;
+    uint64_t cache_hits = 0;
+  };
+  // Called only on the GPU command processor thread, like RequestRange.
+  RangeRequestStats ConsumeRangeRequestStats() {
+    auto result = range_request_stats_;
+    range_request_stats_ = {};
+    return result;
+  }
   // Returns whether every page in the range is currently valid in the host GPU
   // memory copy. Hold the global critical region if relying on this for state
   // transitions such as watch installation.
@@ -216,6 +227,10 @@ class SharedMemory {
   uint64_t *system_page_flags_valid_ = nullptr,
            *system_page_flags_valid_and_gpu_written_ = nullptr;
   unsigned num_system_page_flags_ = 0;
+  // Guarded by global_critical_region_, just like system_page_flags_valid_.
+  ValidatedRangeCache validated_range_cache_;
+  // GPU-thread-only counters; memory invalidation callbacks do not touch these.
+  RangeRequestStats range_request_stats_;
   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
       void* context_ptr, uint32_t physical_address_start, uint32_t length,
       bool exact_range);
