@@ -30,6 +30,8 @@ struct GuestSwapWindow {
   uint64_t draws = 0;
   uint64_t pending_pipeline_draws = 0;
   uint64_t draw_samples = 0;
+  uint64_t primary_ends = 0;
+  uint64_t primary_submits = 0;
   std::array<double, 6> draw_phase_ms{};
   GuestWaitCounter submission_wait;
   GuestWaitCounter query_pool_wait;
@@ -49,6 +51,8 @@ struct GuestSwapWindow {
     draws = 0;
     pending_pipeline_draws = 0;
     draw_samples = 0;
+    primary_ends = 0;
+    primary_submits = 0;
     draw_phase_ms = {};
     submission_wait = {};
     query_pool_wait = {};

@@ -2257,6 +2257,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_session_ = session;
     waw_window_ = {};
     waw_cpu_baseline_valid_ = false;
+    waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
     waw_reporting_ = report;
@@ -2266,6 +2267,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         std::chrono::steady_clock::now().time_since_epoch()).count();
     // Read CPU accounting only at window boundaries, not on every frame/draw.
     uint64_t render_cpu_ticks = 0, process_cpu_ticks = 0;
+    std::unordered_map<uint32_t, uint64_t> guest_cpu_ticks;
+    std::unordered_map<uint32_t, std::string> guest_names;
     bool cpu_valid = false;
     const bool cpu_boundary = waw_window_.previous_ms < 0.0 ||
         waw_window_.count + 1 == GuestSwapWindow::kIntervals;
@@ -2281,11 +2284,29 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                               &exited, &kernel, &user) != FALSE;
       if (process_ok) process_cpu_ticks = ticks(kernel) + ticks(user);
       cpu_valid = thread_ok && process_ok;
+      // XThread owns the host thread handle. Hold an object_ref while reading it,
+      // and sample only every 120 guest swaps to keep profiling overhead small.
+      if (kernel_state_) {
+        for (uint32_t id : kernel_state_->GetAllThreadIDs()) {
+          auto guest = kernel_state_->GetThreadByID(id);
+          if (!guest || !guest->thread()) continue;
+          auto* host = guest->thread();
+          FILETIME thread_created{}, thread_exited{}, thread_kernel{},
+              thread_user{};
+          if (GetThreadTimes(static_cast<HANDLE>(host->native_handle()),
+                             &thread_created, &thread_exited, &thread_kernel,
+                             &thread_user)) {
+            guest_cpu_ticks[id] = ticks(thread_kernel) + ticks(thread_user);
+            guest_names[id] = host->name();
+          }
+        }
+      }
     }
     if (waw_window_.previous_ms < 0.0) {
       waw_render_cpu_ticks_ = render_cpu_ticks;
       waw_process_cpu_ticks_ = process_cpu_ticks;
       waw_cpu_baseline_valid_ = cpu_valid;
+      waw_guest_thread_ticks_ = guest_cpu_ticks;
     }
     if (waw_window_.AddSwap(now)) {
       auto& sorted = waw_window_.intervals_ms;
@@ -2299,6 +2320,25 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
           ? double(render_cpu_ticks - waw_render_cpu_ticks_) / 10000.0 : -1.0;
       const double process_cpu_ms = cpu_delta_valid
           ? double(process_cpu_ticks - waw_process_cpu_ticks_) / 10000.0 : -1.0;
+      double guest_threads_cpu_ms = 0.0;
+      std::vector<std::pair<uint32_t, double>> guest_deltas;
+      for (const auto& [id, current] : guest_cpu_ticks) {
+        auto previous = waw_guest_thread_ticks_.find(id);
+        if (previous == waw_guest_thread_ticks_.end() ||
+            current < previous->second) continue;
+        double delta_ms = double(current - previous->second) / 10000.0;
+        guest_threads_cpu_ms += delta_ms;
+        guest_deltas.emplace_back(id, delta_ms);
+      }
+      std::sort(guest_deltas.begin(), guest_deltas.end(),
+                [](const auto& a, const auto& b) { return a.second > b.second; });
+      std::string guest_top;
+      for (size_t i = 0; i < std::min<size_t>(guest_deltas.size(), 8); ++i) {
+        const auto [id, ms] = guest_deltas[i];
+        if (i) guest_top += ",";
+        guest_top += std::to_string(id) + ":" + guest_names[id] + ":" +
+                     std::to_string(int(ms + 0.5));
+      }
       const auto range_stats = shared_memory_->ConsumeRangeRequestStats();
       XELOGI("WAW_FRAME n={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
@@ -2311,7 +2351,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "sampled_prep_wall_ms={:.3f} sampled_rt_wall_ms={:.3f} "
              "sampled_pipeline_wall_ms={:.3f} sampled_texture_wall_ms={:.3f} "
              "sampled_binding_wall_ms={:.3f} sampled_emit_wall_ms={:.3f} "
-             "range_requests={} range_cache_hits={}",
+             "range_requests={} range_cache_hits={} "
+             "guest_threads_cpu_ms={:.3f} guest_top_cpu_ms={} "
+             "primary_ends={} primary_submits={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2325,10 +2367,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              waw_window_.draw_phase_ms[0], waw_window_.draw_phase_ms[1],
              waw_window_.draw_phase_ms[2], waw_window_.draw_phase_ms[3],
              waw_window_.draw_phase_ms[4], waw_window_.draw_phase_ms[5],
-             range_stats.requests, range_stats.cache_hits);
+             range_stats.requests, range_stats.cache_hits,
+             guest_threads_cpu_ms, guest_top,
+             waw_window_.primary_ends, waw_window_.primary_submits);
       waw_render_cpu_ticks_ = render_cpu_ticks;
       waw_process_cpu_ticks_ = process_cpu_ticks;
       waw_cpu_baseline_valid_ = cpu_valid;
+      waw_guest_thread_ticks_ = std::move(guest_cpu_ticks);
       waw_window_.StartNext();
     }
   }
@@ -2680,12 +2725,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 }
 
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+  if (waw_reporting_) ++waw_window_.primary_ends;
   // Pump any completed resolves now since the guest is likely about to poll.
   PumpQueryResolves();
   PumpPendingRetire();
 
   if (cvars::d3d12_submit_on_primary_buffer_end && submission_open_ &&
       CanEndSubmissionImmediately()) {
+    if (waw_reporting_) ++waw_window_.primary_submits;
     EndSubmission(false);
   }
 }
