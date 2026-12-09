@@ -2,7 +2,7 @@ name: Xenia Canary UWP x64 (experimental build)
 on:
   workflow_dispatch:
   push:
-    branches: [main, fix-controller-navigation, fix-waw-tu7, waw-vblank-60hz-test, waw-vblank-deadline-test]
+    branches: [main, fix-controller-navigation, fix-waw-tu7, waw-vblank-60hz-test, waw-vblank-deadline-test, waw-full-performance-audit]
     paths:
       - 'xenia-canary-uwp/**'
       - 'src/xenia/**'
