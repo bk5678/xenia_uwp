@@ -229,8 +229,9 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
   frame_limiter_worker_thread_->set_can_debugger_suspend(true);
   frame_limiter_worker_thread_->set_name("GPU Frame limiter");
   frame_limiter_worker_thread_->Create();
+  // Timely 60 Hz guest interrupts should not be starved by busy render threads.
   frame_limiter_worker_thread_->thread()->set_priority(
-      threading::ThreadPriority::kLowest);
+      threading::ThreadPriority::kNormal);
   if (cvars::trace_gpu_stream) {
     BeginTracing();
   }
