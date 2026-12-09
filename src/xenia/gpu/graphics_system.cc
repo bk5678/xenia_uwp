@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/graphics_system.h"
 
+#include <chrono>
+
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
@@ -139,6 +141,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                                                     normalized_framerate_limit))
                     : 1.0;
             uint64_t last_frame_time = Clock::QueryGuestTickCount();
+            auto next_unthrottled_vblank = std::chrono::steady_clock::now();
     // Sleep for 90% of the vblank duration on Windows, spin for 10%
     // Linux uses full sleep duration due to scheduler quantum issues
 #if XE_PLATFORM_WIN32
@@ -152,6 +155,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
               // If there is no title running then there is no need for guest
               // frame limiter thread.
               if (!kernel_state_->is_title_open()) {
+                next_unthrottled_vblank = std::chrono::steady_clock::now();
                 xe::threading::Sleep(std::chrono::milliseconds(100));
                 continue;
               }
@@ -181,16 +185,24 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
 
               if (!cvars::vsync) {
                 MarkVblank();
-                if (normalized_framerate_limit > 0) {
-                  // framerate_limit is over 0, vsync disabled
-                  //  - No VSYNC + limited frames defined by user
-                  uint64_t framerate_limited_sleep_time =
-                      1000000000 / normalized_framerate_limit;
-                  xe::threading::NanoSleep(framerate_limited_sleep_time);
-                } else {
-                  // framerate_limit is 0, vsync disabled
-                  //  - No VSYNC + unlimited frames
-                  xe::threading::NanoSleep(16666667);
+                // Keep guest vblanks on an absolute schedule. A fixed sleep
+                // after each interrupt includes variable interrupt work in the
+                // frame period and causes cumulative drift and uneven pacing.
+                const uint64_t hertz = normalized_framerate_limit > 0
+                                           ? normalized_framerate_limit
+                                           : 60;
+                const auto period = std::chrono::nanoseconds(
+                    std::max<uint64_t>(1, 1000000000ull / hertz));
+                next_unthrottled_vblank += period;
+                const auto now = std::chrono::steady_clock::now();
+                if (now < next_unthrottled_vblank) {
+                  xe::threading::NanoSleep(
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          next_unthrottled_vblank - now)
+                          .count());
+                } else if (now - next_unthrottled_vblank >= period) {
+                  // Drop missed ticks after a stall instead of bursting them.
+                  next_unthrottled_vblank = now;
                 }
               }
 #endif
