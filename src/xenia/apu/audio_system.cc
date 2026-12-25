@@ -13,6 +13,7 @@
 
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/audio_driver.h"
+#include "xenia/apu/render_queue.h"
 #include "xenia/apu/xma_decoder.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_stream.h"
@@ -38,6 +39,11 @@
 // and let the normal AudioSystem handling take it, to prevent duplicate
 // implementations. They can be found in xboxkrnl_audio_xma.cc
 
+DEFINE_int32(waw_audio_queue, 0,
+             "WaW XAudio2 only. Adaptive 6-24 frame queue limit. "
+             "Zero preserves the original pacing.",
+             "APU");
+
 namespace xe {
 namespace apu {
 
@@ -45,8 +51,6 @@ AudioSystem::AudioSystem(cpu::Processor* processor)
     : memory_(processor->memory()),
       processor_(processor),
       worker_running_(false) {
-  std::memset(clients_, 0, sizeof(clients_));
-
   for (size_t i = 0; i < kMaximumClientCount; ++i) {
     client_semaphores_[i] =
         xe::threading::Semaphore::Create(0, kMaximumQueuedFrames);
@@ -90,6 +94,22 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
   return X_STATUS_SUCCESS;
 }
 
+void AudioSystem::BeginTitle(uint32_t title_id) {
+  auto global_lock = global_critical_region_.Acquire();
+  render_target_ = RenderQueue::Target(title_id, cvars::waw_audio_queue);
+}
+
+void AudioSystem::ConfigureRenderQueue(AudioDriver* driver) {
+  if (!render_target_) return;
+  if (auto* queue = driver->render_queue()) {
+    // No samples have been submitted yet. Start after six successful
+    // submissions. Independent (non-registered) voices remain unchanged.
+    driver->Pause();
+    queue->Configure(render_target_);
+    XELOGI("WAW_AUDIO queue enabled limit={} prime=6", render_target_);
+  }
+}
+
 void AudioSystem::WorkerThreadMain() {
   // Initialize driver and ringbuffer.
   Initialize();
@@ -109,6 +129,9 @@ void AudioSystem::WorkerThreadMain() {
 
     size_t client_index = kMaximumClientCount;
     uint64_t earliest_pump_us = std::numeric_limits<uint64_t>::max();
+    uint64_t generation = 0;
+    bool reserve_at_submit = false;
+    bool pump = true;
     uint32_t client_callback = 0;
     uint32_t client_callback_arg = 0;
     {
@@ -124,6 +147,7 @@ void AudioSystem::WorkerThreadMain() {
       }
 
       if (client_index != kMaximumClientCount) {
+        generation = clients_[client_index].generation;
         client_callback = clients_[client_index].callback;
         client_callback_arg = clients_[client_index].wrapped_callback_arg;
 
@@ -131,8 +155,19 @@ void AudioSystem::WorkerThreadMain() {
         const uint64_t min_us =
             scalar > 0.0 ? static_cast<uint64_t>(kAudioPumpInterval / scalar)
                          : kAudioPumpInterval;
+        uint64_t delay_us = min_us;
+        auto* driver = clients_[client_index].driver;
+        if (driver) {
+          auto* queue = driver->render_queue();
+          if (queue && queue->active()) {
+            const auto request = queue->Plan(min_us);
+            delay_us = request.delay_us;
+            pump = request.pump;
+            reserve_at_submit = true;
+          }
+        }
         clients_[client_index].next_pump_us =
-            (earliest_pump_us > now ? earliest_pump_us : now) + min_us;
+            (earliest_pump_us > now ? earliest_pump_us : now) + delay_us;
       }
     }
 
@@ -171,14 +206,20 @@ void AudioSystem::WorkerThreadMain() {
       }
     }
 
-    // Submit only if the host has a free output slot;
-    if (client_callback &&
-        xe::threading::Wait(client_semaphores_[client_index].get(), false,
-                            std::chrono::milliseconds(0)) ==
-            xe::threading::WaitResult::kSuccess) {
+    // The feedback path reserves a slot only at real submission. Some
+    // callbacks wake another guest thread or return without any audio.
+    if (pump && client_callback) {
       std::lock_guard<std::mutex> guard(clients_[client_index].lock);
-
-      if (clients_[client_index].driver == nullptr) {
+      // The client may have been replaced while pacing. Never execute its
+      // old guest callback or use a slot belonging to the new registration.
+      if (generation != clients_[client_index].generation ||
+          clients_[client_index].driver == nullptr) {
+        continue;
+      }
+      if (!reserve_at_submit &&
+          xe::threading::Wait(client_semaphores_[client_index].get(), false,
+                              std::chrono::milliseconds(0)) !=
+              xe::threading::WaitResult::kSuccess) {
         continue;
       }
 
@@ -260,6 +301,8 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
   uint32_t ptr = memory()->SystemHeapAlloc(0x4);
   xe::store_and_swap<uint32_t>(memory()->TranslateVirtual(ptr), callback_arg);
 
+  ConfigureRenderQueue(driver);
+  clients_[index].next_pump_us = 0;
   clients_[index].driver = driver;
   clients_[index].callback = callback;
   clients_[index].callback_arg = callback_arg;
@@ -307,11 +350,13 @@ void AudioSystem::SubmitFrame(size_t index, float* samples) {
 void AudioSystem::UnregisterClient(size_t index) {
   SCOPE_profile_cpu_f("apu");
 
-  auto global_lock = global_critical_region_.Acquire();
   assert_true(index < kMaximumClientCount);
-
+  if (index >= kMaximumClientCount) return;
+  // A guest callback may call SubmitFrame while holding the client lock.
+  // Match its lock order so teardown never waits for it with the global lock.
   std::lock_guard<std::mutex> guard(clients_[index].lock);
-
+  auto global_lock = global_critical_region_.Acquire();
+  ++clients_[index].generation;
   DestroyDriver(clients_[index].driver);
   memory()->SystemHeapFree(clients_[index].wrapped_callback_arg);
   clients_[index].driver = nullptr;
@@ -398,6 +443,7 @@ bool AudioSystem::Restore(ByteStream* stream) {
     }
 
     assert_not_null(driver);
+    ConfigureRenderQueue(driver);
     client.driver = driver;
   }
 

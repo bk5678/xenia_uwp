@@ -16,6 +16,8 @@
 namespace xe {
 namespace apu {
 
+class RenderQueue;
+
 class AudioDriver {
  public:
   static constexpr uint32_t kFrameFrequencyDefault = 48000;
@@ -31,6 +33,8 @@ class AudioDriver {
   virtual void Shutdown() = 0;
 
   virtual void SubmitFrame(float* samples) = 0;
+  // A driver may provide frame completion feedback for registered clients.
+  virtual RenderQueue* render_queue() { return nullptr; }
   virtual void Pause() = 0;
   virtual void Resume() = 0;
   virtual void SetVolume(float volume) = 0;

@@ -1,0 +1,168 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Released under the BSD license - see LICENSE in the root for more details. *
+ ******************************************************************************
+ */
+
+#ifndef XENIA_APU_RENDER_QUEUE_H_
+#define XENIA_APU_RENDER_QUEUE_H_
+
+#include <atomic>
+#include <cstdint>
+
+namespace xe {
+namespace apu {
+
+// A registered 48 kHz client renders 256 samples per callback. The host mixer
+// consumes several of these at once. Let the real playback cursor set the
+// amount of work to request, without changing the samples or playback ratio.
+class RenderQueue {
+ public:
+  static uint32_t Target(uint32_t title, int32_t frames) {
+    if (title != 0x4156081C || frames < 6 || frames > 24) {
+      return 0;
+    }
+    return static_cast<uint32_t>(frames);
+  }
+
+  // One instance per driver. Configure before publishing the client.
+  void Configure(uint32_t target) {
+    if (target >= 6 && target <= 24) {
+      limit_ = target;
+      target_ = limit_ < 8 ? limit_ : 8;
+    }
+  }
+  bool active() const { return target_ != 0; }
+  uint32_t target() const { return target_; }
+
+  // These three methods also run on the XAudio2 thread. Never log, allocate,
+  // touch guest state or take a lock on that thread.
+  void Completed() noexcept {
+    completed_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void ProcessingPass(uint32_t bytes_required) noexcept {
+    if (bytes_required && started_.load(std::memory_order_relaxed)) {
+      starved_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  void VoiceError() noexcept {
+    errors_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  struct Request {
+    uint64_t delay_us;
+    bool pump;
+  };
+
+  // All remaining operations are serialized by the audio system. The counter
+  // difference is unsigned to support wraparound in long-running clients.
+  uint32_t depth() const {
+    return submitted_ - completed_.load(std::memory_order_relaxed);
+  }
+
+  Request Plan(uint64_t nominal_us) {
+    if (!active()) return {nominal_us, true};
+    nominal_us_ = nominal_us ? nominal_us : 1;
+    const auto queued = depth();
+    if (queued >= target_ + 4) {
+      ++held_;
+      return {nominal_us, false};
+    }
+    // A guest may signal another thread to submit audio. Wait for evidence
+    // of a new buffer before speeding up. Never spin on a missing submission.
+    if (observed_ == submitted_) {
+      return {nominal_us, true};
+    }
+    observed_ = submitted_;
+    int percent = 100;
+    if (queued < target_) {
+      const auto deficit = target_ - queued;
+      percent -= 8 * static_cast<int>(deficit < 5 ? deficit : 5);
+    } else if (queued > target_ + 1) {
+      percent += 10 * static_cast<int>(queued - target_ - 1);
+    }
+    // At most one callback per iteration, with no unbounded catch-up after
+    // suspend, loading screens, or CPU contention.
+    const uint64_t delay = nominal_us * static_cast<uint64_t>(percent) / 100;
+    return {delay ? delay : 1, true};
+  }
+
+  // Query depth before queueing the packet. Distinguish a near miss (zero
+  // queued here) from XAudio2 actually needing more bytes during a pass.
+  bool Submitted(uint32_t queued_before, uint64_t now_us) {
+    if (!active()) return false;
+    ++submitted_;
+    if (submitted_ == 6 && !started_.load(std::memory_order_relaxed)) {
+      started_.store(true, std::memory_order_relaxed);
+      last_us_ = now_us;
+      return true;
+    }
+    if (submitted_ > 6 || started_.load(std::memory_order_relaxed)) {
+      if (!queued_before) ++empty_;
+      ++samples_;
+      sum_ += queued_before;
+      if (queued_before < low_) low_ = queued_before;
+      if (queued_before > high_) high_ = queued_before;
+      if (last_us_ && now_us >= last_us_ && now_us - last_us_ > gap_us_) {
+        gap_us_ = now_us - last_us_;
+      }
+      if (last_us_ && now_us >= last_us_) {
+        Adapt(now_us - last_us_, queued_before, now_us);
+      }
+      last_us_ = now_us;
+    }
+    return false;
+  }
+
+  struct Stats {
+    uint32_t frames, low, high, avg_x100, empty, starved, errors, held;
+    uint64_t max_gap_us;
+  };
+
+  bool TakeStats(Stats& out) {
+    if (samples_ < 1024) return false;
+    out = {samples_, low_, high_, sum_ * 100 / samples_, empty_,
+           starved_.exchange(0, std::memory_order_relaxed),
+           errors_.exchange(0, std::memory_order_relaxed), held_, gap_us_};
+    samples_ = sum_ = high_ = empty_ = held_ = 0;
+    low_ = UINT32_MAX;
+    gap_us_ = 0;
+    return true;
+  }
+
+ private:
+  // Keep the lead short during normal playback. Grow it after real gaps
+  // including the mixer pass and scheduling margin. Ignore suspend-length
+  // gaps, and ease back down once callbacks have settled. Recover the
+  // extra lead for exceptional delays faster than the normal reserve.
+  void Adapt(uint64_t gap, uint32_t queued, uint64_t now) {
+    if (gap > 250000) return;
+    const uint32_t floor = limit_ < 8 ? limit_ : 8;
+    const auto need = 4 + static_cast<uint32_t>(
+        (gap + nominal_us_ - 1) / nominal_us_);
+    if (need >= target_ || queued <= 1) {
+      auto next = need;
+      if (queued <= 1 && next < target_ + 1) next = target_ + 1;
+      target_ = next < limit_ ? next : limit_;
+      decay_us_ = now + (target_ > 16 ? 2000000 : 4000000);
+    } else if (target_ > floor && now >= decay_us_) {
+      --target_;
+      decay_us_ = now + (target_ > 16 ? 350000 : 750000);
+    }
+  }
+
+  uint64_t nominal_us_ = 5333, decay_us_ = 0;
+  uint32_t limit_ = 0, target_ = 0, submitted_ = 0, observed_ = 0;
+  uint32_t samples_ = 0, sum_ = 0, low_ = UINT32_MAX, high_ = 0;
+  uint32_t empty_ = 0, held_ = 0;
+  uint64_t gap_us_ = 0, last_us_ = 0;
+  std::atomic<uint32_t> completed_{0}, starved_{0}, errors_{0};
+  std::atomic<bool> started_{false};
+};
+
+}  // namespace apu
+}  // namespace xe
+
+#endif  // XENIA_APU_RENDER_QUEUE_H_

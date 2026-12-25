@@ -1839,6 +1839,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   }
 
   if (audio_system_ && audio_system_->xma_decoder()) {
+    audio_system_->BeginTitle(title_id_.value());
     audio_system_->xma_decoder()->BeginTitle(title_id_.value());
   }
   auto main_thread = kernel_state_->LaunchModule(module);

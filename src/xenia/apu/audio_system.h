@@ -43,6 +43,7 @@ class AudioSystem {
 
   virtual X_STATUS Setup(kernel::KernelState* kernel_state);
   virtual void Shutdown();
+  void BeginTitle(uint32_t title_id);
 
   X_STATUS RegisterClient(uint32_t callback, uint32_t callback_arg,
                           size_t* out_index);
@@ -85,13 +86,16 @@ class AudioSystem {
   struct {
     AudioDriver* driver;
     uint64_t next_pump_us;
+    uint64_t generation;
     uint32_t callback;
     uint32_t callback_arg;
     uint32_t wrapped_callback_arg;
     bool in_use;
     std::mutex lock;
-  } clients_[kMaximumClientCount];
+  } clients_[kMaximumClientCount] = {};
 
+  uint32_t render_target_ = 0;
+  void ConfigureRenderQueue(AudioDriver* driver);
   int FindFreeClient();
 
   std::unique_ptr<xe::threading::Semaphore>

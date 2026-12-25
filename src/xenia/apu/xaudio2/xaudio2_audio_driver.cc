@@ -9,6 +9,8 @@
 
 #include "xenia/apu/xaudio2/xaudio2_audio_driver.h"
 
+#include <chrono>
+
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/conversion.h"
 #include "xenia/apu/xaudio2/xaudio2_api.h"
@@ -24,23 +26,29 @@ namespace xaudio2 {
 
 class XAudio2AudioDriver::VoiceCallback : public api::IXAudio2VoiceCallback {
  public:
-  explicit VoiceCallback(xe::threading::Semaphore* semaphore)
-      : semaphore_(semaphore) {}
+  VoiceCallback(xe::threading::Semaphore* semaphore, RenderQueue* queue)
+      : semaphore_(semaphore), queue_(queue) {}
   ~VoiceCallback() {}
 
   void OnStreamEnd() noexcept {}
   void OnVoiceProcessingPassEnd() noexcept {}
-  void OnVoiceProcessingPassStart(uint32_t samples_required) noexcept {}
+  void OnVoiceProcessingPassStart(uint32_t bytes_required) noexcept {
+    queue_->ProcessingPass(bytes_required);
+  }
   void OnBufferEnd(void* context) noexcept {
+    queue_->Completed();
     auto ret = semaphore_->Release(1, nullptr);
     assert_true(ret);
   }
   void OnBufferStart(void* context) noexcept {}
   void OnLoopEnd(void* context) noexcept {}
-  void OnVoiceError(void* context, HRESULT result) noexcept {}
+  void OnVoiceError(void* context, HRESULT result) noexcept {
+    queue_->VoiceError();
+  }
 
  private:
   xe::threading::Semaphore* semaphore_ = nullptr;
+  RenderQueue* queue_;
 };
 
 XAudio2AudioDriver::XAudio2AudioDriver(xe::threading::Semaphore* semaphore,
@@ -68,7 +76,7 @@ XAudio2AudioDriver::XAudio2AudioDriver(xe::threading::Semaphore* semaphore,
 XAudio2AudioDriver::~XAudio2AudioDriver() = default;
 
 bool XAudio2AudioDriver::Initialize() {
-  voice_callback_ = new VoiceCallback(semaphore_);
+  voice_callback_ = new VoiceCallback(semaphore_, &queue_);
 
   // Load the XAudio2 DLL dynamically. Needed both for 2.7 and for
   // differentiating between 2.8 and later versions. Windows 8.1 SDK references
@@ -212,6 +220,14 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
   } else {
     objects_.api_2_7.pcm_voice->GetState(&state);
   }
+  if (queue_.active()) {
+    if (state.BuffersQueued >= frame_count_ ||
+        xe::threading::Wait(semaphore_, false, std::chrono::milliseconds(0)) !=
+            xe::threading::WaitResult::kSuccess) {
+      queue_.VoiceError();
+      return;
+    }
+  }
   assert_true(state.BuffersQueued < frame_count_);
 
   auto output_frame = reinterpret_cast<float*>(frames_[current_frame_]);
@@ -240,11 +256,30 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
     hr = objects_.api_2_7.pcm_voice->SubmitSourceBuffer(&buffer);
   }
   if (FAILED(hr)) {
+    if (queue_.active()) {
+      queue_.VoiceError();
+      semaphore_->Release(1, nullptr);
+    }
     XELOGE("SubmitSourceBuffer failed with 0x{:08X}", hr);
     return;
   }
 
   current_frame_ = (current_frame_ + 1) % frame_count_;
+  if (queue_.active()) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now);
+    if (queue_.Submitted(state.BuffersQueued, uint64_t(us.count()))) {
+      Resume();
+    }
+    RenderQueue::Stats stats;
+    if (queue_.TakeStats(stats)) {
+      XELOGI("WAW_AUDIO n={} target={} low={} high={} avg_x100={} empty={} "
+             "starved={} errors={} held={} max_gap_us={}",
+             stats.frames, queue_.target(), stats.low, stats.high,
+             stats.avg_x100, stats.empty, stats.starved, stats.errors,
+             stats.held, stats.max_gap_us);
+    }
+  }
 
   // Update playback ratio to our time scalar.
   // This will keep audio in sync with the game clock.

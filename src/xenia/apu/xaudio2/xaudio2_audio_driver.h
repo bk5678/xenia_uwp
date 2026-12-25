@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "xenia/apu/audio_driver.h"
+#include "xenia/apu/render_queue.h"
 #include "xenia/apu/xaudio2/xaudio2_api.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/threading.h"
@@ -43,6 +44,7 @@ class XAudio2AudioDriver : public AudioDriver {
   // have initialized MTA).
   // https://devblogs.microsoft.com/oldnewthing/?p=4613
   void SubmitFrame(float* frame) override;
+  RenderQueue* render_queue() override { return &queue_; }
   void Pause() override;
   void Resume() override;
   void SetVolume(float volume) override;
@@ -110,6 +112,7 @@ class XAudio2AudioDriver : public AudioDriver {
 
   float frames_[frame_count_][kFrameSamplesMax];
   uint32_t current_frame_ = 0;
+  RenderQueue queue_;
 };
 
 }  // namespace xaudio2
