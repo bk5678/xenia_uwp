@@ -41,6 +41,7 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   bool Emit(GuestFunction* function, uint32_t flags);
 
   GuestFunction* function() const { return function_; }
+  bool emitting_debug_comments() const { return with_debug_info_; }
   Function* LookupFunction(uint32_t address);
   Label* LookupLabel(uint32_t address);
 

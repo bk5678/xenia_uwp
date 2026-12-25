@@ -9,7 +9,10 @@
 
 #include "xenia/cpu/ppc/ppc_emit-private.h"
 
+#include <atomic>
+
 #include "xenia/base/assert.h"
+#include "xenia/base/logging.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/ppc/ppc_frontend.h"
@@ -23,6 +26,11 @@ DEFINE_bool(ignore_trap_instructions, true,
             "better performance in games that aggressively check with trap.",
             "CPU");
 
+DECLARE_bool(writable_code_segments);
+DEFINE_bool(inline_register_helpers, false,
+            "Inline short, recognized GPR and FPR save/restore helpers "
+            "in the PPC translator. Restart the title to change.", "CPU");
+
 namespace xe {
 namespace cpu {
 namespace ppc {
@@ -32,6 +40,62 @@ using namespace xe::cpu::hir;
 
 using xe::cpu::hir::Label;
 using xe::cpu::hir::Value;
+
+// XexModule::FindSaveRest identifies these helpers by their complete code
+// patterns. Keep the guest memory accesses, endianness, r12 and link register
+// behavior. Only remove the call boundary for short, unconditional helpers.
+static bool TryInlineRegisterHelper(PPCHIRBuilder& f, Function* function,
+                                    bool link) {
+  if (!function || !function->IsSaverest() ||
+      function->module() != f.function()->module() ||
+      cvars::writable_code_segments || cvars::break_on_instruction ||
+      cvars::trace_functions || cvars::trace_function_coverage ||
+      cvars::trace_function_data || cvars::trace_function_references ||
+      cvars::disassemble_functions || f.emitting_debug_comments()) {
+    return false;
+  }
+  const auto first = function->SaverestIndex();
+  if (first < 24 || first > 31) return false;
+  const bool restore = function->IsRestore();
+  const bool gpr = function->SaverestType() == SaveRestoreType::GPR;
+  const bool fpr = function->SaverestType() == SaveRestoreType::FPR;
+  if (!(gpr || fpr) || (link == (gpr && restore))) return false;
+
+  auto* base = f.LoadGPR(gpr ? 1 : 12);
+  for (uint32_t reg = first; reg < 32; ++reg) {
+    const int64_t displacement = (int64_t(reg) - (gpr ? 33 : 32)) * 8;
+    auto* offset = f.LoadConstantInt64(displacement);
+    if (restore) {
+      auto* bits = f.ByteSwap(f.LoadOffset(base, offset, INT64_TYPE));
+      // One branch may write more registers than the instruction trace
+      // buffer can hold. Use the same context slots directly.
+      if (gpr) {
+        f.StoreContext(offsetof(PPCContext, r) + reg * 8, bits);
+      } else {
+        f.StoreContext(offsetof(PPCContext, f) + reg * 8,
+                       f.Cast(bits, FLOAT64_TYPE));
+      }
+    } else {
+      auto* bits = gpr ? f.LoadGPR(reg) : f.Cast(f.LoadFPR(reg), INT64_TYPE);
+      f.StoreOffset(base, offset, f.ByteSwap(bits));
+    }
+  }
+  if (gpr) {
+    auto* lr_offset = f.LoadConstantInt64(-8);
+    if (restore) {
+      auto* saved = f.ByteSwap(f.LoadOffset(base, lr_offset, INT32_TYPE));
+      auto* target = f.ZeroExtend(saved, INT64_TYPE);
+      f.StoreGPR(12, target);
+      f.StoreLR(target);
+      // Preserve the normal indirect branch check for a non-local return.
+      f.CallIndirect(target, CALL_TAIL | CALL_POSSIBLE_RETURN);
+    } else {
+      f.StoreOffset(base, lr_offset,
+                    f.ByteSwap(f.Truncate(f.LoadGPR(12), INT32_TYPE)));
+    }
+  }
+  return true;
+}
 
 int InstrEmit_branch(PPCHIRBuilder& f, const char* src, uint64_t cia,
                      Value* nia, bool lk, Value* cond = NULL,
@@ -87,6 +151,15 @@ int InstrEmit_branch(PPCHIRBuilder& f, const char* src, uint64_t cia,
           cond = f.IsFalse(cond);
         }
         f.CallTrue(cond, function, call_flags);
+      } else if (cvars::inline_register_helpers &&
+                 TryInlineRegisterHelper(f, function, lk)) {
+        // Report translation coverage, never guest addresses or code.
+        static std::atomic<uint32_t> translated_sites{0};
+        const auto count =
+            translated_sites.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((count & (count - 1)) == 0) {
+          XELOGI("PPC: inlined register helper sites: {}", count);
+        }
       } else {
         f.Call(function, call_flags);
       }
