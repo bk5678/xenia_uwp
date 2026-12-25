@@ -80,13 +80,15 @@ inline bool UpdateTextureConstants(Cache& cache, uint32_t mask, Constants& data)
   return changed != 0;
 }
 
-// Continuation of a successful native, clipped, non-exporting draw. Re-read
+// Continuation of a successful native, non-exporting draw. Re-read
 // the actual registers even on platforms where not every write is observed.
 // No hashing, no guest pointers and no assumption that DMA buffers are static.
 inline bool MatchTriangleRegisters(const RegisterFile& regs,
                                    const DrawPipelineInputs& state,
-                                   const TriangleRasterInputs& raster) {
-  return !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable &&
+                                   const TriangleRasterInputs& raster,
+                                   bool allow_scissor = false) {
+  // The target cache separately confirms the exact scissor height.
+  return (allow_scissor || !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable) &&
          !regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena &&
          state.regs == DrawPipelineInputs::CaptureRegisters(
                            regs, std::make_index_sequence<

@@ -102,6 +102,10 @@ class D3D12TextureCache final : public TextureCache {
   // (notifying the command processor about that), so this must be called before
   // binding the actual drawing pipeline.
   void RequestTextures(uint32_t used_texture_mask) override;
+  void EnableResidentDraws(bool enable) {
+    if (enable != resident_draws_) read_only_ready_ = false;
+    resident_draws_ = enable;
+  }
   bool CanRepeatReadOnlyTextures(uint32_t mask) const {
     return read_only_ready_ && mask == read_only_mask_ &&
            CanRepeatTextureInputs(mask);
@@ -601,6 +605,11 @@ class D3D12TextureCache final : public TextureCache {
     };
 
     ID3D12Resource* GetOrCreate3DAs2DResource(D3D12_RESOURCE_STATES end_state);
+    bool HasReadOnlySlice() const {
+      return texture_3d_as_2d_ && texture_3d_as_2d_->resource() &&
+             texture_3d_as_2d_->resource_state_ ==
+                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
 
     // track_usage: if false, texture won't participate in LRU cache eviction.
     explicit D3D12Texture(D3D12TextureCache& texture_cache,
@@ -864,6 +873,7 @@ class D3D12TextureCache final : public TextureCache {
 
   // MarkAsUsed is idempotent for a submission. Only the immediately
   // preceding set of non-volume, shader-readable textures qualifies.
+  bool resident_draws_ = false;
   bool read_only_ready_ = false;
   uint32_t read_only_mask_ = 0;
   std::array<D3D12TextureBinding, xenos::kTextureFetchConstantCount>

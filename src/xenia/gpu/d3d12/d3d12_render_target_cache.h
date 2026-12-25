@@ -63,9 +63,9 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
   Path GetPath() const override { return path_; }
 
-  bool CanContinueTriangleRun() const {
+  bool CanContinueTriangleRun(bool allow_scissor) const {
     return are_current_command_list_render_targets_valid_ &&
-           CanRepeatClippedTargets();
+           CanRepeatFixedTargets(allow_scissor);
   }
   void ContinueTriangleRun() {
     RecordRepeatedTargets();

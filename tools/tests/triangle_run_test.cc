@@ -6,6 +6,7 @@
 #include <random>
 
 #include "xenia/gpu/d3d12/triangle_run.h"
+#include "xenia/gpu/draw_scissor_extent.h"
 
 namespace {
 using namespace xe::gpu;
@@ -91,7 +92,39 @@ void CheckInputs() {
     pipeline = DrawPipelineInputs::Capture(
         file, nullptr, nullptr, 0, 0, false, false, false, false);
     assert(!MatchTriangleRegisters(file, pipeline, raster));
+    assert(MatchTriangleRegisters(file, pipeline, raster, true) == !plane);
   }
+}
+void CheckScissorExtent() {
+  RegisterFile file;
+  std::mt19937 rng(870137);
+  for (uint32_t i = 0; i < 200000; ++i) {
+    const int wx = int(rng() % 16384), wy = int(rng() % 16384);
+    const int sx = int(rng() % 32768) - 16384;
+    const int sy = int(rng() % 32768) - 16384;
+    const int dx = int(rng() % 32768) - 16384;
+    const int dy = int(rng() % 32768) - 16384;
+    auto pack = [](int x, int y) {
+      return (uint32_t(x) & 32767) | ((uint32_t(y) & 32767) << 16);
+    };
+    file[XE_GPU_REG_PA_SC_WINDOW_OFFSET] = pack(dx, dy);
+    file[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR] = pack(sx, sy);
+    file[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR] = pack(wx, wy);
+    file[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL] = (i & 1) << 31;
+    const int right = std::min(sx, wx + ((i & 1) ? 0 : dx));
+    const int bottom = std::min(sy, wy + ((i & 1) ? 0 : dy));
+    const uint32_t y = uint32_t(std::max(bottom, 0));
+    assert(SameScissorExtent(file, y, false) ==
+           (right < 8192 || bottom < 8192));
+    assert(!SameScissorExtent(file, y + 1, false));
+    assert(!SameScissorExtent(file, y, true));
+  }
+  file[XE_GPU_REG_PA_SC_WINDOW_OFFSET] = 0;
+  file[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR] = 0x20002000;
+  file[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR] = 0x20002000;
+  assert(!SameScissorExtent(file, 8192, false));
+  file[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR] = 0x20001FFF;
+  assert(SameScissorExtent(file, 8192, false));
 }
 void CheckRanges() {
   RegisterFile regs;
@@ -158,5 +191,6 @@ int main() {
   }
   CheckRebinding();
   CheckInputs();
+  CheckScissorExtent();
   CheckRanges();
 }

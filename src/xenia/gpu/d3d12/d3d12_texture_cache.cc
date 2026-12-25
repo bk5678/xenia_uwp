@@ -543,7 +543,6 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
     if (!binding) {
       continue;
     }
-    if (binding->key.dimension == xenos::DataDimension::k3D) read_only = false;
     D3D12Texture* binding_texture =
         static_cast<D3D12Texture*>(binding->texture);
     if (binding_texture != nullptr) {
@@ -559,6 +558,17 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
     }
     D3D12Texture* binding_texture_signed =
         static_cast<D3D12Texture*>(binding->texture_signed);
+    if (binding->key.dimension == xenos::DataDimension::k3D) {
+      // Both volume variants must already have their slice in exactly
+      // the state requested above. Never elide a failed allocation or
+      // load retry. LoadTextureData and BeginSubmission revoke this proof.
+      read_only = read_only && resident_draws_ &&
+                  cvars::gpu_3d_to_2d_texture &&
+                  (binding_texture || binding_texture_signed) &&
+                  (!binding_texture || binding_texture->HasReadOnlySlice()) &&
+                  (!binding_texture_signed ||
+                   binding_texture_signed->HasReadOnlySlice());
+    }
     if (binding_texture_signed != nullptr) {
       binding_texture_signed->MarkAsUsed();
       command_processor_.PushTransitionBarrier(

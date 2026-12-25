@@ -624,6 +624,11 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool triangle_draws_ = false;
   bool triangle_runs_ = false;
   bool packed_triangles_ = false;
+  bool resident_draws_ = false;
+  uint64_t resident_draw_count_ = 0;
+  uint64_t read_only_reuses_ = 0;
+  uint64_t resident_attempts_ = 0;
+  uint64_t resident_packets_ = 0;
   uint64_t bound_triangles_ = 0;
   uint64_t bound_views_ = 0;
   TriangleRunBudget run_budget_{};
@@ -637,6 +642,9 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint32_t late_carry_ = 0;
   bool joined_primary_ = false;
   uint64_t joined_primaries_ = 0;
+  bool TryResidentTriangle(const RegisterFile& regs,
+                           const DirectTriangleIndex& index, D3D12Shader* vs,
+                           D3D12Shader* ps);
   bool TryBoundTriangle(const RegisterFile& regs, const DirectTriangleIndex& index,
                         D3D12Shader* vs, D3D12Shader* ps);
   bool MatchTriangleRun(const RegisterFile& regs, DirectTriangleIndex& index,

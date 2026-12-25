@@ -16,10 +16,13 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/gpu/draw_scissor_extent.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/xenos.h"
+
+DECLARE_bool(execute_unclipped_draw_vs_on_cpu_with_scissor);
 
 DEFINE_bool(
     debug_msaa_2x_as_4x, false,
@@ -619,20 +622,23 @@ bool RenderTargetCache::IsDrawScaleNative() const {
                                rb_surface_info.msaa_samples);
 }
 
-bool RenderTargetCache::CanRepeatClippedTargets() const {
-  // At native resolution with clipping, the extent is a pure function of
-  // the scissor / viewport, pitch and MSAA in the matched snapshots. Never
-  // assume that an unclipped draw covers the previous vertices' Y range.
-  return host_target_reuse_ && host_target_state_valid_ &&
-         are_accumulated_render_targets_valid_ &&
-         GetPath() == Path::kHostRenderTargets && !IsDrawResolutionScaled() &&
-         !register_file().Get<reg::PA_CL_CLIP_CNTL>().clip_disable &&
-         host_target_state_.clamp_mrt ==
-             uint32_t(cvars::mrt_edram_used_range_clamp_to_min);
+bool RenderTargetCache::CanRepeatFixedTargets(bool allow_scissor) const {
+  if (!host_target_reuse_ || !host_target_state_valid_ ||
+      !are_accumulated_render_targets_valid_ ||
+      GetPath() != Path::kHostRenderTargets || IsDrawResolutionScaled() ||
+      host_target_state_.clamp_mrt !=
+          uint32_t(cvars::mrt_edram_used_range_clamp_to_min)) {
+    return false;
+  }
+  const auto& regs = register_file();
+  return !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable ||
+         (allow_scissor &&
+          SameScissorExtent(regs, host_target_state_.max_y,
+                            cvars::execute_unclipped_draw_vs_on_cpu_with_scissor));
 }
 
 void RenderTargetCache::RecordRepeatedTargets() {
-  assert_true(CanRepeatClippedTargets());
+  assert_true(CanRepeatFixedTargets(true));
   for (auto& transfers : last_update_transfers_) transfers.clear();
   reused_host_targets_ = true;
   ++host_target_hits_;
