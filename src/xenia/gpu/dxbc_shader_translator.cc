@@ -1387,6 +1387,7 @@ void DxbcShaderTranslator::PostTranslation() {
                                          << translator_binding.fetch_constant;
     }
     dxbc_shader->sampler_bindings_.clear();
+    uint64_t sampler_fetch_summary = 0;
     dxbc_shader->sampler_bindings_.reserve(sampler_bindings_.size());
     for (const SamplerBinding& translator_binding : sampler_bindings_) {
       DxbcShader::SamplerBinding& shader_binding =
@@ -1394,11 +1395,19 @@ void DxbcShaderTranslator::PostTranslation() {
       shader_binding.bindless_descriptor_index =
           translator_binding.bindless_descriptor_index;
       shader_binding.fetch_constant = translator_binding.fetch_constant;
+      const uint32_t fetch = shader_binding.fetch_constant;
+      if (fetch < 32) {
+        sampler_fetch_summary |= uint64_t(1) << fetch;
+      } else {
+        sampler_fetch_summary |= DxbcShader::kInvalidSamplerFetch;
+      }
       shader_binding.mag_filter = translator_binding.mag_filter;
       shader_binding.min_filter = translator_binding.min_filter;
       shader_binding.mip_filter = translator_binding.mip_filter;
       shader_binding.aniso_filter = translator_binding.aniso_filter;
     }
+    dxbc_shader->sampler_fetch_summary_.store(sampler_fetch_summary,
+                                             std::memory_order_release);
   }
 }
 

@@ -31,11 +31,13 @@ class RenderQueue {
   void Configure(uint32_t target) {
     if (target >= 6 && target <= 24) {
       limit_ = target;
-      target_ = limit_ < 8 ? limit_ : 8;
+      target_ = limit_ < 12 ? limit_ : 12;
+      prime_ = limit_ < 8 ? limit_ : 8;
     }
   }
   bool active() const { return target_ != 0; }
   uint32_t target() const { return target_; }
+  uint32_t prime() const { return prime_; }
 
   // These three methods also run on the XAudio2 thread. Never log, allocate,
   // touch guest state or take a lock on that thread.
@@ -79,7 +81,7 @@ class RenderQueue {
     int percent = 100;
     if (queued < target_) {
       const auto deficit = target_ - queued;
-      percent -= 8 * static_cast<int>(deficit < 5 ? deficit : 5);
+      percent -= 10 * static_cast<int>(deficit < 4 ? deficit : 4);
     } else if (queued > target_ + 1) {
       percent += 10 * static_cast<int>(queued - target_ - 1);
     }
@@ -94,12 +96,12 @@ class RenderQueue {
   bool Submitted(uint32_t queued_before, uint64_t now_us) {
     if (!active()) return false;
     ++submitted_;
-    if (submitted_ == 6 && !started_.load(std::memory_order_relaxed)) {
+    if (submitted_ == prime_ && !started_.load(std::memory_order_relaxed)) {
       started_.store(true, std::memory_order_relaxed);
       last_us_ = now_us;
       return true;
     }
-    if (submitted_ > 6 || started_.load(std::memory_order_relaxed)) {
+    if (submitted_ > prime_ || started_.load(std::memory_order_relaxed)) {
       if (!queued_before) ++empty_;
       ++samples_;
       sum_ += queued_before;
@@ -139,14 +141,17 @@ class RenderQueue {
   // extra lead for exceptional delays faster than the normal reserve.
   void Adapt(uint64_t gap, uint32_t queued, uint64_t now) {
     if (gap > 250000) return;
-    const uint32_t floor = limit_ < 8 ? limit_ : 8;
+    const uint32_t floor = limit_ < 12 ? limit_ : 12;
     const auto need = 4 + static_cast<uint32_t>(
         (gap + nominal_us_ - 1) / nominal_us_);
-    if (need >= target_ || queued <= 1) {
+    // Low queue depth can be caused by several small delays even when no
+    // individual callback misses a full mixer interval. Rebuild the lead
+    // before the last packet is requested, and let it decay after the burst.
+    if (need >= target_ || queued <= 3) {
       auto next = need;
-      if (queued <= 1 && next < target_ + 1) next = target_ + 1;
+      if (queued <= 3 && next < target_ + 2) next = target_ + 2;
       target_ = next < limit_ ? next : limit_;
-      decay_us_ = now + (target_ > 16 ? 2000000 : 4000000);
+      decay_us_ = now + (target_ > 16 ? 3500000 : 6000000);
     } else if (target_ > floor && now >= decay_us_) {
       --target_;
       decay_us_ = now + (target_ > 16 ? 350000 : 750000);
@@ -154,7 +159,8 @@ class RenderQueue {
   }
 
   uint64_t nominal_us_ = 5333, decay_us_ = 0;
-  uint32_t limit_ = 0, target_ = 0, submitted_ = 0, observed_ = 0;
+  uint32_t limit_ = 0, target_ = 0, prime_ = 0;
+  uint32_t submitted_ = 0, observed_ = 0;
   uint32_t samples_ = 0, sum_ = 0, low_ = UINT32_MAX, high_ = 0;
   uint32_t empty_ = 0, held_ = 0;
   uint64_t gap_us_ = 0, last_us_ = 0;

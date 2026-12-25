@@ -128,7 +128,7 @@ Replay Run(const Load& load, uint32_t seed, uint32_t target) {
     out.peak = std::max(out.peak, available);
     if (target) {
       assert(slots + int(available) == 64);
-      assert(start == (next_tag == 6));
+      assert(start == (next_tag == queue.prime()));
     }
     if (start) playing = true;
     RenderQueue::Stats s;
@@ -153,44 +153,44 @@ int main() {
   }
   RenderQueue adaptive;
   adaptive.Configure(16);
-  for (unsigned n=1; n<=6; ++n) {
+  for (unsigned n=1; n<=8; ++n) {
     adaptive.Submitted(n-1,n*5333);
   }
-  assert(adaptive.target()==8);
-  adaptive.Submitted(0,6*5333+90000);
+  assert(adaptive.target()==12);
+  adaptive.Submitted(0,8*5333+90000);
   assert(adaptive.target()==16);
   for (unsigned n=1;n<=4500;++n) {
-    adaptive.Submitted(10,6*5333+90000+n*5333ull);
+    adaptive.Submitted(10,8*5333+90000+n*5333ull);
   }
-  assert(adaptive.target()==8);
+  assert(adaptive.target()==12);
   RenderQueue extended;
   extended.Configure(24);
-  for (unsigned n=1; n<=6; ++n) extended.Submitted(n-1,n*5333);
-  extended.Submitted(0,6*5333+99800);
+  for (unsigned n=1; n<=8; ++n) extended.Submitted(n-1,n*5333);
+  extended.Submitted(0,8*5333+99800);
   assert(extended.target()==23);
   for (unsigned n=1; n<3000; ++n) {
-    extended.Submitted(10,6*5333+99800+n*5333ull);
+    extended.Submitted(10,8*5333+99800+n*5333ull);
   }
-  assert(extended.target()==8);
+  assert(extended.target()==12);
   RenderQueue q;
   assert(!q.active());
   q.Configure(10);
   q.ProcessingPass(640);
   for (unsigned i = 0; i < 14; ++i) {
-    assert(q.Submitted(i, i * 5333) == (i == 5));
+    assert(q.Submitted(i, i * 5333) == (i + 1 == q.prime()));
   }
   assert(!q.Plan(5333).pump);
   for (unsigned i = 0; i < 14; ++i) q.Completed();
   assert(q.depth()==0);
   q.ProcessingPass(240);
   q.VoiceError();
-  for (unsigned i=14;i<1030;++i) {
+  for (unsigned i=14;i<1032;++i) {
     assert(!q.Submitted(0, i * 5333));
     q.Completed();
   }
   RenderQueue::Stats s;
   assert(q.TakeStats(s) && s.frames==1024 && s.held==1 && s.starved==1 &&
-         s.empty==1016 && s.errors==1 && !q.TakeStats(s));
+         s.empty==1018 && s.errors==1 && !q.TakeStats(s));
   // Real-time callback and submission run concurrently.
   std::thread mixer([&] {
     for (unsigned i=0;i<100000;++i) {

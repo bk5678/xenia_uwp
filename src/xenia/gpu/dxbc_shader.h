@@ -73,6 +73,12 @@ class DxbcShader : public Shader {
       const {
     return sampler_bindings_;
   }
+  bool SamplerFetchesCovered(uint32_t available_fetches) const {
+    // The high bit indicates either unready bindings or an invalid fetch.
+    // A translator may publish bindings while another variant is compiled.
+    const uint64_t summary = sampler_fetch_summary_.load(std::memory_order_acquire);
+    return (summary & ~uint64_t(available_fetches)) == 0;
+  }
 
  protected:
   Translation* CreateTranslationInstance(uint64_t modification) override;
@@ -84,6 +90,8 @@ class DxbcShader : public Shader {
   std::vector<TextureBinding> texture_bindings_;
   std::vector<SamplerBinding> sampler_bindings_;
   uint32_t used_texture_mask_ = 0;
+  static constexpr uint64_t kInvalidSamplerFetch = uint64_t(1) << 32;
+  std::atomic<uint64_t> sampler_fetch_summary_{kInvalidSamplerFetch};
 };
 
 }  // namespace gpu

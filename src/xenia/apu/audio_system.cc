@@ -9,6 +9,8 @@
 
 #include "xenia/apu/audio_system.h"
 
+#include <algorithm>
+
 #include <limits>
 
 #include "xenia/apu/apu_flags.h"
@@ -97,16 +99,32 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
 void AudioSystem::BeginTitle(uint32_t title_id) {
   auto global_lock = global_critical_region_.Acquire();
   render_target_ = RenderQueue::Target(title_id, cvars::waw_audio_queue);
+  // This is a host mixer pump, rather than a guest priority request. Apply
+  // a small priority increase even if the title ignores guest priorities.
+  if (worker_thread_ && worker_thread_->thread()) {
+    auto* worker = worker_thread_->thread();
+    if (render_target_) {
+      if (!render_worker_boosted_) {
+        render_worker_priority_ = worker->priority();
+        render_worker_boosted_ = true;
+      }
+      worker->set_priority(std::max(render_worker_priority_,
+                                    xe::threading::ThreadPriority::kAboveNormal));
+    } else if (render_worker_boosted_) {
+      worker->set_priority(render_worker_priority_);
+      render_worker_boosted_ = false;
+    }
+  }
 }
 
 void AudioSystem::ConfigureRenderQueue(AudioDriver* driver) {
   if (!render_target_) return;
   if (auto* queue = driver->render_queue()) {
-    // No samples have been submitted yet. Start after six successful
-    // submissions. Independent (non-registered) voices remain unchanged.
+    // Start only after the registered stream has primed its initial reserve.
     driver->Pause();
     queue->Configure(render_target_);
-    XELOGI("WAW_AUDIO queue enabled limit={} prime=6", render_target_);
+    XELOGI("WAW_AUDIO queue enabled limit={} prime={}", render_target_,
+           queue->prime());
   }
 }
 

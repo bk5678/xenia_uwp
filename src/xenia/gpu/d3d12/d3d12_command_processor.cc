@@ -2984,7 +2984,7 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
   static_assert(fetch == 0 && vertex == 1 && pixel == 2 && system == 5 &&
                 boolean == 6 && D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 256);
   constexpr uint32_t all_roots = (1u << kRootParameter_Bindless_Count) - 1;
-  if (!vs || !ps || !bindless_resources_used_ ||
+  if (!vs || !bindless_resources_used_ ||
       (current_graphics_root_up_to_date_ & all_roots) != all_roots ||
       !cbuffer_binding_descriptor_indices_vertex_.up_to_date ||
       !cbuffer_binding_descriptor_indices_pixel_.up_to_date ||
@@ -2993,21 +2993,17 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
       primitive_topology_ != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
     return false;
   }
-  auto covered = [this](const D3D12Shader* shader) {
-    for (const auto& sampler : shader->GetSamplerBindingsAfterTranslation()) {
-      if (sampler.fetch_constant >= 32 ||
-          !(last_triangle_state_.used_textures &
-            (uint32_t(1) << sampler.fetch_constant))) {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (!covered(vs) || !covered(ps)) return false;
+  const uint32_t fetch_mask = last_triangle_state_.used_textures;
+  if (!vs->SamplerFetchesCovered(fetch_mask) ||
+      (ps && !ps->SamplerFetchesCovered(fetch_mask))) {
+    return false;
+  }
 
   const bool write_fetch = !cbuffer_binding_fetch_.up_to_date;
   const bool write_vs = !cbuffer_binding_float_vertex_.up_to_date;
-  const bool write_ps = !cbuffer_binding_float_pixel_.up_to_date;
+  // A depth-only PSO already has valid descriptor tables. No pixel shader
+  // reads constants here. Preserve their dirty bit for the next color draw.
+  const bool write_ps = ps && !cbuffer_binding_float_pixel_.up_to_date;
   const bool write_system = !cbuffer_binding_system_.up_to_date;
   const bool write_bool = !cbuffer_binding_bool_loop_.up_to_date;
   const uint32_t count = uint32_t(write_fetch) + uint32_t(write_vs) +
@@ -3081,7 +3077,7 @@ bool D3D12CommandProcessor::TryResidentTriangle(
   // The regular path has processed primitives, draw extent, ownership,
   // shaders, pipeline, raster state and textures. Only shorten the tail
   // when all geometry pages still share one coherent resident snapshot.
-  if (!vs || !ps || !submission_open_ || !frame_open_ || device_removed_ ||
+  if (!vs || !submission_open_ || !frame_open_ || device_removed_ ||
       shared_index_format_ != DXGI_FORMAT_R16_UINT ||
       !current_guest_pipeline_ ||
       current_guest_pipeline_ != ready_triangle_pipeline_.ready ||
@@ -6026,20 +6022,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
         (1u << kRootParameter_Bindless_ViewHeap) |
         (1u << kRootParameter_Bindless_SamplerHeap) |
         (1u << kRootParameter_Bindless_SharedMemory);
-    auto covered = [this](const D3D12Shader* shader) {
-      if (shader) {
-        for (const auto& sampler : shader->GetSamplerBindingsAfterTranslation()) {
-          if (sampler.fetch_constant >= 32 ||
-              !(last_triangle_state_.used_textures &
-                (uint32_t(1) << sampler.fetch_constant))) {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
+    const uint32_t fetch_mask = last_triangle_state_.used_textures;
     if ((current_graphics_root_up_to_date_ & tables) == tables &&
-        covered(vertex_shader) && covered(pixel_shader)) {
+        vertex_shader->SamplerFetchesCovered(fetch_mask) &&
+        (!pixel_shader || pixel_shader->SamplerFetchesCovered(fetch_mask))) {
       ++descriptor_hits_;
       BindRootConstants(root_parameter_fetch_constants,
                         root_parameter_float_constants_vertex,
