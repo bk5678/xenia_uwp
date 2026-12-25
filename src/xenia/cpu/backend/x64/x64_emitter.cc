@@ -278,7 +278,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // stock sequences for every tracing and source instrumentation mode.
   auto* ppc_builder = dynamic_cast<ppc::PPCHIRBuilder*>(builder);
   const bool fuse_conditions =
-      ppc_builder && ppc_builder->optimize_integer_branches() &&
+      ppc_builder && ppc_builder->fuse_integer_conditions() &&
       !debug_info_flags_ && !cvars::emit_source_annotations && !IsTracingData() &&
       !IsTracingInstr();
 

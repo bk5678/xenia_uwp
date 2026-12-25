@@ -1,5 +1,7 @@
 #include "XeniaUWP.h"
 
+#include "LaunchOnce.h"
+
 #include "UWPUtil.h"
 #include "WinRTKeyboard.h"
 
@@ -145,6 +147,24 @@ void UWP::StartXenia() {
 
   if (app->OnInitialize()) {
     RefreshPaths();
+    try {
+      const auto id = launch_once::Consume(
+          xe::to_path(GetLocalState()) / "xenia-launch-once.txt");
+      if (!id.empty() && !HasGamePath()) {
+        const auto game = launch_once::Find(
+            id, s_games, s_paths,
+            [](const std::string& value) { return xe::to_path(value); },
+            NormalizeScannedPath, GetTitleIdFromPath);
+        if (!game.empty()) {
+          SetAutomaticLaunch(game);
+          XELOGI("UWP: launching requested library title once");
+        } else {
+          XELOGW("UWP: no unique library title for one-time launch");
+        }
+      }
+    } catch (const std::exception&) {
+      XELOGW("UWP: one-time launch unavailable, opening the library");
+    }
     // to-do, remodel this so it doesn't instantly shutdown.
     //app->InvokeOnDestroy();
   }

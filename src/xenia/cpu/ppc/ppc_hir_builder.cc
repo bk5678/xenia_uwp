@@ -87,6 +87,7 @@ void PPCHIRBuilder::Reset() {
   label_list_ = NULL;
   with_debug_info_ = false;
   optimize_integer_branches_ = false;
+  fuse_integer_conditions_ = false;
   HIRBuilder::Reset();
 }
 
@@ -105,9 +106,10 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
 
   with_debug_info_ = (flags & EMIT_DEBUG_COMMENTS) == EMIT_DEBUG_COMMENTS;
   optimize_integer_branches_ = false;
+  fuse_integer_conditions_ = false;
   if (cvars::waw_cpu_branches && !with_debug_info_ && !cvars::debug &&
       !cvars::break_on_instruction && !cvars::store_all_context_values &&
-      !cvars::disable_context_promotion && !cvars::allow_plugins &&
+      !cvars::disable_context_promotion &&
       !cvars::writable_code_segments && !cvars::disassemble_functions &&
       !cvars::trace_functions && !cvars::trace_function_coverage &&
       !cvars::trace_function_references && !cvars::trace_function_data &&
@@ -115,8 +117,10 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     auto* module = dynamic_cast<XexModule*>(function_->module());
     if (module && module->is_executable()) {
       const auto* info = module->opt_execution_info();
-      optimize_integer_branches_ =
+      fuse_integer_conditions_ =
           info && static_cast<uint32_t>(info->title_id) == 0x4156081C;
+      optimize_integer_branches_ =
+          fuse_integer_conditions_ && !cvars::allow_plugins;
     }
   }
   if (with_debug_info_) {

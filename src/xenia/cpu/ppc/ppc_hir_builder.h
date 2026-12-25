@@ -42,7 +42,10 @@ class PPCHIRBuilder : public hir::HIRBuilder {
 
   GuestFunction* function() const { return function_; }
   bool emitting_debug_comments() const { return with_debug_info_; }
+  // Plugin calls can observe the guest context. Keep all register stores
+  // in that mode, even when a single native compare can serve the branch.
   bool optimize_integer_branches() const { return optimize_integer_branches_; }
+  bool fuse_integer_conditions() const { return fuse_integer_conditions_; }
   Function* LookupFunction(uint32_t address);
   Label* LookupLabel(uint32_t address);
 
@@ -98,6 +101,7 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   // Reset each Emit:
   bool with_debug_info_;
   bool optimize_integer_branches_ = false;
+  bool fuse_integer_conditions_ = false;
   GuestFunction* function_;
   uint64_t start_address_;
   uint64_t instr_count_;

@@ -1426,6 +1426,10 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   } else if (ex->code() == Exception::Code::kIllegalInstruction) {
     crash_msg.append("Illegal Instruction\n");
   }
+  crash_msg.append(fmt::format(
+      "Guest function: {:08X}-{:08X}, LR: {:08X}, CTR: {:08X}\n",
+      guest_function->address(), guest_function->end_address(),
+      static_cast<uint32_t>(context->lr), static_cast<uint32_t>(context->ctr)));
   crash_msg.append("Registers:\n");
   for (int i = 0; i < 32; i++) {
     crash_msg.append(fmt::format(" r{:<3} = {:016X}\n", i, context->r[i]));

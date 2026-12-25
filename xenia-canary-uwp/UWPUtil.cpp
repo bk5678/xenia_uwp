@@ -162,11 +162,14 @@ winrt::fire_and_forget PickFileAsync(
 
 bool HasGamePath() { return m_game_path != ""; }
 
-void SelectGameFromWinRT(xe::Emulator* emu) { 
-  if (m_game_path == "")
+void SelectGameFromWinRT(xe::Emulator* emu) {
+  if (m_game_path.empty()) {
     PickGame(emu);
-  else
-    emu->LaunchPath(m_game_path);
+    return;
+  }
+  std::string requested_path;
+  requested_path.swap(m_game_path);
+  emu->LaunchPath(requested_path);
 }
 
 void SelectFolder(std::function<void(std::string)> callback) {

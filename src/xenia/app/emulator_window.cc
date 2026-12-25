@@ -3233,6 +3233,7 @@ void EmulatorWindow::WinRTFrontendDialog::OnDraw(ImGuiIO& io) {
   if (UWP::HasGamePath()) {
     UWP::SelectGameFromWinRT(emulator_window_.emulator());
     Close();
+    return;
   }
 
   float display_scale = ((float)io.DisplaySize.x / 1920.0f);
