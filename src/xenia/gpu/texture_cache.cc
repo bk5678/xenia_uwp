@@ -343,6 +343,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   // Update the texture keys and the textures.
   uint32_t bindings_changed = 0;
   uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
+  reused_texture_inputs_ = !textures_remaining;
   uint32_t index = 0;
 
   Texture* textures_to_load[64];  // max bits = 32, can be unsigned + signed

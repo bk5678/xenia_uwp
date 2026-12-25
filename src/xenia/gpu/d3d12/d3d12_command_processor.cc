@@ -51,6 +51,10 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DEFINE_uint32(waw_triangle_draws, 0,
+              "WaW only. Reuse consecutive validated triangle raster state "
+              "and bindless inputs. 0 off, 1 on, 2 compare with frame report.",
+              "GPU");
 DEFINE_uint32(waw_stream_draws, 0,
               "WaW only. Validate grouped vertex ranges and repeated shader "
               "writes. 0 off, 1 on, 2 alternate with frame report.", "GPU");
@@ -697,6 +701,8 @@ void D3D12CommandProcessor::ReleaseScratchGPUBuffer(
 }
 
 void D3D12CommandProcessor::SetExternalPipeline(ID3D12PipelineState* pipeline) {
+  ++fixed_state_change_;
+  triangle_state_valid_ = false;
   if (current_external_pipeline_ != pipeline) {
     current_external_pipeline_ = pipeline;
     current_guest_pipeline_ = nullptr;
@@ -706,6 +712,8 @@ void D3D12CommandProcessor::SetExternalPipeline(ID3D12PipelineState* pipeline) {
 
 void D3D12CommandProcessor::SetExternalGraphicsRootSignature(
     ID3D12RootSignature* root_signature) {
+  ++fixed_state_change_;
+  triangle_state_valid_ = false;
   if (current_graphics_root_signature_ != root_signature) {
     current_graphics_root_signature_ = root_signature;
     deferred_command_list_.D3DSetGraphicsRootSignature(root_signature);
@@ -715,6 +723,8 @@ void D3D12CommandProcessor::SetExternalGraphicsRootSignature(
 }
 
 void D3D12CommandProcessor::SetViewport(const D3D12_VIEWPORT& viewport) {
+  ++fixed_state_change_;
+  triangle_state_valid_ = false;
 #if XE_ARCH_AMD64 == 1
   __m128 zero_register = _mm_setzero_ps();
   __m128 ff_viewport_low4 = _mm_loadu_ps(&ff_viewport_.TopLeftX);
@@ -750,6 +760,8 @@ void D3D12CommandProcessor::SetViewport(const D3D12_VIEWPORT& viewport) {
 }
 
 void D3D12CommandProcessor::SetScissorRect(const D3D12_RECT& scissor_rect) {
+  ++fixed_state_change_;
+  triangle_state_valid_ = false;
 #if XE_ARCH_AMD64 == 1
   // vtune suggested that this and SetViewport be vectorized, high retiring
   // figure
@@ -774,6 +786,8 @@ void D3D12CommandProcessor::SetScissorRect(const D3D12_RECT& scissor_rect) {
 }
 
 void D3D12CommandProcessor::SetStencilReference(uint32_t stencil_ref) {
+  ++fixed_state_change_;
+  triangle_state_valid_ = false;
   ff_stencil_ref_update_needed_ |= ff_stencil_ref_ != stencil_ref;
   if (ff_stencil_ref_update_needed_) {
     ff_stencil_ref_ = stencil_ref;
@@ -2297,6 +2311,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     stream_draw_count_ = priority_draw_count_ = 0;
     repeated_constants_ = repeated_fetches_ = 0;
     swap_tail_ms_ = 0;
+    triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
+    static_raster_hits_ = descriptor_hits_ = 0;
+    swap_source_ms_ = swap_acquire_ms_ = swap_close_ms_ = queue_execute_ms_ = 0;
     replay_serial_lists_ = replay_parallel_lists_ = 0;
     replay_total_bytes_ = replay_parallel_bytes_ = 0;
     replay_finish_ms_ = 0;
@@ -2358,6 +2375,18 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     }
     if (waw_window_.AddSwap(now)) {
       auto& sorted = waw_window_.intervals_ms;
+      // Report tail latency and the actual number of missed frame budgets,
+      // including isolated stalls invisible in the average and p95.
+      uint32_t over_30 = 0, over_40ms = 0, over_50ms = 0;
+      uint32_t streak = 0, longest_streak = 0;
+      for (double ms : sorted) {
+        const bool late = ms > (1000.0 / 30.0);
+        over_30 += uint32_t(late);
+        over_40ms += uint32_t(ms > 40.0);
+        over_50ms += uint32_t(ms > 50.0);
+        streak = late ? streak + 1 : 0;
+        longest_streak = std::max(longest_streak, streak);
+      }
       std::sort(sorted.begin(), sorted.end());
       double total = 0.0;
       for (double interval : sorted) total += interval;
@@ -2412,7 +2441,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "pipeline_checks={} pipeline_failed={} sampler_failed={} "
              "stream_draws={} priority_draws={} wide_hits={} batch_hits={} "
              "resident_hits={} locked_scans={} uploads={} "
-             "constant_repeats={} fetch_repeats={} swap_tail_ms={:.3f}",
+             "constant_repeats={} fetch_repeats={} swap_tail_ms={:.3f} "
+             "triangle_draws={} direct_indices={} raster_hits={} "
+             "descriptor_hits={} raster_checks={} raster_failed={} "
+             "swap_source_ms={:.3f} swap_acquire_ms={:.3f} "
+             "swap_close_ms={:.3f} queue_execute_ms={:.3f} "
+             "over_30_budget={} over_40ms={} over_50ms={} "
+             "late_streak={} p99_ms={:.2f}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2444,7 +2479,15 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              stream_draw_count_, priority_draw_count_, range_stats.wide_hits,
              range_stats.batch_hits, range_stats.resident_hits,
              range_stats.locked_scans, range_stats.uploads,
-             repeated_constants_, repeated_fetches_, swap_tail_ms_);
+             repeated_constants_, repeated_fetches_, swap_tail_ms_,
+             triangle_draw_count_, native_indices_, static_raster_hits_,
+             descriptor_hits_, raster_audits_, uint32_t(triangle_failed_),
+             swap_source_ms_, swap_acquire_ms_, swap_close_ms_,
+             queue_execute_ms_, over_30, over_40ms, over_50ms, longest_streak,
+             sorted[118]);
+      triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
+      static_raster_hits_ = descriptor_hits_ = 0;
+      swap_source_ms_ = swap_acquire_ms_ = swap_close_ms_ = queue_execute_ms_ = 0;
       stream_draw_count_ = priority_draw_count_ = 0;
       repeated_constants_ = repeated_fetches_ = 0;
       swap_tail_ms_ = 0;
@@ -2501,12 +2544,22 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 
   auto aspect = graphics_system_->GetScaledAspectRatio();
 
+  const auto source_ready = report ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
+  if (report) {
+    swap_source_ms_ += std::chrono::duration<double, std::milli>(
+        source_ready - swap_started).count();
+  }
   presenter->RefreshGuestOutput(
       uint32_t(swap_texture_desc.Width), uint32_t(swap_texture_desc.Height),
       aspect.first, aspect.second,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource,
-       &swap_texture_desc, report, &guest_submitted](
+       &swap_texture_desc, report, &guest_submitted, source_ready](
           ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+        if (report) {
+          swap_acquire_ms_ += std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - source_ready).count();
+        }
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
 
@@ -2815,8 +2868,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         // presenter so it can submit its own commands for displaying it to the
         // queue.
         SubmitBarriers();
+        const auto before_close = report ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
         EndSubmission(true);
-        if (report) guest_submitted = std::chrono::steady_clock::now();
+        if (report) {
+          guest_submitted = std::chrono::steady_clock::now();
+          swap_close_ms_ += std::chrono::duration<double, std::milli>(
+              guest_submitted - before_close).count();
+        }
         return true;
       });
 
@@ -2861,12 +2920,17 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
+  // An early return may have altered draw state even when it emitted nothing.
+  // Commit a replacement only on successful completion of a regular draw.
+  const uint32_t previous_fixed = fixed_state_change_;
+  const bool previous_triangle = std::exchange(triangle_state_valid_, false);
   bool sample_draw = false;
   if (waw_reporting_) {
     ++waw_window_.draws;
     if (compact_draws_) ++compact_draw_count_;
     if (fast_draws_) ++fast_draw_count_;
     if (stream_draws_) ++stream_draw_count_;
+    if (triangle_draws_) ++triangle_draw_count_;
     if (priority_owner_) ++priority_draw_count_;
     const uint32_t interval = cvars::waw_draw_sample_interval;
     if (interval) {
@@ -2937,7 +3001,49 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
 
   // Process primitives.
   PrimitiveProcessor::ProcessingResult primitive_processing_result;
-  if (!primitive_processor_->Process(primitive_processing_result)) {
+  DirectTriangleIndex direct;
+  if (triangle_draws_ && !triangle_failed_ &&
+      DirectTriangleIndex::Try(regs, D3D12SharedMemory::kBufferSize, direct)) {
+    ++native_indices_;
+    if (waw_reporting_ && (native_indices_ & 1023) == 1) {
+      // The full path owns residency and supplies the actual result here.
+      if (!primitive_processor_->Process(primitive_processing_result)) {
+        return false;
+      }
+      const auto& actual = primitive_processing_result;
+      if (actual.guest_primitive_type != xenos::PrimitiveType::kTriangleList ||
+          actual.host_primitive_type != xenos::PrimitiveType::kTriangleList ||
+          actual.host_vertex_shader_type != Shader::HostVertexShaderType::kVertex ||
+          actual.host_draw_vertex_count != direct.count ||
+          actual.guest_index_base != direct.start ||
+          actual.host_index_format != xenos::IndexFormat::kInt16 ||
+          actual.host_shader_index_endian != direct.endian ||
+          actual.host_primitive_reset_enabled || actual.line_loop_closing_index ||
+          actual.index_buffer_type !=
+              PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {
+        triangle_failed_ = true;
+        XELOGW("Direct index check failed, using general primitive processing");
+      }
+    } else {
+      if (!shared_memory_->RequestRange(direct.start, direct.count * 2u)) {
+        return false;
+      }
+      auto& result = primitive_processing_result;
+      result.guest_primitive_type = xenos::PrimitiveType::kTriangleList;
+      result.host_primitive_type = xenos::PrimitiveType::kTriangleList;
+      result.host_vertex_shader_type = Shader::HostVertexShaderType::kVertex;
+      result.tessellation_mode = regs.Get<reg::VGT_HOS_CNTL>().tess_mode;
+      result.host_draw_vertex_count = direct.count;
+      result.line_loop_closing_index = 0;
+      result.index_buffer_type =
+          PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA;
+      result.guest_index_base = direct.start;
+      result.host_index_format = xenos::IndexFormat::kInt16;
+      result.host_shader_index_endian = direct.endian;
+      result.host_primitive_reset_enabled = false;
+      result.host_index_buffer_handle = SIZE_MAX;
+    }
+  } else if (!primitive_processor_->Process(primitive_processing_result)) {
     return false;
   }
   if (!primitive_processing_result.host_draw_vertex_count) {
@@ -3106,6 +3212,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
            ? pixel_shader->GetUsedTextureMaskAfterTranslation()
            : 0);
   texture_cache_->RequestTextures(used_texture_mask);
+  const bool same_pipeline_after_textures =
+      current_guest_pipeline_ == pipeline_handle &&
+      current_graphics_root_signature_ == root_signature;
   draw_sample.Mark(4);
 
   // Bind the pipeline after configuring it and doing everything that may bind
@@ -3125,62 +3234,112 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // one scale area per segment. Split before the ROV counter index goes
   // into system constants.
   UpdateZPDScale(draw_resolution_scale_x * draw_resolution_scale_y);
-  draw_util::ViewportInfo viewport_info;
-  draw_util::GetViewportInfoArgs gviargs{};
-
-  gviargs.Setup(
-      draw_resolution_scale_x, draw_resolution_scale_y,
-      draw_resolution_scale_x > 1
-          ? texture_cache_->draw_resolution_scale_x_divisor()
-          : divisors::MagicDiv(1),
-      draw_resolution_scale_y > 1
-          ? texture_cache_->draw_resolution_scale_y_divisor()
-          : divisors::MagicDiv(1),
-      true, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, false,
-      normalized_depth_control,
-      host_render_targets_used &&
-          render_target_cache_->depth_float24_convert_in_pixel_shader(),
-      host_render_targets_used, pixel_shader && pixel_shader->writes_depth());
-  gviargs.SetupRegisterValues(regs);
-
-  if (gviargs == previous_viewport_info_args_) {
-    viewport_info = previous_viewport_info_;
-  } else {
-    draw_util::GetHostViewportInfo(&gviargs, viewport_info);
-    previous_viewport_info_args_ = gviargs;
-    previous_viewport_info_ = viewport_info;
+  // An ordinary PSO hit has already compared the shader pair and fixed
+  // pipeline registers. Track the rest independently. Always request textures,
+  // update depth query scale and process guest constant writes.
+  const bool can_cache_raster =
+      triangle_draws_ && !triangle_failed_ && candidate && primitive_polygonal &&
+      !pipeline_reuse_failed_ && !regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena &&
+      !primitive_processing_result.line_loop_closing_index;
+  TriangleRasterInputs raster;
+  bool reuse_raster = false;
+  bool check_raster = false;
+  if (can_cache_raster) {
+    raster = {draw_resolution_scale_x, draw_resolution_scale_y,
+              used_texture_mask, bound_depth_and_color_render_target_bits,
+              cvars::anisotropic_override,
+              render_target_cache_->gamma_render_target_as_unorm16(),
+              render_target_cache_->IsFixed16TruncatedToMinus1To1(),
+              cvars::gpu_3d_to_2d_texture, TriangleRasterInputs::Capture(regs)};
+    reuse_raster =
+        previous_triangle && previous_fixed == fixed_state_change_ &&
+        use_previous && !audit_pipeline &&
+        same_pipeline_after_textures && texture_cache_->reused_texture_inputs() &&
+        !ff_viewport_update_needed_ && !ff_scissor_update_needed_ &&
+        !ff_blend_factor_update_needed_ && !ff_stencil_ref_update_needed_ &&
+        last_triangle_state_ == raster;
+    if (reuse_raster) {
+      ++static_raster_hits_;
+      check_raster = waw_reporting_ && (static_raster_hits_ & 255) == 1;
+      if (UpdateTriangleIndices(regs,
+                                primitive_processing_result.host_shader_index_endian,
+                                system_constants_)) {
+        cbuffer_binding_system_.up_to_date = false;
+      }
+    }
   }
-  // todo: use SIMD for getscissor + scaling here, should reduce code size more
-  draw_util::Scissor scissor;
-  draw_util::GetScissor(regs, scissor);
-#if XE_ARCH_AMD64 == 1
-  __m128i* scisp = (__m128i*)&scissor;
-  *scisp = _mm_mullo_epi32(
-      *scisp, _mm_setr_epi32(draw_resolution_scale_x, draw_resolution_scale_y,
-                             draw_resolution_scale_x, draw_resolution_scale_y));
-#else
-  scissor.offset[0] *= draw_resolution_scale_x;
-  scissor.offset[1] *= draw_resolution_scale_y;
-  scissor.extent[0] *= draw_resolution_scale_x;
-  scissor.extent[1] *= draw_resolution_scale_y;
-#endif
-  // Update viewport, scissor, blend factor and stencil reference.
-  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal,
-                           normalized_depth_control, normalized_color_mask,
-                           bound_depth_and_color_render_target_bits);
+  if (!reuse_raster || check_raster) {
+    // The scratch copy is only needed on sparse integrity checks.
+    alignas(16) unsigned char predicted[sizeof(system_constants_)];
+    size_t before_fixed = 0;
+    if (check_raster) {
+      ++raster_audits_;
+      std::memcpy(predicted, &system_constants_, sizeof(predicted));
+      before_fixed = deferred_command_list_.recorded_bytes();
+    }
+    draw_util::ViewportInfo viewport_info;
+    draw_util::GetViewportInfoArgs gviargs{};
 
-  // Update system constants before uploading them.
-  // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
-  UpdateSystemConstantValues(
-      memexport_used, primitive_polygonal,
-      primitive_processing_result.line_loop_closing_index,
-      primitive_processing_result.host_shader_index_endian, viewport_info,
-      used_texture_mask, normalized_depth_control, normalized_color_mask,
-      apply_host_depth_polygon_offset ? &host_depth_polygon_offset : nullptr);
+    gviargs.Setup(
+        draw_resolution_scale_x, draw_resolution_scale_y,
+        draw_resolution_scale_x > 1
+            ? texture_cache_->draw_resolution_scale_x_divisor()
+            : divisors::MagicDiv(1),
+        draw_resolution_scale_y > 1
+            ? texture_cache_->draw_resolution_scale_y_divisor()
+            : divisors::MagicDiv(1),
+        true, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, false,
+        normalized_depth_control,
+        host_render_targets_used &&
+            render_target_cache_->depth_float24_convert_in_pixel_shader(),
+        host_render_targets_used, pixel_shader && pixel_shader->writes_depth());
+    gviargs.SetupRegisterValues(regs);
+
+    if (gviargs == previous_viewport_info_args_) {
+      viewport_info = previous_viewport_info_;
+    } else {
+      draw_util::GetHostViewportInfo(&gviargs, viewport_info);
+      previous_viewport_info_args_ = gviargs;
+      previous_viewport_info_ = viewport_info;
+    }
+    // todo: use SIMD for getscissor + scaling here, should reduce code size more
+    draw_util::Scissor scissor;
+    draw_util::GetScissor(regs, scissor);
+  #if XE_ARCH_AMD64 == 1
+    __m128i* scisp = (__m128i*)&scissor;
+    *scisp = _mm_mullo_epi32(
+        *scisp, _mm_setr_epi32(draw_resolution_scale_x, draw_resolution_scale_y,
+                               draw_resolution_scale_x, draw_resolution_scale_y));
+  #else
+    scissor.offset[0] *= draw_resolution_scale_x;
+    scissor.offset[1] *= draw_resolution_scale_y;
+    scissor.extent[0] *= draw_resolution_scale_x;
+    scissor.extent[1] *= draw_resolution_scale_y;
+  #endif
+    // Update viewport, scissor, blend factor and stencil reference.
+    UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal,
+                             normalized_depth_control, normalized_color_mask,
+                             bound_depth_and_color_render_target_bits);
+
+    // Update system constants before uploading them.
+    // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
+    UpdateSystemConstantValues(
+        memexport_used, primitive_polygonal,
+        primitive_processing_result.line_loop_closing_index,
+        primitive_processing_result.host_shader_index_endian, viewport_info,
+        used_texture_mask, normalized_depth_control, normalized_color_mask,
+        apply_host_depth_polygon_offset ? &host_depth_polygon_offset : nullptr);
+    if (check_raster &&
+        (std::memcmp(predicted, &system_constants_, sizeof(predicted)) ||
+         before_fixed != deferred_command_list_.recorded_bytes())) {
+      triangle_failed_ = true;
+      XELOGW("Raster state check failed, retaining full setup");
+    }
+  }
 
   // Update constant buffers, descriptors and root parameters.
   if (!UpdateBindings(vertex_shader, pixel_shader, root_signature,
-                      memexport_used)) {
+                      memexport_used, reuse_raster && !check_raster)) {
     return false;
   }
   draw_sample.Mark(5);
@@ -3543,6 +3702,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
 
+  if (can_cache_raster && !triangle_failed_ && submission_open_ &&
+      current_guest_pipeline_ == pipeline_handle) {
+    if (!reuse_raster) last_triangle_state_ = raster;
+    triangle_state_valid_ = true;
+  }
   if (replay_eligible_ && submission_open_ &&
       deferred_command_list_.recorded_bytes() - replay_published_ >= 32768) {
     PublishReplayPrefix();
@@ -4092,6 +4256,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         (cvars::waw_stream_draws == 1 ||
          (cvars::waw_stream_draws == 2 && waw_reporting_ &&
           replay_compare_enabled_));
+    ++fixed_state_change_;
+    triangle_state_valid_ = false;
+    triangle_draws_ =
+        fast_draws_ && (cvars::waw_triangle_draws == 1 ||
+                        (cvars::waw_triangle_draws == 2 && waw_reporting_ &&
+                         replay_compare_enabled_));
     shared_memory_->EnableStreamChecks(stream_draws_);
     texture_cache_->EnableStreamChecks(stream_draws_);
     render_target_cache_->EnableHostTargetReuse(
@@ -4305,7 +4475,13 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
           std::chrono::steady_clock::now() - start).count();
     }
     ID3D12CommandList* execute_command_lists[] = {command_list_};
+    const auto before_execute = waw_reporting_ ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
+    if (waw_reporting_) {
+      queue_execute_ms_ += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - before_execute).count();
+    }
     command_allocator_writable_first_->last_usage_submission =
         GetCurrentSubmission();
     if (command_allocator_submitted_last_) {
@@ -5195,10 +5371,54 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
   }
 }
 
+void D3D12CommandProcessor::BindRootConstants(
+    uint32_t root_parameter_fetch_constants,
+    uint32_t root_parameter_float_constants_vertex,
+    uint32_t root_parameter_float_constants_pixel,
+    uint32_t root_parameter_system_constants,
+    uint32_t root_parameter_bool_loop_constants) {
+  if (!(current_graphics_root_up_to_date_ &
+        (1u << root_parameter_fetch_constants))) {
+    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
+        root_parameter_fetch_constants, cbuffer_binding_fetch_.address);
+    current_graphics_root_up_to_date_ |= 1u << root_parameter_fetch_constants;
+  }
+  if (!(current_graphics_root_up_to_date_ &
+        (1u << root_parameter_float_constants_vertex))) {
+    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
+        root_parameter_float_constants_vertex,
+        cbuffer_binding_float_vertex_.address);
+    current_graphics_root_up_to_date_ |=
+        1u << root_parameter_float_constants_vertex;
+  }
+  if (!(current_graphics_root_up_to_date_ &
+        (1u << root_parameter_float_constants_pixel))) {
+    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
+        root_parameter_float_constants_pixel,
+        cbuffer_binding_float_pixel_.address);
+    current_graphics_root_up_to_date_ |=
+        1u << root_parameter_float_constants_pixel;
+  }
+  if (!(current_graphics_root_up_to_date_ &
+        (1u << root_parameter_system_constants))) {
+    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
+        root_parameter_system_constants, cbuffer_binding_system_.address);
+    current_graphics_root_up_to_date_ |= 1u << root_parameter_system_constants;
+  }
+  if (!(current_graphics_root_up_to_date_ &
+        (1u << root_parameter_bool_loop_constants))) {
+    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
+        root_parameter_bool_loop_constants, cbuffer_binding_bool_loop_.address);
+    current_graphics_root_up_to_date_ |= 1u
+                                         << root_parameter_bool_loop_constants;
+  }
+}
+
 bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                            const D3D12Shader* pixel_shader,
                                            ID3D12RootSignature* root_signature,
-                                           bool shared_memory_is_uav) {
+                                           bool shared_memory_is_uav,
+                                           bool same_inputs) {
   const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
   const RegisterFile& regs = *register_file_;
@@ -5419,6 +5639,42 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     current_shared_memory_binding_is_uav_ = shared_memory_is_uav;
     current_graphics_root_up_to_date_ &=
         ~(1u << root_parameter_shared_memory_and_bindful_edram);
+  }
+
+  // Retain descriptor tables only when the same shader pair sees the same
+  // texture inputs. Sampler-only fetch slots need independent validation, so
+  // use the full path for those. All five constant buffers remain dynamic.
+  if (same_inputs && bindless_resources_used_ &&
+      cbuffer_binding_descriptor_indices_vertex_.up_to_date &&
+      cbuffer_binding_descriptor_indices_pixel_.up_to_date) {
+    constexpr uint32_t tables =
+        (1u << kRootParameter_Bindless_DescriptorIndicesVertex) |
+        (1u << kRootParameter_Bindless_DescriptorIndicesPixel) |
+        (1u << kRootParameter_Bindless_ViewHeap) |
+        (1u << kRootParameter_Bindless_SamplerHeap) |
+        (1u << kRootParameter_Bindless_SharedMemory);
+    auto covered = [this](const D3D12Shader* shader) {
+      if (shader) {
+        for (const auto& sampler : shader->GetSamplerBindingsAfterTranslation()) {
+          if (sampler.fetch_constant >= 32 ||
+              !(last_triangle_state_.used_textures &
+                (uint32_t(1) << sampler.fetch_constant))) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    if ((current_graphics_root_up_to_date_ & tables) == tables &&
+        covered(vertex_shader) && covered(pixel_shader)) {
+      ++descriptor_hits_;
+      BindRootConstants(root_parameter_fetch_constants,
+                        root_parameter_float_constants_vertex,
+                        root_parameter_float_constants_pixel,
+                        root_parameter_system_constants,
+                        root_parameter_bool_loop_constants);
+      return true;
+    }
   }
 
   // Get textures and samplers used by the vertex shader, check if the last used
@@ -5737,41 +5993,11 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
   }
 
   // Update the root parameters.
-  if (!(current_graphics_root_up_to_date_ &
-        (1u << root_parameter_fetch_constants))) {
-    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
-        root_parameter_fetch_constants, cbuffer_binding_fetch_.address);
-    current_graphics_root_up_to_date_ |= 1u << root_parameter_fetch_constants;
-  }
-  if (!(current_graphics_root_up_to_date_ &
-        (1u << root_parameter_float_constants_vertex))) {
-    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
-        root_parameter_float_constants_vertex,
-        cbuffer_binding_float_vertex_.address);
-    current_graphics_root_up_to_date_ |=
-        1u << root_parameter_float_constants_vertex;
-  }
-  if (!(current_graphics_root_up_to_date_ &
-        (1u << root_parameter_float_constants_pixel))) {
-    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
-        root_parameter_float_constants_pixel,
-        cbuffer_binding_float_pixel_.address);
-    current_graphics_root_up_to_date_ |=
-        1u << root_parameter_float_constants_pixel;
-  }
-  if (!(current_graphics_root_up_to_date_ &
-        (1u << root_parameter_system_constants))) {
-    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
-        root_parameter_system_constants, cbuffer_binding_system_.address);
-    current_graphics_root_up_to_date_ |= 1u << root_parameter_system_constants;
-  }
-  if (!(current_graphics_root_up_to_date_ &
-        (1u << root_parameter_bool_loop_constants))) {
-    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(
-        root_parameter_bool_loop_constants, cbuffer_binding_bool_loop_.address);
-    current_graphics_root_up_to_date_ |= 1u
-                                         << root_parameter_bool_loop_constants;
-  }
+  BindRootConstants(root_parameter_fetch_constants,
+                    root_parameter_float_constants_vertex,
+                    root_parameter_float_constants_pixel,
+                    root_parameter_system_constants,
+                    root_parameter_bool_loop_constants);
   if (!(current_graphics_root_up_to_date_ &
         (1u << root_parameter_shared_memory_and_bindful_edram))) {
     assert_true(current_shared_memory_binding_is_uav_.has_value());

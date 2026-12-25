@@ -31,6 +31,7 @@
 #include "xenia/gpu/d3d12/deferred_command_list.h"
 #include "xenia/gpu/d3d12/draw_pipeline_inputs.h"
 #include "xenia/gpu/d3d12/ordered_replay.h"
+#include "xenia/gpu/d3d12/triangle_raster.h"
 #include "xenia/gpu/d3d12/pipeline_cache.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/dxbc_shader.h"
@@ -484,7 +485,12 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool UpdateBindings(const D3D12Shader* vertex_shader,
                       const D3D12Shader* pixel_shader,
                       ID3D12RootSignature* root_signature,
-                      bool shared_memory_is_uav);
+                      bool shared_memory_is_uav, bool same_inputs);
+  void BindRootConstants(uint32_t root_parameter_fetch_constants,
+                         uint32_t root_parameter_float_constants_vertex,
+                         uint32_t root_parameter_float_constants_pixel,
+                         uint32_t root_parameter_system_constants,
+                         uint32_t root_parameter_bool_loop_constants);
   XE_COLD
   XE_NOINLINE
   void UpdateBindings_UpdateRootBindful();
@@ -613,6 +619,20 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool compact_draws_ = false;
   bool fast_draws_ = false;
   bool stream_draws_ = false;
+  bool triangle_draws_ = false;
+  bool triangle_failed_ = false;
+  bool triangle_state_valid_ = false;
+  uint32_t fixed_state_change_ = 0;
+  TriangleRasterInputs last_triangle_state_{};
+  uint64_t triangle_draw_count_ = 0;
+  uint64_t native_indices_ = 0;
+  uint64_t static_raster_hits_ = 0;
+  uint64_t descriptor_hits_ = 0;
+  uint64_t raster_audits_ = 0;
+  double swap_source_ms_ = 0;
+  double swap_acquire_ms_ = 0;
+  double swap_close_ms_ = 0;
+  double queue_execute_ms_ = 0;
   bool priority_period_ = false;
   uint32_t priority_owner_ = 0;
   uint64_t stream_draw_count_ = 0;

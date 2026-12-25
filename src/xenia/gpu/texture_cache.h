@@ -132,6 +132,9 @@ class TextureCache {
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
+  // Report the result of the most recent request, including any invalidations
+  // observed while processing it. Only consumed on the command thread.
+  bool reused_texture_inputs() const { return reused_texture_inputs_; }
 
   // "ActiveTexture" means as of the latest RequestTextures call.
 
@@ -711,6 +714,7 @@ class TextureCache {
       texture_bindings_;
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
   // constants again and again.
+  bool reused_texture_inputs_ = false;
   uint32_t texture_bindings_in_sync_ = 0;
 };
 
