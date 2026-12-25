@@ -76,9 +76,11 @@ class SharedMemory {
   // until the upload has completed.
   bool RequestRange(uint32_t start, uint32_t length,
                     bool lock_through_upload = false);
+  void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
   struct RangeRequestStats {
     uint64_t requests = 0;
     uint64_t cache_hits = 0;
+    uint64_t page_hits = 0;
   };
   // Called only on the GPU command processor thread, like RequestRange.
   RangeRequestStats ConsumeRangeRequestStats() {
@@ -231,6 +233,7 @@ class SharedMemory {
            *system_page_flags_valid_and_gpu_written_ = nullptr;
   unsigned num_system_page_flags_ = 0;
   // Writers hold global_critical_region_. Exact-key probes use atomic loads.
+  bool single_word_page_check_ = false;
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.
   RangeRequestStats range_request_stats_;

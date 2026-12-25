@@ -9,6 +9,8 @@
 
 #include "xenia/cpu/xex_module.h"
 
+#include <cstring>
+
 #include "third_party/fmt/include/fmt/format.h"
 
 #include "xenia/base/byte_order.h"
@@ -48,6 +50,7 @@ DEFINE_bool(
     "CPU");
 
 DECLARE_bool(allow_plugins);
+DECLARE_bool(inline_register_helpers);
 
 DECLARE_bool(disable_context_promotion);
 
@@ -2015,6 +2018,63 @@ bool XexModule::FindSaveRest() {
       function->SetSaverest(cpu::SaveRestoreType::VMX, true, n);
       address += 2 * 4;
     }
+  }
+  // Some linkers omit the low-register entries or put padding between
+  // save and restore functions. A complete short tail is sufficient for
+  // the same inline operation. Only check whole code sections, include
+  // the exact LR/return sequence, and never replace an existing symbol.
+  if (cvars::inline_register_helpers && !cvars::writable_code_segments) {
+    static_assert(xe::countof(gprlr_code_values) == 41);
+    static_assert(xe::countof(fpr_code_values) == 38);
+    uint32_t additional_entries = 0;
+    if (!gplr_start || !fpr_start) {
+      for (uint32_t i = 0, page = 0; i < sec_header->page_descriptor_count;
+           ++i) {
+        xex2_page_descriptor desc;
+        desc.value = xe::byte_swap(sec_header->page_descriptors[i].value);
+        const uint32_t base = base_address_ + (page * page_size);
+        page += desc.page_count;
+        if (desc.info != XEX_SECTION_CODE || !desc.page_count) continue;
+        const auto* words = memory_->TranslateVirtual<const uint32_t*>(base);
+        const size_t count = size_t(desc.page_count) * page_size / 4;
+        auto match = [&](const uint32_t* sequence, size_t length,
+                         SaveRestoreType type, bool restore) {
+          if (length > count) return;
+          for (size_t pos = 0; pos <= count - length; ++pos) {
+            if (words[pos] != sequence[0] ||
+                std::memcmp(words + pos, sequence, length * sizeof(uint32_t))) {
+              continue;
+            }
+            for (uint32_t entry = 0; entry < 8; ++entry) {
+              uint32_t start = base + uint32_t((pos + entry) * 4);
+              Function* fn = nullptr;
+              if (DeclareFunction(start, &fn) != Symbol::Status::kNew) continue;
+              fn->set_end_address(base + uint32_t((pos + length - 1) * 4));
+              fn->set_behavior(
+                  !restore ? Function::Behavior::kProlog
+                           : type == SaveRestoreType::GPR
+                                 ? Function::Behavior::kEpilogReturn
+                                 : Function::Behavior::kEpilog);
+              fn->SetSaverest(type, restore, uint8_t(24 + entry));
+              fn->set_status(Symbol::Status::kDeclared);
+              resolve_on_exit.push_back(start);
+              ++additional_entries;
+            }
+            pos += length - 1;
+          }
+        };
+        if (!gplr_start) {
+          match(gprlr_code_values + 10, 10, SaveRestoreType::GPR, false);
+          match(gprlr_code_values + 30, 11, SaveRestoreType::GPR, true);
+        }
+        if (!fpr_start) {
+          match(fpr_code_values + 10, 9, SaveRestoreType::FPR, false);
+          match(fpr_code_values + 29, 9, SaveRestoreType::FPR, true);
+        }
+      }
+    }
+    XELOGI("PPC register helpers: full_gpr={} full_fpr={} extra_entries={}",
+           gplr_start != 0, fpr_start != 0, additional_entries);
   }
   if (cvars::enable_early_precompilation) {
     for (auto&& to_ensure_precompiled : resolve_on_exit) {

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "xenia/base/assert.h"
+#include "xenia/gpu/d3d12/sampler_parameter_memo.h"
 #include "xenia/gpu/d3d12/d3d12_shader.h"
 #include "xenia/gpu/d3d12/d3d12_shared_memory.h"
 #include "xenia/gpu/register_file.h"
@@ -124,8 +125,14 @@ class D3D12TextureCache final : public TextureCache {
       const D3D12Shader::TextureBinding& host_shader_binding);
   void PrefetchSamplerParameters(
       const D3D12Shader::SamplerBinding& binding) const;
+  uint64_t sampler_memo_hits() const { return sampler_memo_.hits; }
+  uint64_t sampler_memo_lookups() const { return sampler_memo_.lookups; }
+  bool sampler_memo_failed() const { return sampler_memo_failed_; }
+  void ResetSamplerCounters() {
+    sampler_memo_.hits = sampler_memo_.lookups = 0;
+  }
   SamplerParameters GetSamplerParameters(
-      const D3D12Shader::SamplerBinding& binding) const;
+      const D3D12Shader::SamplerBinding& binding, bool use_memo);
   void WriteSampler(SamplerParameters parameters,
                     D3D12_CPU_DESCRIPTOR_HANDLE handle) const;
 
@@ -822,6 +829,8 @@ class D3D12TextureCache final : public TextureCache {
   bool bindless_resources_used_;
 
   // Bits per format, for checking if the host format should be point-filtered.
+  SamplerParameterMemo sampler_memo_;
+  bool sampler_memo_failed_ = false;
   uint64_t host_filterable_unsigned_ = 0;
   uint64_t host_filterable_signed_ = 0;
 

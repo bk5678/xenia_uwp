@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/shared_memory.h"
+#include "xenia/gpu/shared_page_validity.h"
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
@@ -141,7 +142,8 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   validated_range_cache_.Clear();
 
   for (unsigned i = 0; i < num_system_page_flags_; ++i) {
-    system_page_flags_valid_[i] = system_page_flags_valid_and_gpu_written_[i];
+    SharedPageValidity::StoreLocked(
+        system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i]);
   }
 }
 
@@ -341,7 +343,8 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
         valid_bits &= (uint64_t(1) << ((valid_page_last & 63) + 1)) - 1;
       }
       // SystemPageFlagsBlock& block = system_page_flags_[i];
-      system_page_flags_valid_[i] |= valid_bits;
+      auto& word = system_page_flags_valid_[i];
+      SharedPageValidity::StoreLocked(word, SharedPageValidity::Load(word) | valid_bits);
       if (written_by_gpu) {
         system_page_flags_valid_and_gpu_written_[i] |= valid_bits;
       } else {
@@ -404,6 +407,15 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   uint32_t page_first = start >> page_size_log2_;
   uint32_t page_last = (start + length - 1) >> page_size_log2_;
 
+  // Keep host allocation, bounds checking and all upload work on the
+  // original path. A positive single-word answer is a coherent snapshot
+  // even if the CPU invalidates a different page in this block.
+  if (single_word_page_check_ &&
+      SharedPageValidity::Covers(system_page_flags_valid_, page_first, page_last)) {
+    ++range_request_stats_.cache_hits;
+    ++range_request_stats_.page_hits;
+    return true;
+  }
   // Publication and eviction are serialized with the validity bits. A hit
   // is a snapshot, just as when releasing the lock after the validity scan.
   // Do not skip allocation, bounds checks or watch installation.
@@ -465,7 +477,8 @@ bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
     if (i == block_last && (page_last & 63) != 63) {
       valid_mask &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    if ((system_page_flags_valid_[i] & valid_mask) != valid_mask) {
+    if ((SharedPageValidity::Load(system_page_flags_valid_[i]) & valid_mask) !=
+        valid_mask) {
       return false;
     }
   }
@@ -489,7 +502,7 @@ void SharedMemory::TryFindUploadRange(const uint32_t& block_first,
                                       unsigned int& current_upload_range,
                                       std::pair<uint32_t, uint32_t>* uploads) {
   for (uint32_t i = block_first; i <= block_last; ++i) {
-    uint64_t block_valid = system_page_flags_valid_[i];
+    uint64_t block_valid = SharedPageValidity::Load(system_page_flags_valid_[i]);
     if (i == block_first) {
       uint64_t block_before = mod_shift_left(uint64_t(1), page_first) - 1;
       block_valid |= block_before;
@@ -617,7 +630,8 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    system_page_flags_valid_[i] &= ~invalidate_bits;
+    auto& word = system_page_flags_valid_[i];
+    SharedPageValidity::StoreLocked(word, SharedPageValidity::Load(word) & ~invalidate_bits);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
   }
 
@@ -642,9 +656,10 @@ void SharedMemory::PrepareForTraceDownload() {
   validated_range_cache_.Clear();
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
-    uint64_t previously_valid_block = system_page_flags_valid_[i];
+    uint64_t previously_valid_block =
+        SharedPageValidity::Load(system_page_flags_valid_[i]);
     uint64_t gpu_written_block = system_page_flags_valid_and_gpu_written_[i];
-    system_page_flags_valid_[i] = gpu_written_block;
+    SharedPageValidity::StoreLocked(system_page_flags_valid_[i], gpu_written_block);
 
     // Fire watches on the invalidated pages.
     uint64_t fire_watches_block = previously_valid_block & ~gpu_written_block;

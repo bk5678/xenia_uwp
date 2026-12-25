@@ -774,12 +774,32 @@ void D3D12TextureCache::PrefetchSamplerParameters(
                                        binding.fetch_constant * 6]);
 }
 D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParameters(
-    const D3D12Shader::SamplerBinding& binding) const {
+    const D3D12Shader::SamplerBinding& binding, bool use_memo) {
   const auto& regs = register_file();
   xenos::xe_gpu_texture_fetch_t fetch =
       regs.GetTextureFetch(binding.fetch_constant);
 
   SamplerParameters parameters;
+  const bool cacheable =
+      use_memo && !sampler_memo_failed_ &&
+      binding.fetch_constant < sampler_memo_.slots.size() &&
+      fetch.type == xenos::FetchConstantType::kTexture &&
+      fetch.dimension != xenos::DataDimension::k1D;
+  SamplerParameterMemo::Key memo_key;
+  bool audit_sample = false;
+  uint32_t sampled_value = 0;
+  const int32_t aniso_override = cvars::anisotropic_override;
+  if (cacheable) {
+    memo_key = SamplerParameterMemo::Capture(fetch, binding, aniso_override);
+    if (sampler_memo_.Lookup(binding.fetch_constant, memo_key,
+                             sampled_value)) {
+      if ((sampler_memo_.hits & 1023) != 1) {
+        parameters.value = sampled_value;
+        return parameters;
+      }
+      audit_sample = true;
+    }
+  }
 
   xenos::ClampMode fetch_clamp_x, fetch_clamp_y, fetch_clamp_z;
   texture_util::GetClampModesForDimension(fetch, fetch_clamp_x, fetch_clamp_y,
@@ -830,10 +850,10 @@ D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParameters(
           : binding.aniso_filter;
   // Apply anisotropic override, but only for mipmapped textures
   // that are already using bilinear/trilinear filtering.
-  if (cvars::anisotropic_override > -1 && cvars::anisotropic_override < 6 &&
+  if (aniso_override > -1 && aniso_override < 6 &&
       has_mips && !mip_base_map && min_mag_linear &&
       mip_filter_bilinear_or_trilinear) {
-    aniso_filter = xenos::AnisoFilter(cvars::anisotropic_override);
+    aniso_filter = xenos::AnisoFilter(aniso_override);
   }
   aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax_16_1);
   parameters.aniso_filter = aniso_filter;
@@ -869,6 +889,13 @@ D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParameters(
     }
   }
 
+  if (audit_sample && parameters.value != sampled_value) {
+    sampler_memo_failed_ = true;
+    XELOGW("Sampler comparison failed, retaining full sampler setup");
+  }
+  if (cacheable && !sampler_memo_failed_) {
+    sampler_memo_.Remember(binding.fetch_constant, memo_key, parameters.value);
+  }
   return parameters;
 }
 

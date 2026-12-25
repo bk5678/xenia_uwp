@@ -51,6 +51,9 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DEFINE_uint32(waw_fast_draws, 0,
+              "WaW only. Reuse validated triangle pipeline inputs and page "
+              "validity. 0 off, 1 on, 2 alternate with frame report.", "GPU");
 DEFINE_uint32(waw_reuse_targets, 0,
               "WaW only. Reuse identical host render target ownership decisions. "
               "0 off, 1 on, 2 alternate with frame report.", "GPU");
@@ -2256,10 +2259,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     shared_memory_->ConsumeRangeRequestStats();
     Clock::ConsumeTickReadEstimate();
     render_target_cache_->ConsumeHostTargetHits();
+    texture_cache_->ResetSamplerCounters();
     waw_reporting_ = report;
     measure_ring_idle_ = report;
     ring_idle_ms_ = register_wait_ms_ = 0;
     ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
+    fast_draw_count_ = pipeline_candidates_ = pipeline_hits_ = pipeline_checks_ = 0;
   }
   if (report) {
     const double now = std::chrono::duration<double, std::milli>(
@@ -2357,7 +2362,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "overlap_bytes={} total_bytes={} replay_finish_ms={:.3f} "
              "ring_idle_ms={:.3f} ring_idle_count={} compact_draws={} "
              "index_reuses={} packed_uploads={} target_hits={} "
-             "swap_work_ms={:.3f} register_wait_ms={:.3f}",
+             "swap_work_ms={:.3f} register_wait_ms={:.3f} "
+             "fast_draws={} pipeline_candidates={} pipeline_hits={} "
+             "page_hits={} sampler_hits={} sampler_lookups={} "
+             "pipeline_checks={} pipeline_failed={} sampler_failed={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2380,9 +2388,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              ring_idle_ms_, ring_idle_count_, compact_draw_count_,
              index_reuses_, packed_uploads_,
              render_target_cache_->ConsumeHostTargetHits(),
-             waw_window_.swap_work_ms, register_wait_ms_);
+             waw_window_.swap_work_ms, register_wait_ms_, fast_draw_count_,
+             pipeline_candidates_, pipeline_hits_, range_stats.page_hits,
+             texture_cache_->sampler_memo_hits(),
+             texture_cache_->sampler_memo_lookups(), pipeline_checks_,
+             uint32_t(pipeline_reuse_failed_),
+             uint32_t(texture_cache_->sampler_memo_failed()));
+      texture_cache_->ResetSamplerCounters();
       ring_idle_ms_ = register_wait_ms_ = 0;
       ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
+      fast_draw_count_ = pipeline_candidates_ = pipeline_hits_ = pipeline_checks_ = 0;
       // Two independent comparisons in one run. When both are enabled
       // exercise serial, overlap, compact, combined, then repeat.
       if (cvars::waw_ordered_replay != 2 || replay_compare_enabled_) {
@@ -2784,6 +2799,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   if (waw_reporting_) {
     ++waw_window_.draws;
     if (compact_draws_) ++compact_draw_count_;
+    if (fast_draws_) ++fast_draw_count_;
     const uint32_t interval = cvars::waw_draw_sample_interval;
     if (interval) {
       sample_draw = (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1;
@@ -2876,30 +2892,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
           regs, primitive_polygonal, normalized_depth_control,
           normalized_color_mask, host_depth_polygon_offset);
 
-  // Shader modifications.
-  uint32_t ps_param_gen_pos = UINT32_MAX;
-  uint32_t interpolator_mask =
-      pixel_shader ? (vertex_shader->writes_interpolators() &
-                      pixel_shader->GetInterpolatorInputMask(
-                          regs.Get<reg::SQ_PROGRAM_CNTL>(),
-                          regs.Get<reg::SQ_CONTEXT_MISC>(), ps_param_gen_pos))
-                   : 0;
-  DxbcShaderTranslator::Modification vertex_shader_modification =
-      pipeline_cache_->GetCurrentVertexShaderModification(
-          *vertex_shader, primitive_processing_result.host_vertex_shader_type,
-          interpolator_mask);
-  DxbcShaderTranslator::Modification pixel_shader_modification =
-      pixel_shader
-          ? pipeline_cache_->GetCurrentPixelShaderModification(
-                *pixel_shader, interpolator_mask, ps_param_gen_pos,
-                normalized_depth_control, apply_host_depth_polygon_offset)
-          : DxbcShaderTranslator::Modification(0);
-
   draw_sample.Mark(1);
   // Set up the render targets - this may perform dispatches and draws.
   if (!render_target_cache_->Update(is_rasterization_done,
                                     normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
+    ready_triangle_pipeline_.Reset();
     return false;
   }
 
@@ -2907,52 +2905,129 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // from the render target cache), translating the shaders - doing this now to
   // obtain the used textures.
   draw_sample.Mark(2);
-  D3D12Shader::D3D12Translation* vertex_shader_translation =
-      static_cast<D3D12Shader::D3D12Translation*>(
-          vertex_shader->GetOrCreateTranslation(
-              vertex_shader_modification.value));
-  D3D12Shader::D3D12Translation* pixel_shader_translation =
-      pixel_shader ? static_cast<D3D12Shader::D3D12Translation*>(
-                         pixel_shader->GetOrCreateTranslation(
-                             pixel_shader_modification.value))
-                   : nullptr;
+  const bool host_render_targets_used =
+      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
   uint32_t bound_depth_and_color_render_target_bits;
-  uint32_t bound_depth_and_color_render_target_formats
-      [1 + xenos::kMaxColorRenderTargets];
-  bool host_render_targets_used = render_target_cache_->GetPath() ==
-                                  RenderTargetCache::Path::kHostRenderTargets;
-  if (host_render_targets_used) {
-    bound_depth_and_color_render_target_bits =
-        render_target_cache_->GetLastUpdateBoundRenderTargets(
-            bound_depth_and_color_render_target_formats);
-  } else {
-    bound_depth_and_color_render_target_bits = 0;
-  }
   void* pipeline_handle;
   ID3D12RootSignature* root_signature;
-  if (!pipeline_cache_->ConfigurePipeline(
-          vertex_shader_translation, pixel_shader_translation,
-          primitive_processing_result, normalized_depth_control,
-          normalized_color_mask, apply_host_depth_polygon_offset,
-          bound_depth_and_color_render_target_bits,
-          bound_depth_and_color_render_target_formats, &pipeline_handle,
-          &root_signature)) {
-    return false;
+  // Only immutable, already-ready asynchronous pipelines. Never reuse
+  // across submissions, a changed target set or an external pipeline.
+  const bool candidate =
+      fast_draws_ && !pipeline_reuse_failed_ && host_render_targets_used &&
+      is_rasterization_done &&
+      !memexport_used && cvars::async_shader_compilation &&
+      primitive_type == xenos::PrimitiveType::kTriangleList &&
+      regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
+          xenos::PrimitiveType::kTriangleList &&
+      primitive_processing_result.host_primitive_type ==
+          xenos::PrimitiveType::kTriangleList &&
+      primitive_processing_result.host_vertex_shader_type ==
+          Shader::HostVertexShaderType::kVertex &&
+      !primitive_processing_result.host_primitive_reset_enabled;
+  DrawPipelineInputs inputs;
+  bool use_previous = false;
+  if (candidate) {
+    ++pipeline_candidates_;
+    inputs = DrawPipelineInputs::Capture(
+        regs, vertex_shader, pixel_shader, normalized_depth_control.value,
+        normalized_color_mask, apply_host_depth_polygon_offset,
+        cvars::force_depth_clamp,
+        render_target_cache_->depth_float24_convert_in_pixel_shader(),
+        render_target_cache_->depth_float24_round());
+    use_previous = ready_triangle_pipeline_.Take(
+                       current_guest_pipeline_, inputs,
+                       render_target_cache_->SameHostTargets()) &&
+                   pipeline_cache_->GetD3D12PipelineByHandle(
+                       current_guest_pipeline_) != nullptr;
+  } else {
+    ready_triangle_pipeline_.Reset();
   }
-
-  if (cvars::async_shader_compilation) {
-    if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
-      if (waw_reporting_) ++waw_window_.pending_pipeline_draws;
-      XELOGGPU(
-          "Skipping draw - pipeline not ready: VS {:016X} mod {:016X}, PS "
-          "{:016X} mod {:016X}",
-          vertex_shader->ucode_data_hash(), vertex_shader_modification.value,
-          pixel_shader ? pixel_shader->ucode_data_hash() : 0,
-          pixel_shader_modification.value);
-      return true;
-    }
-    // Re-fetch root signature now that pipeline is ready.
+  // In measurement mode periodically run a hit through the full path,
+  // compare the actual resolved handle, and use the full result.
+  if (use_previous) ++pipeline_hits_;
+  const bool audit_pipeline =
+      use_previous && waw_reporting_ && ((pipeline_hits_ & 511) == 1);
+  if (use_previous && !audit_pipeline) {
+    pipeline_handle = current_guest_pipeline_;
+    bound_depth_and_color_render_target_bits =
+        ready_triangle_pipeline_.bound_targets;
     root_signature = pipeline_cache_->GetRootSignatureByHandle(pipeline_handle);
+    ready_triangle_pipeline_.ready = pipeline_handle;
+  } else {
+    // Shader modifications.
+    uint32_t ps_param_gen_pos = UINT32_MAX;
+    uint32_t interpolator_mask =
+        pixel_shader ? (vertex_shader->writes_interpolators() &
+                        pixel_shader->GetInterpolatorInputMask(
+                            regs.Get<reg::SQ_PROGRAM_CNTL>(),
+                            regs.Get<reg::SQ_CONTEXT_MISC>(), ps_param_gen_pos))
+                     : 0;
+    DxbcShaderTranslator::Modification vertex_shader_modification =
+        pipeline_cache_->GetCurrentVertexShaderModification(
+            *vertex_shader, primitive_processing_result.host_vertex_shader_type,
+            interpolator_mask);
+    DxbcShaderTranslator::Modification pixel_shader_modification =
+        pixel_shader
+            ? pipeline_cache_->GetCurrentPixelShaderModification(
+                  *pixel_shader, interpolator_mask, ps_param_gen_pos,
+                  normalized_depth_control, apply_host_depth_polygon_offset)
+            : DxbcShaderTranslator::Modification(0);
+
+    D3D12Shader::D3D12Translation* vertex_shader_translation =
+        static_cast<D3D12Shader::D3D12Translation*>(
+            vertex_shader->GetOrCreateTranslation(
+                vertex_shader_modification.value));
+    D3D12Shader::D3D12Translation* pixel_shader_translation =
+        pixel_shader ? static_cast<D3D12Shader::D3D12Translation*>(
+                           pixel_shader->GetOrCreateTranslation(
+                               pixel_shader_modification.value))
+                     : nullptr;
+    uint32_t bound_depth_and_color_render_target_formats
+        [1 + xenos::kMaxColorRenderTargets];
+    if (host_render_targets_used) {
+      bound_depth_and_color_render_target_bits =
+          render_target_cache_->GetLastUpdateBoundRenderTargets(
+              bound_depth_and_color_render_target_formats);
+    } else {
+      bound_depth_and_color_render_target_bits = 0;
+    }
+    if (!pipeline_cache_->ConfigurePipeline(
+            vertex_shader_translation, pixel_shader_translation,
+            primitive_processing_result, normalized_depth_control,
+            normalized_color_mask, apply_host_depth_polygon_offset,
+            bound_depth_and_color_render_target_bits,
+            bound_depth_and_color_render_target_formats, &pipeline_handle,
+            &root_signature)) {
+      return false;
+    }
+
+    if (cvars::async_shader_compilation) {
+      if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+        if (waw_reporting_) ++waw_window_.pending_pipeline_draws;
+        XELOGGPU(
+            "Skipping draw - pipeline not ready: VS {:016X} mod {:016X}, PS "
+            "{:016X} mod {:016X}",
+            vertex_shader->ucode_data_hash(), vertex_shader_modification.value,
+            pixel_shader ? pixel_shader->ucode_data_hash() : 0,
+            pixel_shader_modification.value);
+        return true;
+      }
+      // Re-fetch root signature now that pipeline is ready.
+      root_signature = pipeline_cache_->GetRootSignatureByHandle(pipeline_handle);
+    }
+    if (audit_pipeline) {
+      ++pipeline_checks_;
+      if (current_guest_pipeline_ != pipeline_handle ||
+          ready_triangle_pipeline_.bound_targets !=
+              bound_depth_and_color_render_target_bits) {
+        pipeline_reuse_failed_ = true;
+        XELOGW("Pipeline comparison failed, retaining full pipeline setup");
+      }
+    }
+    if (candidate && !pipeline_reuse_failed_) {
+      ready_triangle_pipeline_.Remember(
+          inputs, pipeline_handle, bound_depth_and_color_render_target_bits);
+    }
   }
 
   // Update the textures - this may bind pipelines.
@@ -3933,9 +4008,16 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         (cvars::waw_compact_draws == 1 ||
          (cvars::waw_compact_draws == 2 && waw_reporting_ &&
           compact_compare_enabled_));
+    ready_triangle_pipeline_.Reset();
+    fast_draws_ =
+        static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
+        (cvars::waw_fast_draws == 1 ||
+         (cvars::waw_fast_draws == 2 && waw_reporting_ &&
+          replay_compare_enabled_));
+    shared_memory_->EnablePageCheck(fast_draws_);
     render_target_cache_->EnableHostTargetReuse(
         static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
-        (cvars::waw_reuse_targets == 1 ||
+        (fast_draws_ || cvars::waw_reuse_targets == 1 ||
          (cvars::waw_reuse_targets == 2 && waw_reporting_ &&
           replay_compare_enabled_)));
     deferred_command_list_.Reset();
@@ -5285,7 +5367,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
         texture_cache_->PrefetchSamplerParameters(samplers_vertex[i + 2]);
       }
       D3D12TextureCache::SamplerParameters parameters =
-          texture_cache_->GetSamplerParameters(samplers_vertex[i]);
+          texture_cache_->GetSamplerParameters(samplers_vertex[i], fast_draws_);
       if (current_samplers_vertex_[i] != parameters) {
         cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
         bindful_samplers_written_vertex_ = false;
@@ -5323,7 +5405,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
               samplers_pixel_derefed[i + 2]);
         }
         D3D12TextureCache::SamplerParameters parameters =
-            texture_cache_->GetSamplerParameters(samplers_pixel_derefed[i]);
+            texture_cache_->GetSamplerParameters(samplers_pixel_derefed[i], fast_draws_);
         if (current_samplers_pixel_[i] != parameters) {
           current_samplers_pixel_[i] = parameters;
           cbuffer_binding_descriptor_indices_pixel_.up_to_date = false;

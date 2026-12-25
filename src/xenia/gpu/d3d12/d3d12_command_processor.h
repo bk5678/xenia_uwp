@@ -29,6 +29,7 @@
 #include "xenia/gpu/d3d12/d3d12_texture_cache.h"
 #include "xenia/gpu/d3d12/d3d12_zpd_query_pool.h"
 #include "xenia/gpu/d3d12/deferred_command_list.h"
+#include "xenia/gpu/d3d12/draw_pipeline_inputs.h"
 #include "xenia/gpu/d3d12/ordered_replay.h"
 #include "xenia/gpu/d3d12/pipeline_cache.h"
 #include "xenia/gpu/draw_util.h"
@@ -610,6 +611,13 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool replay_compare_enabled_ = false;
   bool compact_compare_enabled_ = false;
   bool compact_draws_ = false;
+  bool fast_draws_ = false;
+  DrawPipelineMemo ready_triangle_pipeline_;
+  uint64_t fast_draw_count_ = 0;
+  uint64_t pipeline_candidates_ = 0;
+  uint64_t pipeline_hits_ = 0;
+  uint64_t pipeline_checks_ = 0;
+  bool pipeline_reuse_failed_ = false;
   DXGI_FORMAT shared_index_format_ = DXGI_FORMAT_UNKNOWN;
   uint64_t index_reuses_ = 0;
   uint64_t packed_uploads_ = 0;
