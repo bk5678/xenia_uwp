@@ -29,6 +29,7 @@
 #include "xenia/gpu/d3d12/d3d12_texture_cache.h"
 #include "xenia/gpu/d3d12/d3d12_zpd_query_pool.h"
 #include "xenia/gpu/d3d12/deferred_command_list.h"
+#include "xenia/gpu/d3d12/ordered_replay.h"
 #include "xenia/gpu/d3d12/pipeline_cache.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/dxbc_shader.h"
@@ -600,6 +601,19 @@ class D3D12CommandProcessor final : public CommandProcessor {
   ID3D12GraphicsCommandList1* command_list_1_ = nullptr;
   ID3D12GraphicsCommandList2* command_list_2_ = nullptr;
   DeferredCommandList deferred_command_list_;
+
+  void PublishReplayPrefix();
+  size_t replay_published_ = 0;
+  ID3D12PipelineState* replay_pipeline_ = nullptr;
+  bool replay_eligible_ = false;
+  bool replay_worker_failed_ = false;
+  bool replay_compare_enabled_ = false;
+  uint64_t replay_parallel_lists_ = 0;
+  uint64_t replay_serial_lists_ = 0;
+  uint64_t replay_total_bytes_ = 0;
+  uint64_t replay_parallel_bytes_ = 0;
+  double replay_finish_ms_ = 0;
+  std::unique_ptr<OrderedReplay> replay_worker_;
 
   // Should bindless textures and samplers be used - many times faster
   // UpdateBindings than bindful (that becomes a significant bottleneck with

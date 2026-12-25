@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
@@ -50,6 +51,10 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DEFINE_uint32(waw_ordered_replay, 0,
+              "WaW only, with async pipelines. 0: serial recording, "
+              "1: overlap completed command prefixes, 2: alternate in "
+              "120-swap measurement windows with waw_frame_report.", "GPU");
 DECLARE_bool(shared_memory_range_cache);
 DEFINE_uint32(waw_draw_sample_interval, 0,
               "Diagnostic draw wall-time sampling interval. 0 disables; "
@@ -1688,6 +1693,10 @@ bool D3D12CommandProcessor::SetupContext() {
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  // Join before releasing command storage, pipeline objects or D3D interfaces.
+  replay_worker_.reset();
+  replay_published_ = 0;
+  replay_eligible_ = false;
 
   for (auto& pair : readback_buffers_) {
     ui::d3d12::util::ReleaseAndNull(pair.second.buffers[0]);
@@ -2261,6 +2270,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_cpu_baseline_valid_ = false;
     waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
+    replay_compare_enabled_ = false;
+    replay_serial_lists_ = replay_parallel_lists_ = 0;
+    replay_total_bytes_ = replay_parallel_bytes_ = 0;
+    replay_finish_ms_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
     Clock::ConsumeTickReadEstimate();
     waw_reporting_ = report;
@@ -2357,7 +2370,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "range_requests={} range_cache_hits={} "
              "guest_threads_cpu_ms={:.3f} guest_top_cpu_ms={} "
              "primary_ends={} primary_submits={} anchored_clock={} "
-             "tick_reads_est={}",
+             "tick_reads_est={} overlap_lists={} serial_lists={} "
+             "overlap_bytes={} total_bytes={} replay_finish_ms={:.3f}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2374,7 +2388,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              range_stats.requests, range_stats.cache_hits,
              guest_threads_cpu_ms, guest_top,
              waw_window_.primary_ends, waw_window_.primary_submits,
-             Clock::IsAnchored(), Clock::ConsumeTickReadEstimate());
+             Clock::IsAnchored(), Clock::ConsumeTickReadEstimate(),
+             replay_parallel_lists_, replay_serial_lists_,
+             replay_parallel_bytes_, replay_total_bytes_, replay_finish_ms_);
+      replay_compare_enabled_ = !replay_compare_enabled_;
+      replay_serial_lists_ = replay_parallel_lists_ = 0;
+      replay_total_bytes_ = replay_parallel_bytes_ = 0;
+      replay_finish_ms_ = 0;
       waw_render_cpu_ticks_ = render_cpu_ticks;
       waw_process_cpu_ticks_ = process_cpu_ticks;
       waw_cpu_baseline_valid_ = cpu_valid;
@@ -3353,7 +3373,44 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
 
+  if (replay_eligible_ && submission_open_ &&
+      deferred_command_list_.recorded_bytes() - replay_published_ >= 32768) {
+    PublishReplayPrefix();
+  }
   return true;
+}
+
+void D3D12CommandProcessor::PublishReplayPrefix() {
+  // IssueDraw has finished populating all arguments. The command stream
+  // never reallocates. Only the worker may touch the D3D command list
+  // from first publication until Drain returns at EndSubmission.
+  if (!replay_published_) {
+    if (!command_allocator_writable_first_) return;
+    if (!replay_worker_) {
+      try {
+        replay_worker_ = std::make_unique<OrderedReplay>(
+            [this](size_t begin, size_t end) {
+              deferred_command_list_.ExecuteRange(
+                  command_list_, command_list_1_, command_list_2_, begin, end,
+                  replay_pipeline_);
+            });
+      } catch (const std::exception&) {
+        replay_worker_failed_ = true;
+        replay_eligible_ = false;
+        XELOGW("Ordered command replay unavailable; retaining serial replay");
+        return;
+      }
+    }
+    auto* allocator = command_allocator_writable_first_->command_allocator;
+    if (FAILED(allocator->Reset()) ||
+        FAILED(command_list_->Reset(allocator, nullptr))) {
+      replay_eligible_ = false;
+      return;
+    }
+    replay_pipeline_ = nullptr;
+  }
+  replay_published_ = deferred_command_list_.recorded_bytes();
+  replay_worker_->Publish(replay_published_);
 }
 
 void D3D12CommandProcessor::InitializeTrace() {
@@ -3846,7 +3903,16 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // Start a new deferred command list - will submit it to the real one in the
     // end of the submission (when async pipeline creation requests are
     // fulfilled).
+    assert_zero(replay_published_);
     deferred_command_list_.Reset();
+    // In async mode IssueDraw checks that a pipeline is ready before
+    // recording it. Non-async mode may resolve handles only at EndSubmission.
+    replay_eligible_ =
+        !replay_worker_failed_ && cvars::async_shader_compilation &&
+        static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
+        (cvars::waw_ordered_replay == 1 ||
+         (cvars::waw_ordered_replay == 2 && waw_reporting_ &&
+          replay_compare_enabled_));
 
     // Resume the active query segment.
     if (GetZPDMode() != ZPDMode::kFake && zpd_active_segment_.logical_active) {
@@ -4016,11 +4082,33 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     // happens between Xenia submissions.
     ID3D12CommandAllocator* command_allocator =
         command_allocator_writable_first_->command_allocator;
-    command_allocator->Reset();
-    command_list_->Reset(command_allocator, nullptr);
-    deferred_command_list_.Execute(command_list_, command_list_1_,
-                                   command_list_2_);
+    const auto start = waw_reporting_ ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    size_t offset = 0;
+    if (replay_published_) {
+      offset = replay_worker_->Drain();
+      assert_true(offset == replay_published_);
+      replay_published_ = 0;
+    } else {
+      command_allocator->Reset();
+      command_list_->Reset(command_allocator, nullptr);
+      replay_pipeline_ = nullptr;
+    }
+    const size_t end = deferred_command_list_.recorded_bytes();
+    // Record the final partial span on this thread. Pipeline state carries
+    // across all spans, including draws immediately after a boundary.
+    deferred_command_list_.ExecuteRange(command_list_, command_list_1_,
+                                       command_list_2_, offset, end,
+                                       replay_pipeline_);
     command_list_->Close();
+    if (waw_reporting_) {
+      if (offset) ++replay_parallel_lists_;
+      else ++replay_serial_lists_;
+      replay_total_bytes_ += end;
+      replay_parallel_bytes_ += offset;
+      replay_finish_ms_ += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+    }
     ID3D12CommandList* execute_command_lists[] = {command_list_};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
     command_allocator_writable_first_->last_usage_submission =

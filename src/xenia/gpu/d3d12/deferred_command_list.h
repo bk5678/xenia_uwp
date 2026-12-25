@@ -39,9 +39,14 @@ class DeferredCommandList {
                       size_t initial_size_bytes = MAX_SIZEOF_COMMANDLIST);
 
   void Reset();
-  void Execute(ID3D12GraphicsCommandList* command_list,
-               ID3D12GraphicsCommandList1* command_list_1,
-               ID3D12GraphicsCommandList2* command_list_2);
+  size_t recorded_bytes() const { return command_stream_.size(); }
+  // Offsets must be complete command boundaries. No stream size reads here:
+  // the producer may be appending to the same fixed-address backing store.
+  void ExecuteRange(ID3D12GraphicsCommandList* command_list,
+                    ID3D12GraphicsCommandList1* command_list_1,
+                    ID3D12GraphicsCommandList2* command_list_2,
+                    size_t begin, size_t end,
+                    ID3D12PipelineState*& current_pipeline_state);
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(
       D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
