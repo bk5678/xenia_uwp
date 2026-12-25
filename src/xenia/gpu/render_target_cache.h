@@ -10,6 +10,7 @@
 #ifndef XENIA_GPU_RENDER_TARGET_CACHE_H_
 #define XENIA_GPU_RENDER_TARGET_CACHE_H_
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -209,6 +210,14 @@ class RenderTargetCache {
   virtual void ClearCache();
 
   virtual void BeginFrame();
+
+  void EnableHostTargetReuse(bool enable) {
+    if (!enable) host_target_state_valid_ = false;
+    host_target_reuse_ = enable;
+  }
+  uint64_t ConsumeHostTargetHits() {
+    return std::exchange(host_target_hits_, uint64_t(0));
+  }
 
   virtual bool Update(bool is_rasterization_done,
                       reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -555,7 +564,9 @@ class RenderTargetCache {
   virtual bool IsHostDepthEncodingDifferent(
       xenos::DepthRenderTargetFormat format) const = 0;
 
+  bool ReusedHostTargets() const { return reused_host_targets_; }
   void ResetAccumulatedRenderTargets() {
+    host_target_state_valid_ = false;
     are_accumulated_render_targets_valid_ = false;
   }
   RenderTarget* const* last_update_accumulated_render_targets() const {
@@ -772,6 +783,27 @@ class RenderTargetCache {
   RenderTarget*
       last_update_accumulated_render_targets_[1 +
                                               xenos::kMaxColorRenderTargets];
+
+  // Only the last host-target update may be reused. Every mutation of
+  // ownership or accumulated target bindings invalidates this answer.
+  struct HostTargetState {
+    uint32_t pitch;
+    uint32_t samples;
+    uint32_t native;
+    uint32_t used;
+    uint32_t wide;
+    uint32_t clamp_mrt;
+    uint32_t max_y;
+    std::array<uint32_t, 1 + xenos::kMaxColorRenderTargets> bases;
+    std::array<uint32_t, 1 + xenos::kMaxColorRenderTargets> formats;
+    bool operator==(const HostTargetState&) const = default;
+  };
+  HostTargetState host_target_state_ = {};
+  bool host_target_reuse_ = false;
+  bool host_target_state_valid_ = false;
+  bool reused_host_targets_ = false;
+  uint64_t host_target_hits_ = 0;
+
   // If false, the next update must copy last_update_used_render_targets_ to
   // last_update_accumulated_render_targets_ - it's not beneficial or even
   // incorrect to keep the previously bound render targets.

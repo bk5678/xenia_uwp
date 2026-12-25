@@ -51,6 +51,9 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DEFINE_uint32(waw_reuse_targets, 0,
+              "WaW only. Reuse identical host render target ownership decisions. "
+              "0 off, 1 on, 2 alternate with frame report.", "GPU");
 DEFINE_uint32(waw_compact_draws, 0,
               "WaW only. Reuse shared index views and group contiguous "
               "float constants. 0 off, 1 on, 2 alternating with frame report.",
@@ -2252,9 +2255,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     replay_finish_ms_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
     Clock::ConsumeTickReadEstimate();
+    render_target_cache_->ConsumeHostTargetHits();
     waw_reporting_ = report;
     measure_ring_idle_ = report;
-    ring_idle_ms_ = 0;
+    ring_idle_ms_ = register_wait_ms_ = 0;
     ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
   }
   if (report) {
@@ -2352,7 +2356,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "tick_reads_est={} overlap_lists={} serial_lists={} "
              "overlap_bytes={} total_bytes={} replay_finish_ms={:.3f} "
              "ring_idle_ms={:.3f} ring_idle_count={} compact_draws={} "
-             "index_reuses={} packed_uploads={}",
+             "index_reuses={} packed_uploads={} target_hits={} "
+             "swap_work_ms={:.3f} register_wait_ms={:.3f}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2373,8 +2378,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              replay_parallel_lists_, replay_serial_lists_,
              replay_parallel_bytes_, replay_total_bytes_, replay_finish_ms_,
              ring_idle_ms_, ring_idle_count_, compact_draw_count_,
-             index_reuses_, packed_uploads_);
-      ring_idle_ms_ = 0;
+             index_reuses_, packed_uploads_,
+             render_target_cache_->ConsumeHostTargetHits(),
+             waw_window_.swap_work_ms, register_wait_ms_);
+      ring_idle_ms_ = register_wait_ms_ = 0;
       ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
       // Two independent comparisons in one run. When both are enabled
       // exercise serial, overlap, compact, combined, then repeat.
@@ -2398,6 +2405,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     return;
   }
 
+  const auto swap_started = report ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
   // In case the swap command is the only one in the frame.
   if (!BeginSubmission(true)) {
     return;
@@ -2737,6 +2746,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
   EndSubmission(true);
+  if (report) {
+    waw_window_.swap_work_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - swap_started).count();
+  }
 }
 
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
@@ -3920,6 +3933,11 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         (cvars::waw_compact_draws == 1 ||
          (cvars::waw_compact_draws == 2 && waw_reporting_ &&
           compact_compare_enabled_));
+    render_target_cache_->EnableHostTargetReuse(
+        static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
+        (cvars::waw_reuse_targets == 1 ||
+         (cvars::waw_reuse_targets == 2 && waw_reporting_ &&
+          replay_compare_enabled_)));
     deferred_command_list_.Reset();
     // In async mode IssueDraw checks that a pipeline is ready before
     // recording it. Non-async mode may resolve handles only at EndSubmission.

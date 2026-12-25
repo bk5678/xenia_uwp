@@ -528,6 +528,7 @@ void RenderTargetCache::InitializeCommon() {
 }
 
 void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
+  host_target_state_valid_ = false;
   ownership_ranges_.clear();
   if (!shutting_down) {
     ownership_ranges_.emplace(
@@ -547,6 +548,7 @@ void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
 void RenderTargetCache::ShutdownCommon() { DestroyAllRenderTargets(true); }
 
 void RenderTargetCache::ClearCache() {
+  host_target_state_valid_ = false;
   // Keep only render targets currently owning any EDRAM data.
   if (!render_targets_.empty()) {
     std::unordered_set<RenderTargetKey, RenderTargetKey::Hasher>
@@ -622,6 +624,9 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                uint32_t normalized_color_mask,
                                const Shader& vertex_shader) {
   const RegisterFile& regs = register_file();
+  reused_host_targets_ = false;
+  const bool previous_state_valid =
+      std::exchange(host_target_state_valid_, false);
   bool interlock_barrier_only = GetPath() == Path::kPixelShaderInterlock;
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
@@ -821,6 +826,36 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   // normal for estimated EDRAM ranges of render targets to intersect if drawing
   // without a viewport (as there's nothing to clamp the estimated height) and
   // multiple render targets are bound.
+  // The live draw extent (including CPU VS estimation, when needed) was
+  // evaluated above. Reuse only the ownership and binding decision. No
+  // previous transfer can be repeated: the per-slot lists were cleared.
+  HostTargetState target_state;
+  const bool remember_targets = host_target_reuse_ && !interlock_barrier_only;
+  if (remember_targets) {
+    target_state = {};
+    target_state.pitch = pitch_tiles_at_32bpp;
+    target_state.samples = uint32_t(msaa_samples);
+    target_state.native = uint32_t(scale_native);
+    target_state.used = depth_and_color_rts_used_bits;
+    target_state.wide = rts_are_64bpp;
+    target_state.clamp_mrt = uint32_t(cvars::mrt_edram_used_range_clamp_to_min);
+    target_state.max_y = height_used;
+    uint32_t remaining = depth_and_color_rts_used_bits;
+    uint32_t slot;
+    while (xe::bit_scan_forward(remaining, &slot)) {
+      remaining &= remaining - 1;
+      target_state.bases[slot] = edram_bases[slot];
+      target_state.formats[slot] = resource_formats[slot];
+    }
+    if (previous_state_valid && are_accumulated_render_targets_valid_ &&
+        target_state == host_target_state_) {
+      host_target_state_valid_ = true;
+      reused_host_targets_ = true;
+      ++host_target_hits_;
+      return true;
+    }
+  }
+
   std::pair<uint32_t, uint32_t>
       edram_bases_sorted[1 + xenos::kMaxColorRenderTargets];
   uint32_t edram_bases_sorted_count = 0;
@@ -1008,6 +1043,10 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                 last_update_used_render_targets_,
                 sizeof(last_update_accumulated_render_targets_));
     are_accumulated_render_targets_valid_ = true;
+  }
+  if (remember_targets) {
+    host_target_state_ = target_state;
+    host_target_state_valid_ = true;
   }
 
   return true;
@@ -1459,6 +1498,7 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
   }
   // Change ownership, but don't transfer the contents - they will be replaced
   // anyway.
+  host_target_state_valid_ = false;
   ownership_ranges_.clear();
   ownership_ranges_.emplace(
       std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
@@ -1468,6 +1508,7 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
 }
 
 void RenderTargetCache::PixelShaderInterlockFullEdramBarrierPlaced() {
+  host_target_state_valid_ = false;
   assert_true(GetPath() == Path::kPixelShaderInterlock);
   // Clear ownership - any overlap of data written before the barrier is safe.
   OwnershipRange empty_range(xenos::kEdramTileCount, RenderTargetKey(),
@@ -1591,6 +1632,7 @@ void RenderTargetCache::ChangeOwnership(
     RenderTargetKey dest, uint32_t start_tiles_base_relative,
     uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
     const Transfer::Rectangle* resolve_clear_cutout) {
+  host_target_state_valid_ = false;
   // xenos::kEdramTileCount with length 0 is fine if both the start and the end
   // are clamped to xenos::kEdramTileCount.
   assert_true(start_tiles_base_relative <=

@@ -715,6 +715,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
                 : register_file_->values[poll_reg_addr];
 
   bool matched = false;
+  bool measuring_wait = false;
+  std::chrono::steady_clock::time_point wait_started;
 
   do {
     uint32_t value = value_ref;
@@ -732,6 +734,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     matched = MatchValueAndRef(value & mask, ref, wait_info);
 
     if (!matched) {
+      if (measure_ring_idle_ && !measuring_wait) {
+        wait_started = std::chrono::steady_clock::now();
+        measuring_wait = true;
+      }
       // Wait.
       if (wait >= 0x100) {
         PrepareForWait();
@@ -751,7 +757,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
       }
     }
   } while (!matched);
-
+  if (measuring_wait) {
+    register_wait_ms_ += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - wait_started).count();
+  }
   return true;
 }
 XE_NOINLINE

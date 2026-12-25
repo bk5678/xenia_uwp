@@ -36,6 +36,7 @@ struct GuestSwapWindow {
   GuestWaitCounter submission_wait;
   GuestWaitCounter query_pool_wait;
   GuestWaitCounter query_resolve_wait;
+  double swap_work_ms = 0;
   double previous_ms = -1.0;
 
   bool AddSwap(double now) {
@@ -53,6 +54,7 @@ struct GuestSwapWindow {
     draw_samples = 0;
     primary_ends = 0;
     primary_submits = 0;
+    swap_work_ms = 0;
     draw_phase_ms = {};
     submission_wait = {};
     query_pool_wait = {};

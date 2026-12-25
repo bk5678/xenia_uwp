@@ -299,6 +299,7 @@ class CommandProcessor {
   // Command-thread-only. Measure idle time separately from D3D fences.
   bool measure_ring_idle_ = false;
   double ring_idle_ms_ = 0;
+  double register_wait_ms_ = 0;
   uint64_t ring_idle_count_ = 0;
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
