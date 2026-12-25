@@ -117,7 +117,15 @@ bool XmaContextNew::Work() {
 
   std::lock_guard<xe_mutex> lock(lock_);
   set_is_enabled(false);
+  return DecodeLocked(false);
+}
 
+bool XmaContextNew::WorkDirect() {
+  std::lock_guard<xe_mutex> lock(lock_);
+  return is_allocated() && DecodeLocked(true);
+}
+
+bool XmaContextNew::DecodeLocked(bool direct) {
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
@@ -183,7 +191,7 @@ bool XmaContextNew::Work() {
     const uint32_t pre_decode_offset = data.input_buffer_read_offset;
     const uint8_t pre_remaining_subframes = current_frame_remaining_subframes_;
 
-    Decode(&data);
+    Decode(&data, direct);
     Consume(&output_rb, &data);
 
     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
@@ -365,7 +373,7 @@ void XmaContextNew::Consume(RingBuffer* XE_RESTRICT output_rb,
            output_rb->write_offset(), current_frame_remaining_subframes_);
 }
 
-void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
+void XmaContextNew::Decode(XMA_CONTEXT_DATA* data, bool direct) {
   SCOPE_profile_cpu_f("apu");
 
   // No available data.
@@ -558,15 +566,29 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
     }
   }
 
-  // Copy current packet to buffer
-  std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader,
-              kBytesPerPacketData);
+  const uint32_t frame_size = packet_info.current_frame_size_;
+  if (direct && frame_size >= kBitsPerFrameHeader &&
+      frame_size <= stream.BitsRemaining()) {
+    // A contiguous frame is already visible to the reader. Clear the two
+    // bytes that Copy may merge into, and the padding required by FFmpeg.
+    // The middle is overwritten in full. Packet-spanning frames still use
+    // the original combination path.
+    const size_t bytes = ((stream.offset_bits() & 7) + frame_size + 7) >> 3;
+    static_assert(kBytesPerPacket + AV_INPUT_BUFFER_PADDING_SIZE + 1 <=
+                  sizeof(xma_frame_));
+    xma_frame_[1] = 0;
+    std::memset(xma_frame_.data() + bytes, 0, AV_INPUT_BUFFER_PADDING_SIZE + 1);
+  } else {
+    // Copy current packet to buffer
+    std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader,
+                kBytesPerPacketData);
 
-  stream = BitStream(input_buffer_.data(),
-                     (kBitsPerPacket - kBitsPerPacketHeader) * 2);
-  stream.SetOffset(relative_offset - kBitsPerPacketHeader);
+    stream = BitStream(input_buffer_.data(),
+                       (kBitsPerPacket - kBitsPerPacketHeader) * 2);
+    stream.SetOffset(relative_offset - kBitsPerPacketHeader);
 
-  xma_frame_.fill(0);
+    xma_frame_.fill(0);
+  }
 
   XELOGAPU(
       "XmaContext {}: Reading Frame {}/{} (size: {}) From Packet "

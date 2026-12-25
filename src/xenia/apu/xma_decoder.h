@@ -15,6 +15,7 @@
 #include <queue>
 
 #include "xenia/apu/xma_context.h"
+#include "xenia/apu/xma_dispatch.h"
 #include "xenia/apu/xma_register_file.h"
 #include "xenia/base/bit_map.h"
 #include "xenia/kernel/xthread.h"
@@ -24,6 +25,7 @@ namespace xe {
 namespace apu {
 
 struct XMA_CONTEXT_DATA;
+class XmaContextNew;
 
 class XmaDecoder {
  public:
@@ -48,6 +50,7 @@ class XmaDecoder {
   void WriteRegister(uint32_t addr, uint32_t value);
 
   bool is_paused() const { return paused_.load(std::memory_order_acquire); }
+  void BeginTitle(uint32_t title_id);
   void Pause();
   void Resume();
 
@@ -82,6 +85,9 @@ class XmaDecoder {
 
   static const uint32_t kContextCount = 320;
   XmaContext* contexts_[kContextCount];
+  XmaContextNew* direct_contexts_[kContextCount] = {};
+  XmaDirectDispatch direct_dispatch_;
+  bool dedicated_worker_ = false;
   BitMap context_bitmap_;
 
   uint32_t context_data_first_ptr_ = 0;

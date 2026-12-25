@@ -44,14 +44,23 @@ uint64_t BitStream::Peek(size_t num_bits) {
   // 57 = 7 * 8 + 1 - that can only span a maximum of 8 bytes.
   // We can't read in 9 bytes (easily), so we limit it.
   assert_false(num_bits > 57);
-  assert_false(offset_bits_ + num_bits > size_bits_);
+  assert_false(num_bits > BitsRemaining());
+  if (!num_bits || num_bits > 57 || num_bits > BitsRemaining()) {
+    return 0;
+  }
 
-  size_t offset_bytes = std::min(offset_bits_ >> 3, (size_bits_ - 64) >> 3);
-  size_t rel_offset_bits = offset_bits_ - (offset_bytes << 3);
-
-  // offset -->
-  // ..[junk]..| target bits |....[junk].............
-  uint64_t bits = *(uint64_t*)(buffer_ + offset_bytes);
+  // XMA headers may begin at any byte alignment. Only read bytes covered
+  // by the stream, including near the end of a short final packet.
+  const size_t offset_bytes = offset_bits_ >> 3;
+  const size_t rel_offset_bits = offset_bits_ & 7;
+  const size_t available =
+      (size_bits_ >> 3) + ((size_bits_ & 7) != 0) - offset_bytes;
+  uint64_t bits = 0;
+  if (available >= sizeof(bits)) {
+    std::memcpy(&bits, buffer_ + offset_bytes, sizeof(bits));
+  } else {
+    std::memcpy(&bits, buffer_ + offset_bytes, available);
+  }
 
   // We need the data in little endian.
   // TODO: Have a flag specifying endianness of data?

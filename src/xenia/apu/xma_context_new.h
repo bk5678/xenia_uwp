@@ -55,17 +55,20 @@ class XmaContextNew : public XmaContext {
   static constexpr uint32_t kMaxFrameSizeinBits = 0x4000 - kBitsPerPacketHeader;
 
   explicit XmaContextNew();
-  ~XmaContextNew();
+  ~XmaContextNew() override;
 
-  int Setup(uint32_t id, Memory* memory, uint32_t guest_ptr);
-  bool Work();
+  int Setup(uint32_t id, Memory* memory, uint32_t guest_ptr) override;
+  bool Work() override;
+  // Synchronous owner. Do not arm the worker or consume its completion.
+  bool WorkDirect();
 
-  void Enable();
-  void Clear();
-  void Disable();
-  void Release();
+  void Enable() override;
+  void Clear() override;
+  void Disable() override;
+  void Release() override;
 
  private:
+  bool DecodeLocked(bool direct);
   void ClearLocked(XMA_CONTEXT_DATA* data);
   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
   // Convert sampling rate from ID to frequency.
@@ -104,7 +107,7 @@ class XmaContextNew : public XmaContext {
 
   static uint32_t GetCurrentInputBufferSize(XMA_CONTEXT_DATA* data);
 
-  void Decode(XMA_CONTEXT_DATA* data);
+  void Decode(XMA_CONTEXT_DATA* data, bool direct);
   void Consume(RingBuffer* XE_RESTRICT output_rb,
                const XMA_CONTEXT_DATA* const XE_RESTRICT data);
 
@@ -126,7 +129,7 @@ class XmaContextNew : public XmaContext {
   std::array<uint8_t, kBytesPerPacketData * 2> input_buffer_;
   // first byte contains bit offset information
   std::array<uint8_t, 1 + 4096> xma_frame_;
-  std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
+  alignas(16) std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
 
   int32_t remaining_subframe_blocks_in_output_buffer_ = 0;
   uint8_t current_frame_remaining_subframes_ = 0;

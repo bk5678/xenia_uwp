@@ -56,6 +56,11 @@ extern "C" {
 DEFINE_bool(ffmpeg_verbose, false, "Verbose FFmpeg output (debug and above)",
             "APU");
 
+DEFINE_bool(waw_direct_xma, false,
+            "WaW only. Decode synchronous XMA kicks on the requester with "
+            "the new decoder. Preserves samples, masks and completion order.",
+            "APU");
+
 DEFINE_bool(use_dedicated_xma_thread, true,
             "Enables XMA decoding on separate thread. Disabled should produce "
             "better results, but decrease performance a bit.",
@@ -157,7 +162,8 @@ X_STATUS XmaDecoder::Setup(kernel::KernelState* kernel_state) {
     } else if (cvars::xma_decoder == "old") {
       contexts_[i] = new XmaContextOld();
     } else if (cvars::xma_decoder == "new") {
-      contexts_[i] = new XmaContextNew();
+      direct_contexts_[i] = new XmaContextNew();
+      contexts_[i] = direct_contexts_[i];
     } else {
       contexts_[i] = new XmaContextNew();
     }
@@ -170,6 +176,9 @@ X_STATUS XmaDecoder::Setup(kernel::KernelState* kernel_state) {
   register_file_[XmaRegister::NextContextIndex] = 1;
   context_bitmap_.Resize(kContextCount);
 
+  // Match the lifetime of the actual worker, even if a title config later
+  // changes the global thread setting.
+  dedicated_worker_ = cvars::use_dedicated_xma_thread;
   worker_running_ = true;
   work_event_ = xe::threading::Event::CreateAutoResetEvent(false);
   assert_not_null(work_event_);
@@ -177,7 +186,7 @@ X_STATUS XmaDecoder::Setup(kernel::KernelState* kernel_state) {
       kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
           kernel_state, 128 * 1024, 0,
           [this]() {
-            if (cvars::use_dedicated_xma_thread) {
+            if (dedicated_worker_) {
               WorkerThreadMain();
             }
             return 0;
@@ -190,6 +199,21 @@ X_STATUS XmaDecoder::Setup(kernel::KernelState* kernel_state) {
   worker_thread_->Create();
 
   return X_STATUS_SUCCESS;
+}
+
+void XmaDecoder::BeginTitle(uint32_t title_id) {
+#if XE_ARCH_AMD64
+  bool supported = dedicated_worker_;
+#else
+  bool supported = false;
+#endif
+  for (const auto* context : direct_contexts_) {
+    supported = supported && context != nullptr;
+  }
+  direct_dispatch_.Configure(title_id, cvars::waw_direct_xma, supported);
+  if (title_id == 0x4156081C && cvars::waw_direct_xma && supported) {
+    XELOGI("WaW synchronous XMA dispatch enabled");
+  }
 }
 
 void XmaDecoder::WorkerThreadMain() {
@@ -326,9 +350,18 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   value = xe::byte_swap(value);
 
   assert_true(r < XmaRegisterFile::kRegisterCount);
+  const bool is_kick =
+      r >= XmaRegister::Context0Kick && r <= XmaRegister::Context9Kick;
+  if (is_kick &&
+      direct_dispatch_.TryKick(
+          (r - XmaRegister::Context0Kick) * 32, value,
+          [this](uint32_t id) { direct_contexts_[id]->WorkDirect(); },
+          &register_file_[r])) {
+    return;
+  }
   register_file_[r] = value;
 
-  if (r >= XmaRegister::Context0Kick && r <= XmaRegister::Context9Kick) {
+  if (is_kick) {
     // Context kick command.
     // This will kick off the given hardware contexts.
     // Basically, this kicks the SPU and says "hey, decode that audio!"
@@ -341,14 +374,14 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
       const uint32_t context_id = base_context_id + std::countr_zero(value);
       auto& context = *contexts_[context_id];
       context.Enable();
-      if (!cvars::use_dedicated_xma_thread) {
+      if (!dedicated_worker_) {
         context.Work();
       }
       value &= value - 1;
     }
     // Signal the decoder thread to start processing.
     work_event_->SetBoostPriority();
-    if (cvars::use_dedicated_xma_thread) {
+    if (dedicated_worker_) {
       // Block until the worker finishes, so the game sees updated context data.
       uint32_t remaining = kicked_value;
       while (remaining) {
@@ -407,9 +440,13 @@ void XmaDecoder::Pause() {
   if (paused_) {
     return;
   }
+  direct_dispatch_.SetPaused(true);
   paused_ = true;
-
-  pause_fence_.Wait();
+  if (dedicated_worker_) {
+    // The direct path can leave the decoder worker idle for an entire game.
+    work_event_->Set();
+    pause_fence_.Wait();
+  }
 }
 
 void XmaDecoder::Resume() {
@@ -417,8 +454,10 @@ void XmaDecoder::Resume() {
     return;
   }
   paused_ = false;
-
-  resume_fence_.Signal();
+  if (dedicated_worker_) {
+    resume_fence_.Signal();
+  }
+  direct_dispatch_.SetPaused(false);
 }
 
 }  // namespace apu

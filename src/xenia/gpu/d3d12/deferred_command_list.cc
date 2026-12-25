@@ -102,6 +102,14 @@ void DeferredCommandList::ExecuteRange(
                                  args.thread_group_count_z);
         }
       } break;
+      case Command::kBoundTriangle: {
+        static_assert(sizeof(uintmax_t) == sizeof(uint64_t));
+        assert_true(header.arguments_size_elements >= 1 &&
+                    header.arguments_size_elements <= 1 + BoundTriangle::kMaxBindings);
+        BoundTriangle::Execute(
+            command_list, reinterpret_cast<const uint64_t*>(stream),
+            header.arguments_size_elements, current_pipeline_state != nullptr);
+      } break;
       case Command::kD3DDrawIndexedInstanced: {
         if (current_pipeline_state != nullptr) {
           auto& args =

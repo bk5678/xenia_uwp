@@ -49,6 +49,11 @@ class D3D12SharedMemory : public SharedMemory {
   // UseForReading or UseForWriting.
 
   // Makes the buffer usable for vertices, indices and texture untiling.
+  bool ReadyForReading() const {
+    return buffer_state_ == (D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  }
   void UseForReading() {
     // Vertex fetch is also allowed in pixel shaders.
     CommitUAVWritesAndTransitionBuffer(

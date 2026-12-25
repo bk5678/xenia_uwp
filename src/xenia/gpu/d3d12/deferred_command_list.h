@@ -19,6 +19,7 @@
 #include "xenia/base/literals.h"
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
+#include "xenia/gpu/d3d12/bound_triangle.h"
 #include "xenia/ui/d3d12/d3d12_api.h"
 namespace xe {
 namespace gpu {
@@ -163,6 +164,15 @@ class DeferredCommandList {
     args.thread_group_count_x = thread_group_count_x;
     args.thread_group_count_y = thread_group_count_y;
     args.thread_group_count_z = thread_group_count_z;
+  }
+
+  uint64_t* WriteBoundTriangle(uint32_t count, uint32_t start,
+                               uint32_t bindings) {
+    assert_true(bindings <= BoundTriangle::kMaxBindings);
+    auto* record = static_cast<uint64_t*>(WriteCommand(
+        Command::kBoundTriangle, (1 + bindings) * sizeof(uint64_t)));
+    *record = BoundTriangle::Draw(count, start);
+    return record + 1;
   }
 
   void D3DDrawIndexedInstanced(UINT index_count_per_instance,
@@ -495,6 +505,7 @@ class DeferredCommandList {
     kCopyTexture,
     kD3DCopyTextureRegion,
     kD3DDispatch,
+    kBoundTriangle,
     kD3DDrawIndexedInstanced,
     kD3DDrawInstanced,
     kD3DBeginQuery,

@@ -56,6 +56,9 @@ DECLARE_uint32(recent_draw_log_count);
 DEFINE_uint32(waw_join_primaries, 0,
               "WaW only. Keep at most one already-queued primary boundary "
               "inside the current submission. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_bool(waw_packed_triangles, false,
+            "WaW only. Group eligible constant uploads, bindings and the "
+            "indexed draw into one replay record.", "GPU");
 DEFINE_uint32(waw_triangle_runs, 0,
               "WaW only. Fuse repeated clipped, resident D3D12 draw setup. "
               "0 off, 1 on, 2 compare with frame report.", "GPU");
@@ -2315,7 +2318,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
     late_carry_ = 0;
-    rebound_raster_hits_ = 0;
+    bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
     run_budget_ = {};
     joined_primaries_ = 0;
     run_matches_ = run_checks_ = run_hits_ = 0;
@@ -2462,7 +2465,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "swap_close_ms={:.3f} queue_execute_ms={:.3f} "
              "over_30_budget={} over_40ms={} over_50ms={} "
              "late_streak={} p99_ms={:.2f} run_matches={} run_checks={} "
-             "run_hits={} run_failed={} joined_primaries={} rebound_raster={}",
+             "run_hits={} run_failed={} joined_primaries={} rebound_raster={} "
+             "bound_triangles={} bound_views={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2501,8 +2505,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              queue_execute_ms_, over_30, over_40ms, over_50ms, longest_streak,
              sorted[118], run_matches_, run_checks_, run_hits_,
              uint32_t(triangle_runs_failed_), joined_primaries_,
-             rebound_raster_hits_);
-      rebound_raster_hits_ = 0;
+             rebound_raster_hits_, bound_triangles_, bound_views_);
+      bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = 0;
       triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
@@ -2956,6 +2960,111 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type,
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
 }
 
+bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
+                                             const DirectTriangleIndex& index,
+                                             D3D12Shader* vs, D3D12Shader* ps) {
+  // MatchTriangleRun already checked the shader pair, root signature,
+  // descriptors' texture inputs, pipeline, memory residency and index view.
+  // A pending transition or descriptor refresh must use the regular path.
+  constexpr uint32_t fetch = kRootParameter_Bindless_FetchConstants;
+  constexpr uint32_t vertex = kRootParameter_Bindless_FloatConstantsVertex;
+  constexpr uint32_t pixel = kRootParameter_Bindless_FloatConstantsPixel;
+  constexpr uint32_t system = kRootParameter_Bindless_SystemConstants;
+  constexpr uint32_t boolean = kRootParameter_Bindless_BoolLoopConstants;
+  static_assert(fetch == 0 && vertex == 1 && pixel == 2 && system == 5 &&
+                boolean == 6 && D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 256);
+  constexpr uint32_t all_roots = (1u << kRootParameter_Bindless_Count) - 1;
+  if (!vs || !ps || !bindless_resources_used_ ||
+      (current_graphics_root_up_to_date_ & all_roots) != all_roots ||
+      !cbuffer_binding_descriptor_indices_vertex_.up_to_date ||
+      !cbuffer_binding_descriptor_indices_pixel_.up_to_date ||
+      current_shared_memory_binding_is_uav_.value_or(true) ||
+      !barriers_.empty() || !shared_memory_->ReadyForReading() ||
+      primitive_topology_ != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+    return false;
+  }
+  auto covered = [this](const D3D12Shader* shader) {
+    for (const auto& sampler : shader->GetSamplerBindingsAfterTranslation()) {
+      if (sampler.fetch_constant >= 32 ||
+          !(last_triangle_state_.used_textures &
+            (uint32_t(1) << sampler.fetch_constant))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!covered(vs) || !covered(ps)) return false;
+
+  const bool write_fetch = !cbuffer_binding_fetch_.up_to_date;
+  const bool write_vs = !cbuffer_binding_float_vertex_.up_to_date;
+  const bool write_ps = !cbuffer_binding_float_pixel_.up_to_date;
+  const bool write_system = !cbuffer_binding_system_.up_to_date;
+  const bool write_bool = !cbuffer_binding_bool_loop_.up_to_date;
+  const uint32_t count = uint32_t(write_fetch) + uint32_t(write_vs) +
+                         uint32_t(write_ps) + uint32_t(write_system) +
+                         uint32_t(write_bool);
+  if (count) {
+    // Reserve all changed constants in one aligned slice. On allocation
+    // failure no state has been committed and the regular path may retry.
+    constexpr uint32_t kFetchBytes = 32 * 6 * sizeof(uint32_t);
+    constexpr uint32_t kBoolBytes = (8 + 32) * sizeof(uint32_t);
+    auto float_bytes = [](const D3D12Shader* shader) {
+      return 16u * std::max(uint32_t(1),
+                            uint32_t(shader->constant_register_map().float_count));
+    };
+    BoundTriangle::Layout layout;
+    const uint32_t sys_off = write_system ? layout.Add(sizeof(system_constants_)) : 0;
+    const uint32_t vs_off = write_vs ? layout.Add(float_bytes(vs)) : 0;
+    const uint32_t ps_off = write_ps ? layout.Add(float_bytes(ps)) : 0;
+    const uint32_t bool_off = write_bool ? layout.Add(kBoolBytes) : 0;
+    const uint32_t fetch_off = write_fetch ? layout.Add(kFetchBytes) : 0;
+    D3D12_GPU_VIRTUAL_ADDRESS base;
+    uint8_t* data = constant_buffer_pool_->Request(
+        frame_current_, layout.bytes, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+        nullptr, nullptr, &base);
+    if (!data) return false;
+    assert_zero(base & 255);
+    if (write_system) {
+      std::memcpy(data + sys_off, &system_constants_, sizeof(system_constants_));
+      cbuffer_binding_system_ = {base + sys_off, true};
+    }
+    if (write_vs) {
+      vs->CopyUsedFloats(&regs[XE_GPU_REG_SHADER_CONSTANT_000_X], data + vs_off);
+      cbuffer_binding_float_vertex_ = {base + vs_off, true};
+      ++packed_uploads_;
+    }
+    if (write_ps) {
+      ps->CopyUsedFloats(&regs[XE_GPU_REG_SHADER_CONSTANT_256_X], data + ps_off);
+      cbuffer_binding_float_pixel_ = {base + ps_off, true};
+      ++packed_uploads_;
+    }
+    if (write_bool) {
+      xe::smallcpy_const<kBoolBytes>(data + bool_off,
+                                      &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031]);
+      cbuffer_binding_bool_loop_ = {base + bool_off, true};
+    }
+    if (write_fetch) {
+      xe::smallcpy_const<kFetchBytes>(data + fetch_off,
+                                       &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+      cbuffer_binding_fetch_ = {base + fetch_off, true};
+    }
+  }
+
+  // Use the same binding order as BindRootConstants. No list prefix is
+  // published between reserving and finishing this record.
+  auto* record = deferred_command_list_.WriteBoundTriangle(
+      index.count, index.start >> 1, count);
+  if (write_fetch) *record++ = cbuffer_binding_fetch_.address | fetch;
+  if (write_vs) *record++ = cbuffer_binding_float_vertex_.address | vertex;
+  if (write_ps) *record++ = cbuffer_binding_float_pixel_.address | pixel;
+  if (write_system) *record++ = cbuffer_binding_system_.address | system;
+  if (write_bool) *record++ = cbuffer_binding_bool_loop_.address | boolean;
+  ++descriptor_hits_;
+  ++bound_triangles_;
+  bound_views_ += count;
+  return true;
+}
+
 bool D3D12CommandProcessor::MatchTriangleRun(const RegisterFile& regs,
                                               DirectTriangleIndex& index,
                                               D3D12Shader* vs, D3D12Shader* ps) {
@@ -3015,15 +3124,17 @@ bool D3D12CommandProcessor::DrawTriangleRun(
   if (UpdateTriangleIndices(regs, index.endian, system_constants_)) {
     cbuffer_binding_system_.up_to_date = false;
   }
-  if (!UpdateBindings(vs, ps, current_graphics_root_signature_, false, true)) {
-    ready_triangle_pipeline_.Reset();
-    return false;
+  if (!packed_triangles_ || !TryBoundTriangle(regs, index, vs, ps)) {
+    if (!UpdateBindings(vs, ps, current_graphics_root_signature_, false, true)) {
+      ready_triangle_pipeline_.Reset();
+      return false;
+    }
+    SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    shared_memory_->UseForReading();
+    SubmitBarriers();
+    deferred_command_list_.D3DDrawIndexedInstanced(index.count, 1, index.start >> 1,
+                                                   0, 0);
   }
-  SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  shared_memory_->UseForReading();
-  SubmitBarriers();
-  deferred_command_list_.D3DDrawIndexedInstanced(index.count, 1, index.start >> 1,
-                                                 0, 0);
   triangle_state_valid_ = previous_fixed == fixed_state_change_ &&
                           submission_open_ && current_guest_pipeline_ &&
                           current_guest_pipeline_ == ready_triangle_pipeline_.ready;
@@ -4443,6 +4554,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                      (cvars::waw_triangle_runs == 1 ||
                       (cvars::waw_triangle_runs == 2 && waw_reporting_ &&
                        replay_compare_enabled_));
+    packed_triangles_ = triangle_runs_ && cvars::waw_packed_triangles;
     shared_memory_->EnableStreamChecks(stream_draws_);
     texture_cache_->EnableStreamChecks(stream_draws_);
     render_target_cache_->EnableHostTargetReuse(
