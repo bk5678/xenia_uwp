@@ -529,7 +529,7 @@ EMITTER_OPCODE_TABLE(OPCODE_ROUND, ROUND_F32, ROUND_F64, ROUND_V128);
 // ============================================================================
 struct LOAD_CLOCK : Sequence<LOAD_CLOCK, I<OPCODE_LOAD_CLOCK, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    if (cvars::inline_loadclock) {
+    if (cvars::inline_loadclock && !Clock::IsAnchored()) {
       e.mov(e.rcx,
             e.GetBackendCtxPtr(offsetof(X64BackendContext, guest_tick_count)));
       e.mov(i.dest, e.qword[e.rcx]);

@@ -72,7 +72,10 @@ class SharedMemory {
   // Checks if the range has been updated, uploads new data if needed and
   // ensures the host GPU memory backing the range are resident. Returns true if
   // the range has been fully updated and is usable.
-  bool RequestRange(uint32_t start, uint32_t length);
+  // Single vertex fetches must retain the original outer lock on misses
+  // until the upload has completed.
+  bool RequestRange(uint32_t start, uint32_t length,
+                    bool lock_through_upload = false);
   struct RangeRequestStats {
     uint64_t requests = 0;
     uint64_t cache_hits = 0;
@@ -227,7 +230,7 @@ class SharedMemory {
   uint64_t *system_page_flags_valid_ = nullptr,
            *system_page_flags_valid_and_gpu_written_ = nullptr;
   unsigned num_system_page_flags_ = 0;
-  // Guarded by global_critical_region_, just like system_page_flags_valid_.
+  // Writers hold global_critical_region_. Exact-key probes use atomic loads.
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.
   RangeRequestStats range_request_stats_;

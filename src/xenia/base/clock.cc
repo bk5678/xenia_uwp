@@ -11,6 +11,7 @@
 
 #include <mutex>
 
+#include "xenia/base/anchored_ticks.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
 #include "xenia/base/mutex.h"
@@ -21,6 +22,9 @@
 
 #endif
 
+DEFINE_bool(anchored_guest_clock, false,
+            "Read scaled guest ticks from a live platform-clock epoch without "
+            "a mutex. Requires restart, overrides inline_loadclock.", "CPU");
 DEFINE_bool(clock_no_scaling, false,
             "Disable scaling code. Time management and locking is bypassed. "
             "Guest system time is directly pulled from host.",
@@ -62,6 +66,14 @@ using tick_mutex_type = std::mutex;
 // Mutex to ensure last_host_tick_count_ and last_guest_tick_count_ are in sync
 // std::mutex tick_mutex_;
 static tick_mutex_type tick_mutex_;
+static AnchoredTicks anchored_ticks_;
+static std::atomic<uint64_t> tick_reads_{0};
+
+bool Clock::IsAnchored() { return anchored_ticks_.active(); }
+
+uint64_t Clock::ConsumeTickReadEstimate() {
+  return tick_reads_.exchange(0, std::memory_order_relaxed);
+}
 
 static void RecomputeGuestSystemTimeRatio() {
   std::pair<uint64_t, uint64_t> frac(uint64_t(10000000), guest_tick_frequency_);
@@ -88,11 +100,27 @@ void RecomputeGuestTickScalar() {
 
   std::lock_guard<tick_mutex_type> lock(tick_mutex_);
   guest_tick_ratio_ = frac;
+  // Re-anchor at the old rate before switching. The option is latched at
+  // startup so runtime changes never fall back to a stale legacy counter.
+  if (anchored_ticks_.active() ||
+      (cvars::anchored_guest_clock && !cvars::clock_no_scaling &&
+       !cvars::clock_source_raw)) {
+    anchored_ticks_.Publish(Clock::host_tick_count_platform,
+                            last_guest_tick_count_, frac.first, frac.second);
+  }
 }
 
 // Update the guest timer for all threads.
 // Return a copy of the value so locking is reduced.
 uint64_t UpdateGuestClock() {
+  if (anchored_ticks_.active()) {
+    // Batched estimate, with at most 4095 unreported reads per live thread.
+    static thread_local uint32_t reads = 0;
+    if ((++reads & 4095u) == 0) {
+      tick_reads_.fetch_add(4096, std::memory_order_relaxed);
+    }
+    return anchored_ticks_.Read(Clock::host_tick_count_platform);
+  }
   uint64_t host_tick_count = Clock::QueryHostTickCount();
 
   if (cvars::clock_no_scaling) {

@@ -383,7 +383,8 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 // todo: optimize, an enormous amount of cpu time (1.34%) is spent here.
-bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
+bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
+                                bool lock_through_upload) {
   ++range_request_stats_.requests;
   if (!length) {
     // Some texture or buffer is empty, for example - safe to draw in this case.
@@ -403,6 +404,15 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
   uint32_t page_first = start >> page_size_log2_;
   uint32_t page_last = (start + length - 1) >> page_size_log2_;
 
+  // Publication and eviction are serialized with the validity bits. A hit
+  // is a snapshot, just as when releasing the lock after the validity scan.
+  // Do not skip allocation, bounds checks or watch installation.
+  if (cvars::shared_memory_range_cache &&
+      validated_range_cache_.Contains(page_first, page_last)) {
+    ++range_request_stats_.cache_hits;
+    return true;
+  }
+
   upload_ranges_.clear();
 
   std::pair<uint32_t, uint32_t>* uploads =
@@ -413,15 +423,8 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
   uint32_t block_last = page_last >> 6;
   uint32_t range_start = UINT32_MAX;
 
+  auto global_lock = global_critical_region_.Acquire();
   {
-    auto global_lock = global_critical_region_.Acquire();
-    // Allocation/residency checks above still run on every request. Skip only
-    // the page-flag scan when an earlier scan proved this exact range valid.
-    if (cvars::shared_memory_range_cache &&
-        validated_range_cache_.Contains(page_first, page_last)) {
-      ++range_request_stats_.cache_hits;
-      return true;
-    }
     TryFindUploadRange(block_first, block_last, page_first, page_last,
                        range_start, current_upload_range, uploads);
     if (cvars::shared_memory_range_cache && !current_upload_range &&
@@ -429,6 +432,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
       validated_range_cache_.Insert(page_first, page_last);
     }
   }
+  if (!lock_through_upload) global_lock.unlock();
   if (range_start != UINT32_MAX) {
     uploads[current_upload_range++] =
         (std::make_pair(range_start, page_last + 1 - range_start));

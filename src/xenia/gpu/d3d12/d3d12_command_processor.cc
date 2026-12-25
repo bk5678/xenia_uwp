@@ -14,6 +14,7 @@
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -49,6 +50,7 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DECLARE_bool(shared_memory_range_cache);
 DEFINE_uint32(waw_draw_sample_interval, 0,
               "Diagnostic draw wall-time sampling interval. 0 disables; "
               "values below 257 are clamped to 257. Requires waw_frame_report.",
@@ -2260,6 +2262,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
+    Clock::ConsumeTickReadEstimate();
     waw_reporting_ = report;
   }
   if (report) {
@@ -2353,7 +2356,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "sampled_binding_wall_ms={:.3f} sampled_emit_wall_ms={:.3f} "
              "range_requests={} range_cache_hits={} "
              "guest_threads_cpu_ms={:.3f} guest_top_cpu_ms={} "
-             "primary_ends={} primary_submits={}",
+             "primary_ends={} primary_submits={} anchored_clock={} "
+             "tick_reads_est={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2369,7 +2373,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              waw_window_.draw_phase_ms[4], waw_window_.draw_phase_ms[5],
              range_stats.requests, range_stats.cache_hits,
              guest_threads_cpu_ms, guest_top,
-             waw_window_.primary_ends, waw_window_.primary_submits);
+             waw_window_.primary_ends, waw_window_.primary_submits,
+             Clock::IsAnchored(), Clock::ConsumeTickReadEstimate());
       waw_render_cpu_ticks_ = render_cpu_ticks;
       waw_process_cpu_ticks_ = process_cpu_ticks;
       waw_cpu_baseline_valid_ = cpu_valid;
@@ -3072,12 +3077,18 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       // so far, i have never seen vfetch_current_queued > 4. 1 is most common,
       // 2 happens occasionally. did not test many games though pre-acquire the
       // critical region so we're not repeatedly re-acquiring it in requestrange
+      // Retain the common snapshot for multi-buffer draws. For a single
+      // fetch RequestRange itself serializes a miss, and a hit only reads
+      // one published key. Preserve the original path with caching off.
       auto shared_memory_request_range_hoisted =
-          global_critical_region::Acquire();
+          global_critical_region::AcquireDeferred();
+      if (vfetch_current_queued > 1 || !cvars::shared_memory_range_cache) {
+        shared_memory_request_range_hoisted.lock();
+      }
 
       for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
         if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,
-                                          vfetch_sizes[i] << 2)) {
+                                          vfetch_sizes[i] << 2, true)) {
           XELOGE(
               "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
               "shared memory",
