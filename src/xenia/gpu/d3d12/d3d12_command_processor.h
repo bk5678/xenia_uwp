@@ -608,6 +608,12 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool replay_eligible_ = false;
   bool replay_worker_failed_ = false;
   bool replay_compare_enabled_ = false;
+  bool compact_compare_enabled_ = false;
+  bool compact_draws_ = false;
+  DXGI_FORMAT shared_index_format_ = DXGI_FORMAT_UNKNOWN;
+  uint64_t index_reuses_ = 0;
+  uint64_t packed_uploads_ = 0;
+  uint64_t compact_draw_count_ = 0;
   uint64_t replay_parallel_lists_ = 0;
   uint64_t replay_serial_lists_ = 0;
   uint64_t replay_total_bytes_ = 0;

@@ -12,6 +12,7 @@
 
 #include <atomic>
 
+#include "xenia/gpu/d3d12/draw_upload_plan.h"
 #include "xenia/gpu/dxbc_shader.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
 
@@ -70,10 +71,16 @@ class D3D12Shader : public DxbcShader {
     sampler_binding_layout_user_uid_ = uid;
   }
 
+  // Only used by the GPU command processor after shader analysis.
+  void CopyUsedFloats(const void* source, uint8_t* target) const {
+    upload_.Copy(constant_register_map().float_bitmap, source, target);
+  }
+
  protected:
   Translation* CreateTranslationInstance(uint64_t modification) override;
 
  private:
+  mutable FloatUploadPlan upload_;
   std::atomic_flag binding_layout_user_uids_set_up_ = ATOMIC_FLAG_INIT;
   size_t texture_binding_layout_user_uid_ = 0;
   size_t sampler_binding_layout_user_uid_ = 0;

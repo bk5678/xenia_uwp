@@ -51,6 +51,10 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DEFINE_uint32(waw_compact_draws, 0,
+              "WaW only. Reuse shared index views and group contiguous "
+              "float constants. 0 off, 1 on, 2 alternating with frame report.",
+              "GPU");
 DEFINE_uint32(waw_ordered_replay, 0,
               "WaW only, with async pipelines. 0: serial recording, "
               "1: overlap completed command prefixes, 2: alternate in "
@@ -1853,7 +1857,7 @@ void D3D12CommandProcessor::WriteRegisterForceinline(uint32_t index,
       if (frame_open_) {
         uint32_t float_constant_index =
             (index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
-        uint64_t float_constant_mask = 1ULL << float_constant_index;
+        uint64_t float_constant_mask = 1ULL << (float_constant_index & 63);
 
         if (float_constant_index >= 256) {
           float_constant_index =
@@ -2045,46 +2049,18 @@ constexpr bool bounds_may_have_bounds(uint32_t reg, uint32_t last_reg) {
 XE_FORCEINLINE
 void D3D12CommandProcessor::WriteShaderConstantsFromMem(
     uint32_t start_index, uint32_t* base, uint32_t num_registers) {
-  if (frame_open_) {
-    bool cbuffer_pixel_uptodate = cbuffer_binding_float_pixel_.up_to_date;
-    bool cbuffer_vertex_uptodate = cbuffer_binding_float_vertex_.up_to_date;
-    if (cbuffer_pixel_uptodate || cbuffer_vertex_uptodate) {
-      // super naive, could just do some bit magic and interval checking,
-      // but we just need this hoisted out of the copy so we do a bulk copy
-      // because its the actual load/swap/store we're getting murdered by
-      // this precheck followed by copy_and_swap_32_unaligned reduced the cpu
-      // usage from packettype0/writeregistersfrommem from 10-11% of cpu time
-      // spent on xenia to like 1%
-      // chrispy: todo, this can be reduced even further, should be split into
-      // two loops and should skip whole words, this could net us even bigger
-      // gains
-      uint32_t map_index = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) / 4;
-      uint32_t end_map_index =
-          (start_index + num_registers - XE_GPU_REG_SHADER_CONSTANT_000_X) / 4;
-
-      if (map_index < 256 && cbuffer_vertex_uptodate) {
-        for (; map_index < end_map_index; ++map_index) {
-          if (current_float_constant_map_vertex_[map_index >> 6] &
-              (1ull << map_index)) {
-            cbuffer_vertex_uptodate = false;
-            break;
-          }
-        }
-      }
-      if (end_map_index > 256 && cbuffer_pixel_uptodate) {
-        for (; map_index < end_map_index; ++map_index) {
-          uint32_t float_constant_index = map_index;
-          float_constant_index -= 256;
-          if (current_float_constant_map_pixel_[float_constant_index >> 6] &
-              (1ull << float_constant_index)) {
-            cbuffer_pixel_uptodate = false;
-            break;
-          }
-        }
-      }
+  if (frame_open_ && num_registers) {
+    const uint32_t component = start_index - XE_GPU_REG_SHADER_CONSTANT_000_X;
+    if (cbuffer_binding_float_vertex_.up_to_date &&
+        TouchesFloatBank(current_float_constant_map_vertex_, 0, component,
+                         num_registers)) {
+      cbuffer_binding_float_vertex_.up_to_date = false;
     }
-    cbuffer_binding_float_pixel_.up_to_date = cbuffer_pixel_uptodate;
-    cbuffer_binding_float_vertex_.up_to_date = cbuffer_vertex_uptodate;
+    if (cbuffer_binding_float_pixel_.up_to_date &&
+        TouchesFloatBank(current_float_constant_map_pixel_, 256, component,
+                         num_registers)) {
+      cbuffer_binding_float_pixel_.up_to_date = false;
+    }
   }
 
   // maybe use non-temporal copy if possible...
@@ -2270,13 +2246,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_cpu_baseline_valid_ = false;
     waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
-    replay_compare_enabled_ = false;
+    replay_compare_enabled_ = compact_compare_enabled_ = false;
     replay_serial_lists_ = replay_parallel_lists_ = 0;
     replay_total_bytes_ = replay_parallel_bytes_ = 0;
     replay_finish_ms_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
     Clock::ConsumeTickReadEstimate();
     waw_reporting_ = report;
+    measure_ring_idle_ = report;
+    ring_idle_ms_ = 0;
+    ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
   }
   if (report) {
     const double now = std::chrono::duration<double, std::milli>(
@@ -2371,7 +2350,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "guest_threads_cpu_ms={:.3f} guest_top_cpu_ms={} "
              "primary_ends={} primary_submits={} anchored_clock={} "
              "tick_reads_est={} overlap_lists={} serial_lists={} "
-             "overlap_bytes={} total_bytes={} replay_finish_ms={:.3f}",
+             "overlap_bytes={} total_bytes={} replay_finish_ms={:.3f} "
+             "ring_idle_ms={:.3f} ring_idle_count={} compact_draws={} "
+             "index_reuses={} packed_uploads={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2390,7 +2371,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              waw_window_.primary_ends, waw_window_.primary_submits,
              Clock::IsAnchored(), Clock::ConsumeTickReadEstimate(),
              replay_parallel_lists_, replay_serial_lists_,
-             replay_parallel_bytes_, replay_total_bytes_, replay_finish_ms_);
+             replay_parallel_bytes_, replay_total_bytes_, replay_finish_ms_,
+             ring_idle_ms_, ring_idle_count_, compact_draw_count_,
+             index_reuses_, packed_uploads_);
+      ring_idle_ms_ = 0;
+      ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
+      // Two independent comparisons in one run. When both are enabled
+      // exercise serial, overlap, compact, combined, then repeat.
+      if (cvars::waw_ordered_replay != 2 || replay_compare_enabled_) {
+        compact_compare_enabled_ = !compact_compare_enabled_;
+      }
       replay_compare_enabled_ = !replay_compare_enabled_;
       replay_serial_lists_ = replay_parallel_lists_ = 0;
       replay_total_bytes_ = replay_parallel_bytes_ = 0;
@@ -2780,6 +2770,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   bool sample_draw = false;
   if (waw_reporting_) {
     ++waw_window_.draws;
+    if (compact_draws_) ++compact_draw_count_;
     const uint32_t interval = cvars::waw_draw_sample_interval;
     if (interval) {
       sample_draw = (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1;
@@ -3235,6 +3226,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     deferred_command_list_.D3DDrawInstanced(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
   } else {
+    uint32_t first_index = 0;
+    bool shared_index_view = false;
     D3D12_INDEX_BUFFER_VIEW index_buffer_view;
     index_buffer_view.SizeInBytes =
         primitive_processing_result.host_draw_vertex_count;
@@ -3270,9 +3263,18 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
           index_buffer_view.BufferLocation =
               scratch_index_buffer->GetGPUVirtualAddress();
         } else {
-          index_buffer_view.BufferLocation =
-              shared_memory_->GetGPUAddress() +
-              primitive_processing_result.guest_index_base;
+          const uint32_t offset = primitive_processing_result.guest_index_base;
+          const uint32_t width = index_buffer_view.Format == DXGI_FORMAT_R16_UINT
+                                     ? 2u : 4u;
+          shared_index_view = compact_draws_ && SharedIndexOffset(
+              offset, width, primitive_processing_result.host_draw_vertex_count,
+              D3D12SharedMemory::kBufferSize, first_index);
+          index_buffer_view.BufferLocation = shared_memory_->GetGPUAddress();
+          if (shared_index_view) {
+            index_buffer_view.SizeInBytes = D3D12SharedMemory::kBufferSize;
+          } else {
+            index_buffer_view.BufferLocation += offset;
+          }
         }
       } break;
       case PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted:
@@ -3290,7 +3292,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         assert_unhandled_case(primitive_processing_result.index_buffer_type);
         return false;
     }
-    deferred_command_list_.D3DIASetIndexBuffer(&index_buffer_view);
+    // All IA index bindings in this backend flow through this point.
+    // Non-shared draws invalidate reuse, as does a new command list.
+    if (shared_index_view && shared_index_format_ == index_buffer_view.Format) {
+      ++index_reuses_;
+    } else {
+      deferred_command_list_.D3DIASetIndexBuffer(&index_buffer_view);
+      shared_index_format_ = shared_index_view ? index_buffer_view.Format
+                                               : DXGI_FORMAT_UNKNOWN;
+    }
     if (memexport_used) {
       shared_memory_->UseForWriting();
     } else {
@@ -3307,7 +3317,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                                 : memexport_ranges_[0].base_address_dwords,
                             !memexport_ranges_.empty());
     deferred_command_list_.D3DDrawIndexedInstanced(
-        primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
+        primitive_processing_result.host_draw_vertex_count, 1, first_index, 0, 0);
     if (scratch_index_buffer != nullptr) {
       ReleaseScratchGPUBuffer(scratch_index_buffer,
                               D3D12_RESOURCE_STATE_INDEX_BUFFER);
@@ -3904,6 +3914,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // end of the submission (when async pipeline creation requests are
     // fulfilled).
     assert_zero(replay_published_);
+    shared_index_format_ = DXGI_FORMAT_UNKNOWN;
+    compact_draws_ =
+        static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
+        (cvars::waw_compact_draws == 1 ||
+         (cvars::waw_compact_draws == 2 && waw_reporting_ &&
+          compact_compare_enabled_));
     deferred_command_list_.Reset();
     // In async mode IssueDraw checks that a pipeline is ready before
     // recording it. Non-async mode may resolve handles only at EndSubmission.
@@ -5119,19 +5135,25 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     if (float_constants == nullptr) {
       return false;
     }
-    for (uint32_t i = 0; i < 4; ++i) {
-      uint64_t float_constant_map_entry =
-          float_constant_map_vertex.float_bitmap[i];
-      uint32_t float_constant_index;
-      while (xe::bit_scan_forward(float_constant_map_entry,
-                                  &float_constant_index)) {
-        float_constant_map_entry =
-            xe::clear_lowest_bit(float_constant_map_entry);
-        std::memcpy(float_constants,
-                    &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) +
-                          (float_constant_index << 2)],
-                    4 * sizeof(float));
-        float_constants += 4 * sizeof(float);
+    if (compact_draws_) {
+      ++packed_uploads_;
+      vertex_shader->CopyUsedFloats(
+          &regs[XE_GPU_REG_SHADER_CONSTANT_000_X], float_constants);
+    } else {
+      for (uint32_t i = 0; i < 4; ++i) {
+        uint64_t float_constant_map_entry =
+            float_constant_map_vertex.float_bitmap[i];
+        uint32_t float_constant_index;
+        while (xe::bit_scan_forward(float_constant_map_entry,
+                                    &float_constant_index)) {
+          float_constant_map_entry =
+              xe::clear_lowest_bit(float_constant_map_entry);
+          std::memcpy(float_constants,
+                      &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) +
+                            (float_constant_index << 2)],
+                      4 * sizeof(float));
+          float_constants += 4 * sizeof(float);
+        }
       }
     }
     cbuffer_binding_float_vertex_.up_to_date = true;
@@ -5150,19 +5172,25 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     if (pixel_shader != nullptr) {
       const Shader::ConstantRegisterMap& float_constant_map_pixel =
           pixel_shader->constant_register_map();
-      for (uint32_t i = 0; i < 4; ++i) {
-        uint64_t float_constant_map_entry =
-            float_constant_map_pixel.float_bitmap[i];
-        uint32_t float_constant_index;
-        while (xe::bit_scan_forward(float_constant_map_entry,
-                                    &float_constant_index)) {
-          float_constant_map_entry =
-              xe::clear_lowest_bit(float_constant_map_entry);
-          std::memcpy(float_constants,
-                      &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) +
-                            (float_constant_index << 2)],
-                      4 * sizeof(float));
-          float_constants += 4 * sizeof(float);
+      if (compact_draws_) {
+        ++packed_uploads_;
+        pixel_shader->CopyUsedFloats(
+            &regs[XE_GPU_REG_SHADER_CONSTANT_256_X], float_constants);
+      } else {
+        for (uint32_t i = 0; i < 4; ++i) {
+          uint64_t float_constant_map_entry =
+              float_constant_map_pixel.float_bitmap[i];
+          uint32_t float_constant_index;
+          while (xe::bit_scan_forward(float_constant_map_entry,
+                                      &float_constant_index)) {
+            float_constant_map_entry =
+                xe::clear_lowest_bit(float_constant_map_entry);
+            std::memcpy(float_constants,
+                        &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) +
+                              (float_constant_index << 2)],
+                        4 * sizeof(float));
+            float_constants += 4 * sizeof(float);
+          }
         }
       }
     }
