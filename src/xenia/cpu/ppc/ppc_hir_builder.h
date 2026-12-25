@@ -42,6 +42,7 @@ class PPCHIRBuilder : public hir::HIRBuilder {
 
   GuestFunction* function() const { return function_; }
   bool emitting_debug_comments() const { return with_debug_info_; }
+  bool optimize_integer_branches() const { return optimize_integer_branches_; }
   Function* LookupFunction(uint32_t address);
   Label* LookupLabel(uint32_t address);
 
@@ -96,6 +97,7 @@ class PPCHIRBuilder : public hir::HIRBuilder {
 
   // Reset each Emit:
   bool with_debug_info_;
+  bool optimize_integer_branches_ = false;
   GuestFunction* function_;
   uint64_t start_address_;
   uint64_t instr_count_;

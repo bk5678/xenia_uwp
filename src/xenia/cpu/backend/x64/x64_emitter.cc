@@ -10,6 +10,7 @@
 #include "xenia/cpu/backend/x64/x64_emitter.h"
 
 #include <stddef.h>
+#include <atomic>
 
 #include <climits>
 #include <cstring>
@@ -26,7 +27,9 @@
 #include "xenia/base/vec128.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
+#include "xenia/cpu/backend/x64/x64_condition_branch.h"
 #include "xenia/cpu/backend/x64/x64_function.h"
+#include "xenia/cpu/backend/x64/x64_tracers.h"
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/cpu_flags.h"
@@ -35,6 +38,7 @@
 #include "xenia/cpu/hir/instr.h"
 #include "xenia/cpu/hir/opcodes.h"
 #include "xenia/cpu/hir/value.h"
+#include "xenia/cpu/ppc/ppc_hir_builder.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/symbol.h"
 #include "xenia/cpu/thread_state.h"
@@ -270,6 +274,14 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   count on no other code modifying it. mov(GetMembaseReg(),
       qword[GetContextReg() + offsetof(ppc::PPCContext, virtual_membase)]);
   */
+  // A coverage counter at SOURCE_OFFSET would modify flags. Keep the
+  // stock sequences for every tracing and source instrumentation mode.
+  auto* ppc_builder = dynamic_cast<ppc::PPCHIRBuilder*>(builder);
+  const bool fuse_conditions =
+      ppc_builder && ppc_builder->optimize_integer_branches() &&
+      !debug_info_flags_ && !cvars::emit_source_annotations && !IsTracingData() &&
+      !IsTracingInstr();
+
   // Body.
   auto block = builder->first_block();
   synchronize_stack_on_next_instruction_ = false;
@@ -296,6 +308,18 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         }
       }
       const Instr* new_tail = instr;
+      if (fuse_conditions && condition_branch::IsCompare(instr) &&
+          condition_branch::TryEmit(*this, instr, &new_tail)) {
+        // Translation-time coverage only. No counters on the guest path.
+        static std::atomic<uint32_t> fused_sites{0};
+        const auto count =
+            fused_sites.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((count & (count - 1)) == 0) {
+          XELOGI("PPC: fused integer branch sites: {}", count);
+        }
+        instr = new_tail;
+        continue;
+      }
       if (!SelectSequence(this, instr, &new_tail)) {
         // No sequence found!
         // NOTE: If you encounter this after adding a new instruction, do a full

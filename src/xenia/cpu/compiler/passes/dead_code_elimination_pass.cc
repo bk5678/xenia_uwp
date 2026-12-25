@@ -10,6 +10,8 @@
 #include "xenia/cpu/compiler/passes/dead_code_elimination_pass.h"
 
 #include "xenia/base/profiling.h"
+#include "xenia/cpu/ppc/ppc_hir_builder.h"
+#include "xenia/cpu/ppc/ppc_integer_liveness.h"
 
 namespace xe {
 namespace cpu {
@@ -28,6 +30,11 @@ DeadCodeEliminationPass::DeadCodeEliminationPass() : CompilerPass() {}
 DeadCodeEliminationPass::~DeadCodeEliminationPass() {}
 
 bool DeadCodeEliminationPass::Run(HIRBuilder* builder) {
+  auto* ppc_builder = dynamic_cast<ppc::PPCHIRBuilder*>(builder);
+  if (ppc_builder && ppc_builder->optimize_integer_branches()) {
+    ppc::integer_liveness::Run(builder->last_block(),
+                               [](Instr* store) { store->UnlinkAndNOP(); });
+  }
   // ContextPromotion/DSE will likely leave around a lot of dead statements.
   // Code generated for comparison/testing produces many unused statements and
   // with proper use analysis it should be possible to remove most of them:

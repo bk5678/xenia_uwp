@@ -28,6 +28,13 @@
 #include "xenia/cpu/ppc/ppc_opcode_info.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/xex_module.h"
+DECLARE_bool(allow_plugins);
+DECLARE_bool(disable_context_promotion);
+DECLARE_bool(store_all_context_values);
+DECLARE_bool(writable_code_segments);
+DEFINE_bool(waw_cpu_branches, false,
+            "Fuse short integer comparisons and condition branches in World "
+            "at War. Restart the title to change.", "CPU");
 DEFINE_bool(
     break_on_unimplemented_instructions, true,
     "Break to the host debugger (or crash if no debugger attached) if an "
@@ -79,6 +86,7 @@ void PPCHIRBuilder::Reset() {
   instr_offset_list_ = NULL;
   label_list_ = NULL;
   with_debug_info_ = false;
+  optimize_integer_branches_ = false;
   HIRBuilder::Reset();
 }
 
@@ -96,6 +104,21 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
   instr_count_ = (function_->end_address() - function_->address()) / 4 + 1;
 
   with_debug_info_ = (flags & EMIT_DEBUG_COMMENTS) == EMIT_DEBUG_COMMENTS;
+  optimize_integer_branches_ = false;
+  if (cvars::waw_cpu_branches && !with_debug_info_ && !cvars::debug &&
+      !cvars::break_on_instruction && !cvars::store_all_context_values &&
+      !cvars::disable_context_promotion && !cvars::allow_plugins &&
+      !cvars::writable_code_segments && !cvars::disassemble_functions &&
+      !cvars::trace_functions && !cvars::trace_function_coverage &&
+      !cvars::trace_function_references && !cvars::trace_function_data &&
+      !frontend_->processor()->is_debugger_attached()) {
+    auto* module = dynamic_cast<XexModule*>(function_->module());
+    if (module && module->is_executable()) {
+      const auto* info = module->opt_execution_info();
+      optimize_integer_branches_ =
+          info && static_cast<uint32_t>(info->title_id) == 0x4156081C;
+    }
+  }
   if (with_debug_info_) {
     CommentFormat("{} fn {:08X}-{:08X} {}", function_->module()->name().c_str(),
                   function_->address(), function_->end_address(),
