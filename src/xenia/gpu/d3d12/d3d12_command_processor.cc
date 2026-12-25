@@ -51,6 +51,12 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DEFINE_uint32(waw_stream_draws, 0,
+              "WaW only. Validate grouped vertex ranges and repeated shader "
+              "writes. 0 off, 1 on, 2 alternate with frame report.", "GPU");
+DEFINE_uint32(waw_command_priority, 0,
+              "WaW only. Let the GPU command thread run one priority level "
+              "above normal. 0 off, 1 on, 2 compare with frame report.", "GPU");
 DEFINE_uint32(waw_fast_draws, 0,
               "WaW only. Reuse validated triangle pipeline inputs and page "
               "validity. 0 off, 1 on, 2 alternate with frame report.", "GPU");
@@ -1701,7 +1707,25 @@ bool D3D12CommandProcessor::SetupContext() {
   return true;
 }
 
+void D3D12CommandProcessor::SetCommandPriority(bool enable) {
+  // IssueSwap runs on the GPU worker. Never change process priority or
+  // guest thread policy. Leave pre-existing non-normal priorities alone.
+  if (enable && !priority_owner_) {
+    if (GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL &&
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+      priority_owner_ = GetCurrentThreadId();
+    }
+  } else if (!enable && priority_owner_ &&
+             priority_owner_ == GetCurrentThreadId()) {
+    if (GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_ABOVE_NORMAL ||
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL)) {
+      priority_owner_ = 0;
+    }
+  }
+}
+
 void D3D12CommandProcessor::ShutdownContext() {
+  SetCommandPriority(false);
   AwaitAllQueueOperationsCompletion();
   // Join before releasing command storage, pipeline objects or D3D interfaces.
   replay_worker_.reset();
@@ -2055,6 +2079,14 @@ constexpr bool bounds_may_have_bounds(uint32_t reg, uint32_t last_reg) {
 XE_FORCEINLINE
 void D3D12CommandProcessor::WriteShaderConstantsFromMem(
     uint32_t start_index, uint32_t* base, uint32_t num_registers) {
+  if (stream_draws_ && num_registers &&
+      start_index < RegisterFile::kRegisterCount &&
+      num_registers <= RegisterFile::kRegisterCount - start_index &&
+      RepeatedShaderWords(&register_file_->values[start_index], base,
+                          num_registers)) {
+    ++repeated_constants_;
+    return;
+  }
   if (frame_open_ && num_registers) {
     const uint32_t component = start_index - XE_GPU_REG_SHADER_CONSTANT_000_X;
     if (cbuffer_binding_float_vertex_.up_to_date &&
@@ -2085,6 +2117,14 @@ XE_FORCEINLINE
 void D3D12CommandProcessor::WriteFetchFromMem(uint32_t start_index,
                                               uint32_t* base,
                                               uint32_t num_registers) {
+  if (stream_draws_ && num_registers &&
+      start_index < RegisterFile::kRegisterCount &&
+      num_registers <= RegisterFile::kRegisterCount - start_index &&
+      RepeatedShaderWords(&register_file_->values[start_index], base,
+                          num_registers)) {
+    ++repeated_fetches_;
+    return;
+  }
   cbuffer_binding_fetch_.up_to_date = false;
 
   uint32_t first_fetch =
@@ -2253,6 +2293,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
+    priority_period_ = false;
+    stream_draw_count_ = priority_draw_count_ = 0;
+    repeated_constants_ = repeated_fetches_ = 0;
+    swap_tail_ms_ = 0;
     replay_serial_lists_ = replay_parallel_lists_ = 0;
     replay_total_bytes_ = replay_parallel_bytes_ = 0;
     replay_finish_ms_ = 0;
@@ -2365,7 +2409,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "swap_work_ms={:.3f} register_wait_ms={:.3f} "
              "fast_draws={} pipeline_candidates={} pipeline_hits={} "
              "page_hits={} sampler_hits={} sampler_lookups={} "
-             "pipeline_checks={} pipeline_failed={} sampler_failed={}",
+             "pipeline_checks={} pipeline_failed={} sampler_failed={} "
+             "stream_draws={} priority_draws={} wide_hits={} batch_hits={} "
+             "resident_hits={} locked_scans={} uploads={} "
+             "constant_repeats={} fetch_repeats={} swap_tail_ms={:.3f}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2393,7 +2440,15 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              texture_cache_->sampler_memo_hits(),
              texture_cache_->sampler_memo_lookups(), pipeline_checks_,
              uint32_t(pipeline_reuse_failed_),
-             uint32_t(texture_cache_->sampler_memo_failed()));
+             uint32_t(texture_cache_->sampler_memo_failed()),
+             stream_draw_count_, priority_draw_count_, range_stats.wide_hits,
+             range_stats.batch_hits, range_stats.resident_hits,
+             range_stats.locked_scans, range_stats.uploads,
+             repeated_constants_, repeated_fetches_, swap_tail_ms_);
+      stream_draw_count_ = priority_draw_count_ = 0;
+      repeated_constants_ = repeated_fetches_ = 0;
+      swap_tail_ms_ = 0;
+      if (replay_compare_enabled_) priority_period_ = !priority_period_;
       texture_cache_->ResetSamplerCounters();
       ring_idle_ms_ = register_wait_ms_ = 0;
       ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
@@ -2414,6 +2469,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       waw_window_.StartNext();
     }
   }
+
+  SetCommandPriority(static_cast<uint32_t>(session) == 0x4156081C &&
+                     (cvars::waw_command_priority == 1 ||
+                      (cvars::waw_command_priority == 2 && report &&
+                       priority_period_)));
+  std::chrono::steady_clock::time_point guest_submitted{};
 
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
@@ -2444,7 +2505,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       uint32_t(swap_texture_desc.Width), uint32_t(swap_texture_desc.Height),
       aspect.first, aspect.second,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource,
-       &swap_texture_desc](
+       &swap_texture_desc, report, &guest_submitted](
           ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
@@ -2755,6 +2816,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         // queue.
         SubmitBarriers();
         EndSubmission(true);
+        if (report) guest_submitted = std::chrono::steady_clock::now();
         return true;
       });
 
@@ -2762,6 +2824,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   // was not called), to prevent leaking per-frame resources.
   EndSubmission(true);
   if (report) {
+    if (guest_submitted != std::chrono::steady_clock::time_point{}) {
+      swap_tail_ms_ += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - guest_submitted).count();
+    }
     waw_window_.swap_work_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - swap_started).count();
   }
@@ -2800,6 +2866,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     ++waw_window_.draws;
     if (compact_draws_) ++compact_draw_count_;
     if (fast_draws_) ++fast_draw_count_;
+    if (stream_draws_) ++stream_draw_count_;
+    if (priority_owner_) ++priority_draw_count_;
     const uint32_t interval = cvars::waw_draw_sample_interval;
     if (interval) {
       sample_draw = (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1;
@@ -3179,20 +3247,24 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       // Retain the common snapshot for multi-buffer draws. For a single
       // fetch RequestRange itself serializes a miss, and a hit only reads
       // one published key. Preserve the original path with caching off.
-      auto shared_memory_request_range_hoisted =
-          global_critical_region::AcquireDeferred();
-      if (vfetch_current_queued > 1 || !cvars::shared_memory_range_cache) {
-        shared_memory_request_range_hoisted.lock();
-      }
+      if (vfetch_current_queued < 2 ||
+          !shared_memory_->TryUseVertexRanges(
+              vfetch_addresses, vfetch_sizes, vfetch_current_queued)) {
+        auto shared_memory_request_range_hoisted =
+            global_critical_region::AcquireDeferred();
+        if (vfetch_current_queued > 1 || !cvars::shared_memory_range_cache) {
+          shared_memory_request_range_hoisted.lock();
+        }
 
-      for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
-        if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,
-                                          vfetch_sizes[i] << 2, true)) {
-          XELOGE(
-              "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
-              "shared memory",
-              vfetch_addresses[i] << 2, vfetch_sizes[i] << 2);
-          return false;
+        for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
+          if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,
+                                            vfetch_sizes[i] << 2, true)) {
+            XELOGE(
+                "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
+                "shared memory",
+                vfetch_addresses[i] << 2, vfetch_sizes[i] << 2);
+            return false;
+          }
         }
       }
     }
@@ -4015,6 +4087,13 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
          (cvars::waw_fast_draws == 2 && waw_reporting_ &&
           replay_compare_enabled_));
     shared_memory_->EnablePageCheck(fast_draws_);
+    stream_draws_ =
+        static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
+        (cvars::waw_stream_draws == 1 ||
+         (cvars::waw_stream_draws == 2 && waw_reporting_ &&
+          replay_compare_enabled_));
+    shared_memory_->EnableStreamChecks(stream_draws_);
+    texture_cache_->EnableStreamChecks(stream_draws_);
     render_target_cache_->EnableHostTargetReuse(
         static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
         (fast_draws_ || cvars::waw_reuse_targets == 1 ||

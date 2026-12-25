@@ -116,6 +116,7 @@ class TextureCache {
   static uint32_t GuestToHostSwizzle(uint32_t guest_swizzle,
                                      uint32_t host_format_swizzle);
 
+  void EnableStreamChecks(bool enable) { stream_checks_ = enable; }
   void TextureFetchConstantWritten(uint32_t index) {
     texture_bindings_in_sync_ &= ~(UINT32_C(1) << index);
   }
@@ -704,6 +705,7 @@ class TextureCache {
   // so need to recheck if textures aren't outdated, disregarding whether fetch
   // constants have been changed.
   std::atomic<bool> texture_became_outdated_{false};
+  bool stream_checks_ = false;
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount>
       texture_bindings_;

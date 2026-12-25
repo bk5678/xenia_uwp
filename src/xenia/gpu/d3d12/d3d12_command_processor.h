@@ -612,6 +612,15 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool compact_compare_enabled_ = false;
   bool compact_draws_ = false;
   bool fast_draws_ = false;
+  bool stream_draws_ = false;
+  bool priority_period_ = false;
+  uint32_t priority_owner_ = 0;
+  uint64_t stream_draw_count_ = 0;
+  uint64_t priority_draw_count_ = 0;
+  uint64_t repeated_constants_ = 0;
+  uint64_t repeated_fetches_ = 0;
+  double swap_tail_ms_ = 0;
+  void SetCommandPriority(bool enable);
   DrawPipelineMemo ready_triangle_pipeline_;
   uint64_t fast_draw_count_ = 0;
   uint64_t pipeline_candidates_ = 0;

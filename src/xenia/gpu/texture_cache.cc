@@ -329,7 +329,11 @@ uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle,
 void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   const auto& regs = register_file();
 
-  if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
+  // A clean acquire load is sufficient. Leave a concurrent notification
+  // pending for the next draw instead of issuing a locked RMW on every draw.
+  if ((!stream_checks_ ||
+       texture_became_outdated_.load(std::memory_order_acquire)) &&
+      texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
     // A texture has become outdated - make sure whether textures are outdated
     // is rechecked in this draw and in subsequent ones to reload the new data
     // if needed.

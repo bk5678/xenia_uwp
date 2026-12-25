@@ -139,6 +139,7 @@ void SharedMemory::ClearCache() {
 
 void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   auto global_lock = global_critical_region_.Acquire();
+  PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
 
   for (unsigned i = 0; i < num_system_page_flags_; ++i) {
@@ -334,6 +335,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
   {
     auto global_lock = global_critical_region_.Acquire();
 
+    PageReadEpoch::Change pages_changing(page_epoch_);
     for (uint32_t i = valid_block_first; i <= valid_block_last; ++i) {
       uint64_t valid_bits = UINT64_MAX;
       if (i == valid_block_first) {
@@ -386,6 +388,41 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 // todo: optimize, an enormous amount of cpu time (1.34%) is spent here.
+// Preserve the single-lock semantics of multiple vertex fetches. No
+// allocation, upload or watch changes may be made on a failed probe.
+bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
+                                      const uint32_t* sizes_dwords,
+                                      uint32_t count) {
+  if (!stream_checks_ || count < 2 || count > 8) return false;
+  const uint64_t stamp = page_epoch_.Start();
+  if (stamp & 1) return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t offset = addresses_dwords[i];
+    const uint32_t size = sizes_dwords[i];
+    if (!size || offset >= kBufferSize / 4 || size > kBufferSize / 4 - offset)
+      return false;
+    const uint32_t start = offset * 4;
+    const uint32_t length = size * 4;
+    const uint32_t first = start >> page_size_log2_;
+    const uint32_t last = (start + length - 1) >> page_size_log2_;
+    if (last - first >= 2048) return false;
+    if (host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX &&
+        !ResidentInOneWord(host_gpu_memory_sparse_allocated_.data(),
+                           first << page_size_log2_ >>
+                               host_gpu_memory_sparse_granularity_log2_,
+                           last << page_size_log2_ >>
+                               host_gpu_memory_sparse_granularity_log2_)) {
+      return false;
+    }
+    if (!IsRangeValid(start, length)) return false;
+  }
+  if (!page_epoch_.Unchanged(stamp)) return false;
+  range_request_stats_.requests += count;
+  range_request_stats_.cache_hits += count;
+  range_request_stats_.batch_hits += count;
+  return true;
+}
+
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
                                 bool lock_through_upload) {
   ++range_request_stats_.requests;
@@ -425,6 +462,17 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
     return true;
   }
 
+  if (stream_checks_ && (page_first >> 6) != (page_last >> 6) &&
+      page_last - page_first < 2048) {
+    const uint64_t stamp = page_epoch_.Start();
+    if (!(stamp & 1) && IsRangeValid(start, length) &&
+        page_epoch_.Unchanged(stamp)) {
+      ++range_request_stats_.cache_hits;
+      ++range_request_stats_.wide_hits;
+      return true;
+    }
+  }
+  ++range_request_stats_.locked_scans;
   upload_ranges_.clear();
 
   std::pair<uint32_t, uint32_t>* uploads =
@@ -453,6 +501,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
     return true;
   }
 
+  ++range_request_stats_.uploads;
   return UploadRanges(uploads, current_upload_range);
 }
 
@@ -620,6 +669,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     }
   }
 
+  PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Invalidate(page_first, page_last);
 
   for (uint32_t i = block_first; i <= block_last; ++i) {
@@ -653,6 +703,7 @@ void SharedMemory::PrepareForTraceDownload() {
   uint32_t fire_watches_range_start = UINT32_MAX;
   uint32_t gpu_written_range_start = UINT32_MAX;
   auto global_lock = global_critical_region_.Acquire();
+  PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
@@ -754,6 +805,12 @@ bool SharedMemory::EnsureHostGpuMemoryAllocated(uint32_t start,
                                   host_gpu_memory_sparse_granularity_log2_;
       uint32_t allocation_last = page_last << page_size_log2_ >>
                                  host_gpu_memory_sparse_granularity_log2_;
+      if (stream_checks_ &&
+          ResidentInOneWord(host_gpu_memory_sparse_allocated_.data(),
+                            allocation_first, allocation_last)) {
+        ++range_request_stats_.resident_hits;
+        return true;
+      }
       while (true) {
         std::pair<size_t, size_t> allocation_range =
             xe::bit_range::NextUnsetRange(

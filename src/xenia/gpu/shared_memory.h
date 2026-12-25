@@ -11,6 +11,7 @@
 #define XENIA_GPU_SHARED_MEMORY_H_
 
 #include "xenia/memory.h"
+#include "xenia/gpu/draw_stream.h"
 #include "xenia/gpu/validated_range_cache.h"
 
 namespace xe {
@@ -77,10 +78,18 @@ class SharedMemory {
   bool RequestRange(uint32_t start, uint32_t length,
                     bool lock_through_upload = false);
   void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
+  void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
+  bool TryUseVertexRanges(const uint32_t* addresses_dwords,
+                          const uint32_t* sizes_dwords, uint32_t count);
   struct RangeRequestStats {
     uint64_t requests = 0;
     uint64_t cache_hits = 0;
     uint64_t page_hits = 0;
+    uint64_t wide_hits = 0;
+    uint64_t batch_hits = 0;
+    uint64_t resident_hits = 0;
+    uint64_t uploads = 0;
+    uint64_t locked_scans = 0;
   };
   // Called only on the GPU command processor thread, like RequestRange.
   RangeRequestStats ConsumeRangeRequestStats() {
@@ -234,6 +243,8 @@ class SharedMemory {
   unsigned num_system_page_flags_ = 0;
   // Writers hold global_critical_region_. Exact-key probes use atomic loads.
   bool single_word_page_check_ = false;
+  bool stream_checks_ = false;
+  PageReadEpoch page_epoch_;
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.
   RangeRequestStats range_request_stats_;
