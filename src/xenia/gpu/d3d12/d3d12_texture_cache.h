@@ -102,6 +102,10 @@ class D3D12TextureCache final : public TextureCache {
   // (notifying the command processor about that), so this must be called before
   // binding the actual drawing pipeline.
   void RequestTextures(uint32_t used_texture_mask) override;
+  bool CanRepeatReadOnlyTextures(uint32_t mask) const {
+    return read_only_ready_ && mask == read_only_mask_ &&
+           CanRepeatTextureInputs(mask);
+  }
 
   // Returns whether texture SRV keys stored externally are still valid for the
   // current bindings and host shader binding layout. Both keys and
@@ -858,6 +862,10 @@ class D3D12TextureCache final : public TextureCache {
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> null_srv_descriptor_heap_;
   D3D12_CPU_DESCRIPTOR_HANDLE null_srv_descriptor_heap_start_;
 
+  // MarkAsUsed is idempotent for a submission. Only the immediately
+  // preceding set of non-volume, shader-readable textures qualifies.
+  bool read_only_ready_ = false;
+  uint32_t read_only_mask_ = 0;
   std::array<D3D12TextureBinding, xenos::kTextureFetchConstantCount>
       d3d12_texture_bindings_;
 

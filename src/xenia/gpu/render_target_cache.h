@@ -564,6 +564,10 @@ class RenderTargetCache {
   virtual bool IsHostDepthEncodingDifferent(
       xenos::DepthRenderTargetFormat format) const = 0;
 
+  // The caller has compared the full clipped viewport and target register
+  // snapshots. CPU vertex extent estimation is excluded here.
+  bool CanRepeatClippedTargets() const;
+  void RecordRepeatedTargets();
   bool ReusedHostTargets() const { return reused_host_targets_; }
   void ResetAccumulatedRenderTargets() {
     host_target_state_valid_ = false;

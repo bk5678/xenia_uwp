@@ -316,6 +316,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
                  uint32_t frontbuffer_height) override;
 
   void OnPrimaryBufferEnd() override;
+  void PrepareForWait() override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                      const uint32_t* host_address,
@@ -620,6 +621,19 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool fast_draws_ = false;
   bool stream_draws_ = false;
   bool triangle_draws_ = false;
+  bool triangle_runs_ = false;
+  bool triangle_runs_failed_ = false;
+  uint64_t run_matches_ = 0;
+  uint64_t run_checks_ = 0;
+  uint64_t run_hits_ = 0;
+  uint64_t run_serial_ = 0;
+  uint32_t late_carry_ = 0;
+  bool joined_primary_ = false;
+  uint64_t joined_primaries_ = 0;
+  bool MatchTriangleRun(const RegisterFile& regs, DirectTriangleIndex& index,
+                        D3D12Shader* vs, D3D12Shader* ps);
+  bool DrawTriangleRun(const RegisterFile& regs, const DirectTriangleIndex& index,
+                       D3D12Shader* vs, D3D12Shader* ps);
   bool triangle_failed_ = false;
   bool triangle_state_valid_ = false;
   uint32_t fixed_state_change_ = 0;

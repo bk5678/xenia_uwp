@@ -619,6 +619,25 @@ bool RenderTargetCache::IsDrawScaleNative() const {
                                rb_surface_info.msaa_samples);
 }
 
+bool RenderTargetCache::CanRepeatClippedTargets() const {
+  // At native resolution with clipping, the extent is a pure function of
+  // the scissor / viewport, pitch and MSAA in the matched snapshots. Never
+  // assume that an unclipped draw covers the previous vertices' Y range.
+  return host_target_reuse_ && host_target_state_valid_ &&
+         are_accumulated_render_targets_valid_ &&
+         GetPath() == Path::kHostRenderTargets && !IsDrawResolutionScaled() &&
+         !register_file().Get<reg::PA_CL_CLIP_CNTL>().clip_disable &&
+         host_target_state_.clamp_mrt ==
+             uint32_t(cvars::mrt_edram_used_range_clamp_to_min);
+}
+
+void RenderTargetCache::RecordRepeatedTargets() {
+  assert_true(CanRepeatClippedTargets());
+  for (auto& transfers : last_update_transfers_) transfers.clear();
+  reused_host_targets_ = true;
+  ++host_target_hits_;
+}
+
 bool RenderTargetCache::Update(bool is_rasterization_done,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
                                uint32_t normalized_color_mask,

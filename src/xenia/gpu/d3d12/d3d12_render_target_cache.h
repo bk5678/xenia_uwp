@@ -63,6 +63,15 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
   Path GetPath() const override { return path_; }
 
+  bool CanContinueTriangleRun() const {
+    return are_current_command_list_render_targets_valid_ &&
+           CanRepeatClippedTargets();
+  }
+  void ContinueTriangleRun() {
+    RecordRepeatedTargets();
+    // Resource barriers are independent from ownership.
+    SetCommandListRenderTargets(last_update_accumulated_render_targets());
+  }
   bool SameHostTargets() const { return ReusedHostTargets(); }
   bool Update(bool is_rasterization_done,
               reg::RB_DEPTHCONTROL normalized_depth_control,

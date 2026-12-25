@@ -25,6 +25,7 @@
 #include "xenia/emulator.h"
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
 #include "xenia/gpu/d3d12/d3d12_shader.h"
+#include "xenia/gpu/d3d12/triangle_run.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/packet_disassembler.h"
@@ -51,6 +52,14 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
 
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(waw_frame_report);
+DECLARE_bool(depth_bias_shader_offset);
+DECLARE_uint32(recent_draw_log_count);
+DEFINE_uint32(waw_join_primaries, 0,
+              "WaW only. Keep at most one already-queued primary boundary "
+              "inside the current submission. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_uint32(waw_triangle_runs, 0,
+              "WaW only. Fuse repeated clipped, resident D3D12 draw setup. "
+              "0 off, 1 on, 2 compare with frame report.", "GPU");
 DEFINE_uint32(waw_triangle_draws, 0,
               "WaW only. Reuse consecutive validated triangle raster state "
               "and bindless inputs. 0 off, 1 on, 2 compare with frame report.",
@@ -2306,6 +2315,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_cpu_baseline_valid_ = false;
     waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
+    late_carry_ = 0;
+    joined_primaries_ = 0;
+    run_matches_ = run_checks_ = run_hits_ = 0;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
     priority_period_ = false;
     stream_draw_count_ = priority_draw_count_ = 0;
@@ -2378,7 +2390,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       // Report tail latency and the actual number of missed frame budgets,
       // including isolated stalls invisible in the average and p95.
       uint32_t over_30 = 0, over_40ms = 0, over_50ms = 0;
-      uint32_t streak = 0, longest_streak = 0;
+      uint32_t streak = late_carry_, longest_streak = 0;
       for (double ms : sorted) {
         const bool late = ms > (1000.0 / 30.0);
         over_30 += uint32_t(late);
@@ -2387,6 +2399,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         streak = late ? streak + 1 : 0;
         longest_streak = std::max(longest_streak, streak);
       }
+      late_carry_ = streak;
       std::sort(sorted.begin(), sorted.end());
       double total = 0.0;
       for (double interval : sorted) total += interval;
@@ -2447,7 +2460,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "swap_source_ms={:.3f} swap_acquire_ms={:.3f} "
              "swap_close_ms={:.3f} queue_execute_ms={:.3f} "
              "over_30_budget={} over_40ms={} over_50ms={} "
-             "late_streak={} p99_ms={:.2f}",
+             "late_streak={} p99_ms={:.2f} run_matches={} run_checks={} "
+             "run_hits={} run_failed={} joined_primaries={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2484,7 +2498,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              descriptor_hits_, raster_audits_, uint32_t(triangle_failed_),
              swap_source_ms_, swap_acquire_ms_, swap_close_ms_,
              queue_execute_ms_, over_30, over_40ms, over_50ms, longest_streak,
-             sorted[118]);
+             sorted[118], run_matches_, run_checks_, run_hits_,
+             uint32_t(triangle_runs_failed_), joined_primaries_);
+      joined_primaries_ = 0;
+      run_matches_ = run_checks_ = run_hits_ = 0;
       triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
       swap_source_ms_ = swap_acquire_ms_ = swap_close_ms_ = queue_execute_ms_ = 0;
@@ -2892,6 +2909,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   }
 }
 
+void D3D12CommandProcessor::PrepareForWait() {
+  // Never wait with work deferred by this optimization. In particular, a
+  // guest wait packet may be waiting for something in the previous batch.
+  if (joined_primary_ && submission_open_) EndSubmission(false);
+  CommandProcessor::PrepareForWait();
+}
+
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
   if (waw_reporting_) ++waw_window_.primary_ends;
   // Pump any completed resolves now since the guest is likely about to poll.
@@ -2900,6 +2924,23 @@ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
 
   if (cvars::d3d12_submit_on_primary_buffer_end && submission_open_ &&
       CanEndSubmissionImmediately()) {
+    // A primary buffer is not a frame. When the next batch has already
+    // been published, avoid closing a list only to submit a second tiny
+    // list for the same frame. Retain all normal swap, readback, wait,
+    // ownership and strict query boundaries. Never combine executed lists.
+    if (triangle_draws_ && frame_open_ && !joined_primary_ &&
+        (cvars::waw_join_primaries == 1 ||
+         (cvars::waw_join_primaries == 2 && waw_reporting_ && priority_period_)) &&
+        trace_state_ == TraceState::kDisabled && GetZPDMode() == ZPDMode::kFast &&
+        !zpd_active_segment_.logical_active && reader_.empty() &&
+        CanJoinQueuedPrimary(uint32_t(reader_.write_offset()), primary_buffer_size_,
+                             write_ptr_index_.load(std::memory_order_acquire),
+                             deferred_command_list_.recorded_bytes(),
+                             DeferredCommandList::MAX_SIZEOF_COMMANDLIST)) {
+      joined_primary_ = true;
+      ++joined_primaries_;
+      return;
+    }
     if (waw_reporting_) ++waw_window_.primary_submits;
     EndSubmission(false);
   }
@@ -2910,6 +2951,83 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type,
                                           const uint32_t* host_address,
                                           uint32_t dword_count) {
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+}
+
+bool D3D12CommandProcessor::MatchTriangleRun(const RegisterFile& regs,
+                                              DirectTriangleIndex& index,
+                                              D3D12Shader* vs, D3D12Shader* ps) {
+  const auto& last = last_triangle_state_;
+  const auto& memo = ready_triangle_pipeline_;
+  // Inherit eligibility only from a successfully completed triangle draw.
+  // The root signature, actual pipeline, current submission, index view,
+  // query scale and resource states must still be usable. This path never
+  // opens a frame, creates a resource or uploads a missing guest page.
+  if (!vs || !memo.ready || memo.ready != current_guest_pipeline_ ||
+      memo.inputs.vertex != vs || memo.inputs.pixel != ps ||
+      !submission_open_ || !frame_open_ || device_removed_ ||
+      !bindless_resources_used_ || shared_index_format_ != DXGI_FORMAT_R16_UINT ||
+      !cvars::async_shader_compilation || cvars::depth_bias_shader_offset ||
+      ff_viewport_update_needed_ || ff_scissor_update_needed_ ||
+      ff_blend_factor_update_needed_ || ff_stencil_ref_update_needed_ ||
+      last.scale_x != 1 || last.scale_y != 1 ||
+      last.targets != memo.bound_targets ||
+      last.anisotropy != cvars::anisotropic_override ||
+      last.volume_as_2d != cvars::gpu_3d_to_2d_texture ||
+      last.gamma_as_unorm != render_target_cache_->gamma_render_target_as_unorm16() ||
+      last.truncate_fixed != render_target_cache_->IsFixed16TruncatedToMinus1To1() ||
+      !DirectTriangleIndex::Try(regs, D3D12SharedMemory::kBufferSize, index)) {
+    return false;
+  }
+  const uint32_t flags =
+      (uint32_t(cvars::force_depth_clamp) << 1) |
+      (uint32_t(render_target_cache_->depth_float24_convert_in_pixel_shader()) << 2) |
+      (uint32_t(render_target_cache_->depth_float24_round()) << 3);
+  if (memo.inputs.flags != flags ||
+      !MatchTriangleRegisters(regs, memo.inputs, last) ||
+      !render_target_cache_->CanContinueTriangleRun() ||
+      !pipeline_cache_->GetD3D12PipelineByHandle(memo.ready) ||
+      pipeline_cache_->GetRootSignatureByHandle(memo.ready) !=
+          current_graphics_root_signature_ ||
+      !texture_cache_->CanRepeatReadOnlyTextures(last.used_textures)) {
+    return false;
+  }
+  return true;
+}
+
+bool D3D12CommandProcessor::DrawTriangleRun(
+    const RegisterFile& regs, const DirectTriangleIndex& index,
+    D3D12Shader* vs, D3D12Shader* ps) {
+  // The index and vertex pages have just passed one coherent residency
+  // probe. Shader constants and index limits still change independently.
+  ++run_hits_;
+  ++native_indices_;
+  ++pipeline_candidates_;
+  ++pipeline_hits_;
+  ++static_raster_hits_;
+  ++index_reuses_;
+  const uint32_t previous_fixed = fixed_state_change_;
+  render_target_cache_->ContinueTriangleRun();
+  UpdateZPDScale(1);
+  if (UpdateTriangleIndices(regs, index.endian, system_constants_)) {
+    cbuffer_binding_system_.up_to_date = false;
+  }
+  if (!UpdateBindings(vs, ps, current_graphics_root_signature_, false, true)) {
+    ready_triangle_pipeline_.Reset();
+    return false;
+  }
+  SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  shared_memory_->UseForReading();
+  SubmitBarriers();
+  deferred_command_list_.D3DDrawIndexedInstanced(index.count, 1, index.start >> 1,
+                                                 0, 0);
+  triangle_state_valid_ = previous_fixed == fixed_state_change_ &&
+                          submission_open_ && current_guest_pipeline_ &&
+                          current_guest_pipeline_ == ready_triangle_pipeline_.ready;
+  if (replay_eligible_ && submission_open_ &&
+      deferred_command_list_.recorded_bytes() - replay_published_ >= 32768) {
+    PublishReplayPrefix();
+  }
+  return true;
 }
 
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
@@ -2940,6 +3058,32 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   GuestDrawSample<> draw_sample(sample_draw ? &waw_window_ : nullptr);
   ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
+
+  bool audit_run = false;
+  if (previous_triangle && triangle_runs_ && !triangle_failed_ &&
+      !triangle_runs_failed_ && !pipeline_reuse_failed_ &&
+      primitive_type == xenos::PrimitiveType::kTriangleList && !sample_draw &&
+      !cvars::recent_draw_log_count) {
+    DirectTriangleIndex index;
+    auto* vs = static_cast<D3D12Shader*>(active_vertex_shader());
+    auto* ps = static_cast<D3D12Shader*>(active_pixel_shader());
+    if (MatchTriangleRun(regs, index, vs, ps)) {
+      ++run_matches_;
+      TriangleRunRanges ranges;
+      if (ranges.Collect(regs, vs->constant_register_map().vertex_fetch_bitmap,
+                         index, cvars::gpu_allow_invalid_fetch_constants)) {
+        // Periodically execute the reference path, including primitive,
+        // pipeline and raster validation. A miss never emits a partial draw.
+        if (waw_reporting_ && (++run_serial_ & 255) == 1) {
+          audit_run = true;
+          ++run_checks_;
+        } else if (shared_memory_->TryUseVertexRanges(
+                       ranges.addresses, ranges.lengths, ranges.count)) {
+          return DrawTriangleRun(regs, index, vs, ps);
+        }
+      }
+    }
+  }
 
   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (edram_mode == xenos::EdramMode::kCopy) {
@@ -3005,7 +3149,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   if (triangle_draws_ && !triangle_failed_ &&
       DirectTriangleIndex::Try(regs, D3D12SharedMemory::kBufferSize, direct)) {
     ++native_indices_;
-    if (waw_reporting_ && (native_indices_ & 1023) == 1) {
+    if (audit_run || (waw_reporting_ && (native_indices_ & 1023) == 1)) {
       // The full path owns residency and supplies the actual result here.
       if (!primitive_processor_->Process(primitive_processing_result)) {
         return false;
@@ -3120,7 +3264,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // compare the actual resolved handle, and use the full result.
   if (use_previous) ++pipeline_hits_;
   const bool audit_pipeline =
-      use_previous && waw_reporting_ && ((pipeline_hits_ & 511) == 1);
+      use_previous && (audit_run ||
+                       (waw_reporting_ && ((pipeline_hits_ & 511) == 1)));
   if (use_previous && !audit_pipeline) {
     pipeline_handle = current_guest_pipeline_;
     bound_depth_and_color_render_target_bits =
@@ -3253,14 +3398,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
               cvars::gpu_3d_to_2d_texture, TriangleRasterInputs::Capture(regs)};
     reuse_raster =
         previous_triangle && previous_fixed == fixed_state_change_ &&
-        use_previous && !audit_pipeline &&
+        use_previous && (audit_run || !audit_pipeline) &&
         same_pipeline_after_textures && texture_cache_->reused_texture_inputs() &&
         !ff_viewport_update_needed_ && !ff_scissor_update_needed_ &&
         !ff_blend_factor_update_needed_ && !ff_stencil_ref_update_needed_ &&
         last_triangle_state_ == raster;
     if (reuse_raster) {
       ++static_raster_hits_;
-      check_raster = waw_reporting_ && (static_raster_hits_ & 255) == 1;
+      check_raster = audit_run ||
+                     (waw_reporting_ && (static_raster_hits_ & 255) == 1);
       if (UpdateTriangleIndices(regs,
                                 primitive_processing_result.host_shader_index_endian,
                                 system_constants_)) {
@@ -3335,6 +3481,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       triangle_failed_ = true;
       XELOGW("Raster state check failed, retaining full setup");
     }
+  }
+
+  // A CPU write can dirty a texture after the initial probe. That is a
+  // normal invalidation, and the full request above handles the reload.
+  if (audit_run &&
+      (!use_previous || triangle_failed_ || pipeline_reuse_failed_ ||
+       (texture_cache_->reused_texture_inputs() && !reuse_raster))) {
+    triangle_runs_failed_ = true;
+    XELOGW("Triangle run validation failed, retaining normal draw processing");
   }
 
   // Update constant buffers, descriptors and root parameters.
@@ -4262,6 +4417,10 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         fast_draws_ && (cvars::waw_triangle_draws == 1 ||
                         (cvars::waw_triangle_draws == 2 && waw_reporting_ &&
                          replay_compare_enabled_));
+    triangle_runs_ = triangle_draws_ && stream_draws_ && compact_draws_ &&
+                     (cvars::waw_triangle_runs == 1 ||
+                      (cvars::waw_triangle_runs == 2 && waw_reporting_ &&
+                       replay_compare_enabled_));
     shared_memory_->EnableStreamChecks(stream_draws_);
     texture_cache_->EnableStreamChecks(stream_draws_);
     render_target_cache_->EnableHostTargetReuse(
@@ -4498,6 +4657,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     }
     completion_timeline_->SignalAndAdvance(direct_queue);
 
+    joined_primary_ = false;
     submission_open_ = false;
 
     // Pump ZPD query process. This drains any resolves that became readable

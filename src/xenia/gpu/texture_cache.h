@@ -134,6 +134,12 @@ class TextureCache {
   virtual void RequestTextures(uint32_t used_texture_mask);
   // Report the result of the most recent request, including any invalidations
   // observed while processing it. Only consumed on the command thread.
+  bool CanRepeatTextureInputs(uint32_t mask) const {
+    // The same acquire check used by RequestTextures. Don't consume a
+    // concurrent invalidation here. The full path owns reloading textures.
+    return stream_checks_ && !(mask & ~texture_bindings_in_sync_) &&
+           !texture_became_outdated_.load(std::memory_order_acquire);
+  }
   bool reused_texture_inputs() const { return reused_texture_inputs_; }
 
   // "ActiveTexture" means as of the latest RequestTextures call.

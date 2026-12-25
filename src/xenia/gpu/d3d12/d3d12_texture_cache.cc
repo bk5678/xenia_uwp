@@ -437,6 +437,7 @@ bool D3D12TextureCache::Initialize() {
 }
 
 void D3D12TextureCache::ClearCache() {
+  read_only_ready_ = false;
   TextureCache::ClearCache();
 
   // Clear texture descriptor cache.
@@ -446,6 +447,7 @@ void D3D12TextureCache::ClearCache() {
 }
 
 void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
+  read_only_ready_ = false;
   TextureCache::BeginSubmission(new_submission_index);
 
   // ExecuteCommandLists is a full UAV and aliasing barrier.
@@ -464,6 +466,7 @@ void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
 }
 
 void D3D12TextureCache::BeginFrame() {
+  read_only_ready_ = false;
   TextureCache::BeginFrame();
 
   std::memset(unsupported_format_features_used_, 0,
@@ -491,6 +494,7 @@ void D3D12TextureCache::EndFrame() {
 }
 
 void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
+  read_only_ready_ = false;
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -524,6 +528,7 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
     }
   }
 
+  bool read_only = true;
   // Transition the textures to the needed usage - always in
   // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE states because barriers
   // between read-only stages, if needed, are discouraged (also if these were
@@ -538,6 +543,7 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
     if (!binding) {
       continue;
     }
+    if (binding->key.dimension == xenos::DataDimension::k3D) read_only = false;
     D3D12Texture* binding_texture =
         static_cast<D3D12Texture*>(binding->texture);
     if (binding_texture != nullptr) {
@@ -564,6 +570,8 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
   }
+  read_only_mask_ = used_texture_mask;
+  read_only_ready_ = read_only;
 }
 // chrispy: optimize this further
 bool D3D12TextureCache::AreActiveTextureSRVKeysUpToDate(
@@ -1266,6 +1274,7 @@ D3D12TextureCache::GetCurrentScaledResolveRangeGPUAddress() const {
 ID3D12Resource* D3D12TextureCache::RequestSwapTexture(
     D3D12_SHADER_RESOURCE_VIEW_DESC& srv_desc_out,
     xenos::TextureFormat& format_out) {
+  read_only_ready_ = false;
   const auto& regs = register_file();
   xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
   TextureKey key;
@@ -1457,6 +1466,7 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(
 bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                                                               bool load_base,
                                                               bool load_mips) {
+  read_only_ready_ = false;
   D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
   TextureKey texture_key = d3d12_texture.key();
 
