@@ -32,6 +32,7 @@
 #include "xenia/gpu/d3d12/draw_pipeline_inputs.h"
 #include "xenia/gpu/d3d12/ordered_replay.h"
 #include "xenia/gpu/d3d12/triangle_raster.h"
+#include "xenia/gpu/d3d12/triangle_run.h"
 #include "xenia/gpu/d3d12/pipeline_cache.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/dxbc_shader.h"
@@ -622,6 +623,9 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool stream_draws_ = false;
   bool triangle_draws_ = false;
   bool triangle_runs_ = false;
+  TriangleRunBudget run_budget_{};
+  bool previous_pipeline_hit_ = true;
+  uint64_t rebound_raster_hits_ = 0;
   bool triangle_runs_failed_ = false;
   uint64_t run_matches_ = 0;
   uint64_t run_checks_ = 0;

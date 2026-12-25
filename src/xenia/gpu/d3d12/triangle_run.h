@@ -27,6 +27,59 @@ inline bool CanJoinQueuedPrimary(uint32_t end_bytes, uint32_t ring_bytes,
          next_words != end_bytes / 4 && recorded && recorded <= capacity / 8;
 }
 
+// Avoid repeatedly probing an expensive continuation when a burst of
+// dissimilar draws or nonresident buffers is in progress. The ordinary
+// path is always legal. Retry after a bounded number of eligible draws.
+struct TriangleRunBudget {
+  uint32_t remaining = 64;
+  uint32_t hits = 0;
+  uint32_t cooldown = 0;
+
+  bool Probe() {
+    if (cooldown) {
+      --cooldown;
+      return false;
+    }
+    if (!remaining) {
+      remaining = 64;
+      const bool sparse = hits < 32;
+      hits = 0;
+      if (sparse) {
+        cooldown = 383;
+        return false;
+      }
+    }
+    --remaining;
+    return true;
+  }
+};
+
+// Mirrors the reference packing in full setup. A texture rebind
+// does not change the viewport, clipping, scaling or depth. Re-read all
+// active signs, integer scales and resolution flags after the normal load.
+template <typename Cache, typename Constants>
+inline bool UpdateTextureConstants(Cache& cache, uint32_t mask, Constants& data) {
+  uint32_t changed = 0;
+  uint32_t scaled = 0;
+  while (mask) {
+    const uint32_t i = static_cast<uint32_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    const uint32_t shift = (i & 3) * 8;
+    uint32_t& signs = data.texture_swizzled_signs[i >> 2];
+    uint32_t packed = (signs & ~(uint32_t(255) << shift)) |
+                      (uint32_t(cache.GetActiveTextureSwizzledSigns(i)) << shift);
+    changed |= signs ^ packed;
+    signs = packed;
+    uint32_t scale = cache.GetActiveIntegerScaleBits(i);
+    changed |= data.texture_integer_scale_bits[i] ^ scale;
+    data.texture_integer_scale_bits[i] = scale;
+    scaled |= uint32_t(cache.IsActiveTextureResolutionScaled(i)) << i;
+  }
+  changed |= data.textures_resolution_scaled ^ scaled;
+  data.textures_resolution_scaled = scaled;
+  return changed != 0;
+}
+
 // Continuation of a successful native, clipped, non-exporting draw. Re-read
 // the actual registers even on platforms where not every write is observed.
 // No hashing, no guest pointers and no assumption that DMA buffers are static.

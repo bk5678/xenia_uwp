@@ -44,6 +44,17 @@ int main() {
       expected = ((valid[p >> 6] >> (p & 63)) & 1) != 0;
     }
     assert(ResidentInOneWord(valid, first, last) == expected);
+    bool covered = first <= last;
+    for (uint32_t p = first; covered && p <= last; ++p) {
+      covered = ((valid[p >> 6] >> (p & 63)) & 1) != 0;
+    }
+    assert(SharedPageValidity::CoversSpan(valid, first, last) == covered);
+    // Also test single missing interior / endpoint pages.
+    for (auto& v : valid) v = UINT64_MAX;
+    uint32_t missing = uint32_t(rng() % 256);
+    valid[missing / 64] &= ~(uint64_t(1) << (missing % 64));
+    assert(SharedPageValidity::CoversSpan(valid, first, last) ==
+           (first <= last && (missing < first || missing > last)));
   }
 
   PageReadEpoch epoch;
@@ -75,7 +86,11 @@ int main() {
     uint64_t stamp = epoch.Start();
     uint64_t a = SharedPageValidity::Load(pages[0]);
     uint64_t b = SharedPageValidity::Load(pages[1]);
-    if (epoch.Unchanged(stamp)) assert((a ^ b) == UINT64_MAX);
+    bool both = SharedPageValidity::CoversSpan(pages, 0, 127);
+    if (epoch.Unchanged(stamp)) {
+      assert(!both);
+      assert((a ^ b) == UINT64_MAX);
+    }
   }
   writer.join();
   assert(epoch.Unchanged(epoch.Start()));

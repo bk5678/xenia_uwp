@@ -414,7 +414,9 @@ bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
                                host_gpu_memory_sparse_granularity_log2_)) {
       return false;
     }
-    if (!IsRangeValid(start, length)) return false;
+    if (!SharedPageValidity::CoversSpan(system_page_flags_valid_, first, last)) {
+      return false;
+    }
   }
   if (!page_epoch_.Unchanged(stamp)) return false;
   range_request_stats_.requests += count;
@@ -465,7 +467,9 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   if (stream_checks_ && (page_first >> 6) != (page_last >> 6) &&
       page_last - page_first < 2048) {
     const uint64_t stamp = page_epoch_.Start();
-    if (!(stamp & 1) && IsRangeValid(start, length) &&
+    if (!(stamp & 1) &&
+        SharedPageValidity::CoversSpan(system_page_flags_valid_, page_first,
+                                       page_last) &&
         page_epoch_.Unchanged(stamp)) {
       ++range_request_stats_.cache_hits;
       ++range_request_stats_.wide_hits;

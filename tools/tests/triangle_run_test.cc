@@ -10,6 +10,54 @@
 namespace {
 using namespace xe::gpu;
 using namespace xe::gpu::d3d12;
+struct TextureInputs {
+  uint8_t signs[32];
+  uint32_t scales[32];
+  uint32_t scaled;
+  auto GetActiveTextureSwizzledSigns(uint32_t i) const { return signs[i]; }
+  auto GetActiveIntegerScaleBits(uint32_t i) const { return scales[i]; }
+  bool IsActiveTextureResolutionScaled(uint32_t i) const {
+    return (scaled & (1u << i)) != 0;
+  }
+};
+struct TextureValues {
+  uint32_t texture_swizzled_signs[8];
+  uint32_t texture_integer_scale_bits[32];
+  uint32_t textures_resolution_scaled;
+  bool operator==(const TextureValues&) const = default;
+};
+void CheckRebinding() {
+  std::mt19937 rng(711967);
+  TextureInputs src{};
+  TextureValues data{};
+  for (uint32_t n = 0; n != 100000; ++n) {
+    uint32_t mask = n % 13 ? uint32_t(rng()) : (n % 2 ? UINT32_MAX : 0);
+    src.scaled = uint32_t(rng());
+    auto expected = data;
+    expected.textures_resolution_scaled = src.scaled & mask;
+    for (uint32_t i = 0; i != 32; ++i) {
+      src.signs[i] = uint8_t(rng());
+      src.scales[i] = uint32_t(rng());
+      if (!(mask & (1u << i))) continue;
+      expected.texture_integer_scale_bits[i] = src.scales[i];
+      const auto shift = i % 4 * 8;
+      auto& word = expected.texture_swizzled_signs[i / 4];
+      word &= ~(255u << shift);
+      word |= uint32_t(src.signs[i]) << shift;
+    }
+    bool changed = expected != data;
+    assert(UpdateTextureConstants(src, mask, data) == changed);
+    assert(data == expected);
+    assert(!UpdateTextureConstants(src, mask, data));
+  }
+  TriangleRunBudget budget;
+  for (int i = 0; i < 64; ++i) assert(budget.Probe());
+  for (int i = 0; i < 384; ++i) assert(!budget.Probe());
+  for (int i = 0; i < 1024; ++i) {
+    assert(budget.Probe());
+    if (i & 1) ++budget.hits;
+  }
+}
 void CheckInputs() {
   RegisterFile file;
   std::mt19937 rng(32198765);
@@ -108,6 +156,7 @@ int main() {
     assert(!CanJoinQueuedPrimary(pos, 4096, 0, 1025, 8192));
     assert(!CanJoinQueuedPrimary(pos, 4096, 0, 0, 8192));
   }
+  CheckRebinding();
   CheckInputs();
   CheckRanges();
 }

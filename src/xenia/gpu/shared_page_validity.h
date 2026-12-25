@@ -27,6 +27,24 @@ struct SharedPageValidity {
   static void StoreLocked(uint64_t& block, uint64_t value) {
     Word(block).store(value, std::memory_order_release);
   }
+  // Used only inside a PageReadEpoch snapshot. Check the boundary words
+  // first, then scan full interior words with no per-word mask construction.
+  static bool CoversSpan(uint64_t* blocks, uint32_t first, uint32_t last) {
+    if (first > last) return false;
+    uint32_t begin = first >> 6;
+    uint32_t end = last >> 6;
+    const uint64_t left = Load(blocks[begin]);
+    if (begin == end && left == UINT64_MAX) return true;
+    const uint64_t start_mask = UINT64_MAX << (first & 63);
+    const uint64_t end_mask = UINT64_MAX >> (63 - (last & 63));
+    if (begin == end) return !(~left & start_mask & end_mask);
+    if ((~left & start_mask) || (~Load(blocks[end]) & end_mask)) return false;
+    while (++begin < end) {
+      if (Load(blocks[begin]) != UINT64_MAX) return false;
+    }
+    return true;
+  }
+
   static bool Covers(uint64_t* blocks, uint32_t first, uint32_t last) {
     if (first > last || (first >> 6) != (last >> 6)) return false;
     const uint64_t mask =
