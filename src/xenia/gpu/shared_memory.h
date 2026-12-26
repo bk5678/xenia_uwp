@@ -12,6 +12,7 @@
 
 #include "xenia/memory.h"
 #include "xenia/gpu/draw_stream.h"
+#include "xenia/gpu/geometry_upload.h"
 #include "xenia/gpu/stream_upload_window.h"
 #include "xenia/gpu/validated_range_cache.h"
 
@@ -77,17 +78,22 @@ class SharedMemory {
   // Single vertex fetches must retain the original outer lock on misses
   // until the upload has completed.
   bool RequestRange(uint32_t start, uint32_t length,
-                    bool lock_through_upload = false);
+                    bool lock_through_upload = false, bool geometry = false);
   void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
   bool stream_uploads() const { return stream_uploads_; }
   void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
-  void BeginStreamUploadFrame(bool enabled) {
+  void BeginStreamUploadFrame(bool enabled, bool geometry = false) {
     if (!enabled && !stream_uploads_) return;
     auto lock = global_critical_region_.Acquire();
     stream_uploads_ = enabled;
     stream_window_.BeginFrame(enabled);
+    // An aligned group fits entirely in the sparse allocation already made
+    // by RequestRange, or in the permanently resident buffer.
+    geometry_upload_.Begin(enabled && geometry && page_size_log2_ == 12 &&
+                           host_gpu_memory_sparse_granularity_log2_ >= 16 &&
+                           memory_invalidation_callback_handle_);
   }
   StreamUploadWindow::Counts ConsumeUploadWindowCounts() {
     auto lock = global_critical_region_.Acquire();
@@ -103,6 +109,9 @@ class SharedMemory {
     uint64_t resident_hits = 0;
     uint64_t uploads = 0;
     uint64_t uploaded_pages = 0;
+    uint64_t geometry_groups = 0;
+    uint64_t geometry_extra = 0;
+    uint64_t geometry_refused = 0;
     uint64_t locked_scans = 0;
   };
   // Called only on the GPU command processor thread, like RequestRange.
@@ -262,6 +271,7 @@ class SharedMemory {
   // read it and access the history only under the same lock.
   bool stream_uploads_ = false;
   StreamUploadWindow stream_window_;
+  GeometryUpload geometry_upload_;
   PageReadEpoch page_epoch_;
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.

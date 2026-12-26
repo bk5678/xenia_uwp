@@ -50,6 +50,7 @@ DEFINE_bool(d3d12_clear_memory_page_state, true,
             "D3D12");
 
 DECLARE_bool(clear_memory_page_state);
+DECLARE_bool(gpu_allow_invalid_upload_range);
 DECLARE_bool(waw_frame_report);
 DECLARE_bool(depth_bias_shader_offset);
 DECLARE_uint32(recent_draw_log_count);
@@ -59,6 +60,9 @@ DEFINE_uint32(waw_join_primaries, 0,
 DEFINE_uint32(waw_packet_runs, 0,
               "WaW only. Decode contiguous register packets in one ring read. "
               "0 off, 1 on, 2 compare.", "GPU");
+DEFINE_uint32(waw_geometry_uploads, 0,
+              "WaW only. Group recurring CPU-invalidated geometry uploads. "
+              "Requires waw_stream_uploads. 0 off, 1 on, 2 compare.", "GPU");
 DEFINE_uint32(waw_stream_uploads, 0,
               "WaW only. Retain unaffected upload pages and group physical "
               "write watches. 0 off, 1 on, 2 compare.", "GPU");
@@ -2489,7 +2493,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "read_only_reuses={} resident_attempts={} resident_packets={} "
              "upload_pages={} upload_frames={} write_events={} "
              "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={} "
-             "register_groups={} register_packets={} short_draw_packets={}",
+             "register_groups={} register_packets={} short_draw_packets={} "
+             "geometry_groups={} geometry_extra={} geometry_refused={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2533,7 +2538,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              resident_packets_, range_stats.uploaded_pages, windows.frames,
              windows.faults, windows.narrow, windows.kept, windows.sweeps,
              depth_run_hits_, register_groups_, register_packets_,
-             short_draw_packets_);
+             short_draw_packets_, range_stats.geometry_groups,
+             range_stats.geometry_extra, range_stats.geometry_refused);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       resident_draw_count_ = read_only_reuses_ = 0;
       resident_attempts_ = resident_packets_ = 0;
@@ -3364,7 +3370,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         XELOGW("Direct index check failed, using general primitive processing");
       }
     } else {
-      if (!shared_memory_->RequestRange(direct.start, direct.count * 2u)) {
+      if (!shared_memory_->RequestRange(direct.start, direct.count * 2u, false,
+                                        true)) {
         return false;
       }
       auto& result = primitive_processing_result;
@@ -3811,7 +3818,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
 
         for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
           if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,
-                                            vfetch_sizes[i] << 2, true)) {
+                                            vfetch_sizes[i] << 2, true, true)) {
             XELOGE(
                 "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
                 "shared memory",
@@ -4725,7 +4732,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         stream_draws_ &&
         (cvars::waw_stream_uploads == 1 ||
          (cvars::waw_stream_uploads == 2 && waw_reporting_ &&
-          replay_compare_enabled_)));
+          replay_compare_enabled_)),
+        trace_state_ == TraceState::kDisabled && !trace_writer_.is_open() &&
+            !cvars::gpu_allow_invalid_upload_range &&
+            (cvars::waw_geometry_uploads == 1 ||
+             (cvars::waw_geometry_uploads == 2 && waw_reporting_ &&
+              replay_compare_enabled_)));
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {

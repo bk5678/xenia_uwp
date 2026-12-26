@@ -28,6 +28,7 @@
 #include "xenia/cpu/backend/x64/x64_backend.h"
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
 #include "xenia/cpu/backend/x64/x64_condition_branch.h"
+#include "xenia/cpu/backend/x64/x64_draw_math.h"
 #include "xenia/cpu/backend/x64/x64_function.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
 #include "xenia/cpu/backend/x64/x64_sequences.h"
@@ -43,6 +44,9 @@
 #include "xenia/cpu/symbol.h"
 #include "xenia/cpu/thread_state.h"
 
+DEFINE_bool(waw_guest_math, false,
+            "Use local x64 vector forwarding and CR store groups in World at "
+            "War. Requires waw_cpu_branches. Restart to change.", "CPU");
 DEFINE_bool(debugprint_trap_log, false,
             "Log debugprint traps to the active debugger", "CPU");
 DEFINE_bool(ignore_undefined_externs, true,
@@ -282,10 +286,18 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
       !debug_info_flags_ && !cvars::emit_source_annotations && !IsTracingData() &&
       !IsTracingInstr();
 
+  bool guest_math = fuse_conditions && cvars::waw_guest_math;
+#if XE_X64_PROFILER_AVAILABLE == 1
+  guest_math = guest_math && !cvars::instrument_call_times;
+#endif
+  draw_math::Vectors vectors;
+  uint32_t vector_sites = 0, store_sites = 0;
+
   // Body.
   auto block = builder->first_block();
   synchronize_stack_on_next_instruction_ = false;
   while (block) {
+    vectors.Clear();
     ForgetMxcsrMode();  // at start of block, mxcsr mode is undefined
 
     // Mark block labels.
@@ -304,6 +316,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
       if (synchronize_stack_on_next_instruction_) {
         if (instr->GetOpcodeNum() != hir::OPCODE_SOURCE_OFFSET) {
           synchronize_stack_on_next_instruction_ = false;
+          vectors.Clear();
           EnsureSynchronizedGuestAndHostStack();
         }
       }
@@ -317,8 +330,22 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         if ((count & (count - 1)) == 0) {
           XELOGI("PPC: fused integer branch sites: {}", count);
         }
+        vectors.Clear();
         instr = new_tail;
         continue;
+      }
+      if (guest_math) {
+        if (vectors.TryEmit(*this, instr, &new_tail)) {
+          ++vector_sites;
+          instr = new_tail;
+          continue;
+        }
+        if (draw_math::TryStoreConditions(*this, instr, &new_tail)) {
+          ++store_sites;
+          vectors.Clear();
+          instr = new_tail;
+          continue;
+        }
       }
       if (!SelectSequence(this, instr, &new_tail)) {
         // No sequence found!
@@ -328,10 +355,23 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         XELOGE("Unable to process HIR opcode {}", GetOpcodeName(instr->opcode));
         break;
       }
+      if (guest_math) vectors.Track(instr, new_tail);
       instr = new_tail;
     }
 
     block = block->next;
+  }
+  // Count translated sites, never add counters inside the guest code.
+  if (vector_sites || store_sites) {
+    static std::atomic<uint32_t> vectors_total{0}, stores_total{0};
+    const auto v = vectors_total.fetch_add(vector_sites, std::memory_order_relaxed);
+    const auto s = stores_total.fetch_add(store_sites, std::memory_order_relaxed);
+    if ((!v && vector_sites) || (!s && store_sites) ||
+        (v >> 12) != ((v + vector_sites) >> 12) ||
+        (s >> 12) != ((s + store_sites) >> 12)) {
+      XELOGI("PPC: local vector sites={} CR store groups={}", v + vector_sites,
+             s + store_sites);
+    }
   }
 
   // Function epilog.

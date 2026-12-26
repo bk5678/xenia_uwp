@@ -93,9 +93,10 @@ Replay Run(const Load& load, uint32_t seed, uint32_t target) {
   };
   while (now < 120000000) {
     if (target) assert(available == queue.depth());
-    auto plan = queue.Plan(nominal);
+    const uint64_t late = due && now > due ? now - due : 0;
+    auto plan = queue.Plan(nominal, late);
     if (!target) assert(plan.pump && plan.delay_us == nominal);
-    assert(plan.delay_us >= nominal * 6 / 10 &&
+    assert(plan.delay_us >= nominal * 3 / 10 &&
            plan.delay_us <= nominal * 12 / 10);
     const uint64_t fire = std::max(now, due > 400 ? due - 400 : 0);
     due = std::max(due, now) + plan.delay_us;
@@ -151,6 +152,17 @@ int main() {
     assert(!RenderQueue::Target(title+1, i));
     assert(RenderQueue::Target(title, i)==unsigned(i>=6 && i<=24 ? i : 0));
   }
+  RenderQueue behind;
+  assert(behind.Plan(5333, 1000).delay_us == 5333);
+  behind.Configure(24);
+  assert(behind.Plan(5333, 1000).delay_us == 5333);
+  behind.Submitted(0, 2000);
+  assert(behind.Plan(5333, 1000).delay_us == 2199);
+  assert(behind.Plan(5333, 2000).delay_us == 5333);  // no new submission
+  behind.Submitted(1, 5200);
+  assert(behind.Plan(5333, 9000).delay_us == 1600);
+  behind.Submitted(2, 8800);
+  assert(behind.Plan(5333, 10666).delay_us == 3199);  // long stall
   RenderQueue adaptive;
   adaptive.Configure(16);
   for (unsigned n=1; n<=8; ++n) {

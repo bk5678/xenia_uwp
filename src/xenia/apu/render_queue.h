@@ -64,7 +64,7 @@ class RenderQueue {
     return submitted_ - completed_.load(std::memory_order_relaxed);
   }
 
-  Request Plan(uint64_t nominal_us) {
+  Request Plan(uint64_t nominal_us, uint64_t late_us = 0) {
     if (!active()) return {nominal_us, true};
     nominal_us_ = nominal_us ? nominal_us : 1;
     const auto queued = depth();
@@ -88,6 +88,13 @@ class RenderQueue {
     // At most one callback per iteration, with no unbounded catch-up after
     // suspend, loading screens, or CPU contention.
     const uint64_t delay = nominal_us * static_cast<uint64_t>(percent) / 100;
+    // Only the first request after a confirmed submission is eligible.
+    // While under target, forgive at most half of this shortened interval.
+    // Never accumulate debt through missing guest submissions or suspend.
+    if (percent < 100 && late_us && late_us / nominal_us_ < 2) {
+      const uint64_t credit = late_us < delay / 2 ? late_us : delay / 2;
+      return {delay > credit ? delay - credit : 1, true};
+    }
     return {delay ? delay : 1, true};
   }
 

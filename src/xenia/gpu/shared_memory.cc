@@ -30,6 +30,7 @@ SharedMemory::SharedMemory(Memory& memory) : memory_(memory) {
 SharedMemory::~SharedMemory() { ShutdownCommon(); }
 
 bool SharedMemory::InitializeCommon() {
+  geometry_upload_.Reset();
   validated_range_cache_.Clear();
   range_request_stats_ = {};
   size_t num_system_page_flags_entries =
@@ -141,6 +142,7 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   auto global_lock = global_critical_region_.Acquire();
   PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
+  geometry_upload_.Reset();
 
   for (unsigned i = 0; i < num_system_page_flags_; ++i) {
     SharedPageValidity::StoreLocked(
@@ -336,6 +338,9 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     auto global_lock = global_critical_region_.Acquire();
 
     PageReadEpoch::Change pages_changing(page_epoch_);
+    if (written_by_gpu) {
+      geometry_upload_.Invalidate(valid_page_first, valid_page_last, 0, true);
+    }
     for (uint32_t i = valid_block_first; i <= valid_block_last; ++i) {
       uint64_t valid_bits = UINT64_MAX;
       if (i == valid_block_first) {
@@ -421,6 +426,8 @@ bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
                                host_gpu_memory_sparse_granularity_log2_)) {
       return false;
     }
+    // A failed probe still describes real geometry demand, never residency.
+    geometry_upload_.Observe(first, last);
     if (!SharedPageValidity::CoversSpan(system_page_flags_valid_, first, last)) {
       return false;
     }
@@ -433,7 +440,7 @@ bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
 }
 
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
-                                bool lock_through_upload) {
+                                bool lock_through_upload, bool geometry) {
   ++range_request_stats_.requests;
   if (!length) {
     // Some texture or buffer is empty, for example - safe to draw in this case.
@@ -452,6 +459,8 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   unsigned int current_upload_range = 0;
   uint32_t page_first = start >> page_size_log2_;
   uint32_t page_last = (start + length - 1) >> page_size_log2_;
+
+  if (geometry) geometry_upload_.Observe(page_first, page_last);
 
   // Keep host allocation, bounds checking and all upload work on the
   // original path. A positive single-word answer is a coherent snapshot
@@ -503,7 +512,6 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
       validated_range_cache_.Insert(page_first, page_last);
     }
   }
-  if (!lock_through_upload) global_lock.unlock();
   if (range_start != UINT32_MAX) {
     uploads[current_upload_range++] =
         (std::make_pair(range_start, page_last + 1 - range_start));
@@ -512,6 +520,34 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
     return true;
   }
 
+  if (geometry && geometry_upload_.enabled() && current_upload_range == 1) {
+    auto& [first, count] = uploads[0];
+    const uint32_t block = first >> 6;
+    const GeometryUpload::Span requested{first, first + count - 1};
+    const auto span = geometry_upload_.Plan(
+        requested, SharedPageValidity::Load(system_page_flags_valid_[block]),
+        system_page_flags_valid_and_gpu_written_[block]);
+    if (span != requested) {
+      // Check EVERY physical page, not just the endpoints. Preserve the
+      // global lock through arming all aliases and copying. A later write
+      // invalidates these pages exactly as it would an ordinary upload.
+      const auto access = memory().GetPhysicalHeap()->QueryRangeAccess(
+          span.first << 12, ((span.last + 1) << 12) - 1);
+      if (access == xe::memory::PageAccess::kReadWrite ||
+          access == xe::memory::PageAccess::kReadOnly) {
+        const uint32_t length_in_pages = span.last + 1 - span.first;
+        ++range_request_stats_.geometry_groups;
+        range_request_stats_.geometry_extra += length_in_pages - count;
+        first = span.first;
+        count = length_in_pages;
+        geometry_upload_.Commit(first);
+        lock_through_upload = true;
+      } else {
+        ++range_request_stats_.geometry_refused;
+      }
+    }
+  }
+  if (!lock_through_upload) global_lock.unlock();
   ++range_request_stats_.uploads;
   for (uint32_t i = 0; i < current_upload_range; ++i) {
     range_request_stats_.uploaded_pages += uploads[i].second;
@@ -550,12 +586,9 @@ bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
 
 template <typename T>
 XE_FORCEINLINE XE_NOALIAS static T mod_shift_left(T value, uint32_t by) {
-#if XE_ARCH_AMD64 == 1
-  // arch has modular shifts
-  return value << by;
-#else
+  // A page number, not a lane number, is passed here. Mask explicitly
+  // even on x64 so the C++ shift is defined for the entire shared buffer.
   return value << (by % (sizeof(T) * CHAR_BIT));
-#endif
 }
 void SharedMemory::TryFindUploadRange(const uint32_t& block_first,
                                       const uint32_t& block_last,
@@ -695,6 +728,13 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
 
   PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Invalidate(page_first, page_last);
+  if (geometry_upload_.enabled()) {
+    const uint64_t former_cpu_pages =
+        SharedPageValidity::Load(system_page_flags_valid_[block_first]) &
+        ~system_page_flags_valid_and_gpu_written_[block_first];
+    geometry_upload_.Invalidate(page_first, page_last, former_cpu_pages,
+                                exact_range);
+  }
 
   for (uint32_t i = block_first; i <= block_last; ++i) {
     uint64_t invalidate_bits = UINT64_MAX;
@@ -729,6 +769,7 @@ void SharedMemory::PrepareForTraceDownload() {
   auto global_lock = global_critical_region_.Acquire();
   PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
+  geometry_upload_.Begin(false);
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
     uint64_t previously_valid_block =

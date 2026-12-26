@@ -162,7 +162,11 @@ void AudioSystem::WorkerThreadMain() {
         if (driver) {
           auto* queue = driver->render_queue();
           if (queue && queue->active()) {
-            const auto request = queue->Plan(min_us);
+            const uint64_t late_us =
+                earliest_pump_us && earliest_pump_us < now
+                    ? now - earliest_pump_us
+                    : 0;
+            const auto request = queue->Plan(min_us, late_us);
             delay_us = request.delay_us;
             pump = request.pump;
             reserve_at_submit = true;
