@@ -638,6 +638,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t run_matches_ = 0;
   uint64_t run_checks_ = 0;
   uint64_t run_hits_ = 0;
+  uint64_t depth_run_hits_ = 0;
   uint64_t run_serial_ = 0;
   uint32_t late_carry_ = 0;
   bool joined_primary_ = false;

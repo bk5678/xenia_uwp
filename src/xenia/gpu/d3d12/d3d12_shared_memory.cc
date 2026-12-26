@@ -343,8 +343,10 @@ bool D3D12SharedMemory::UploadRanges(
           memory().GetPhysicalHeap()->QueryRangeAccess(range_start_addr,
                                                        range_start_addr);
       const memory::PageAccess end_access =
-          memory().GetPhysicalHeap()->QueryRangeAccess(range_end_addr,
-                                                       range_end_addr);
+          stream_uploads() && range_end_addr == range_start_addr
+              ? start_access
+              : memory().GetPhysicalHeap()->QueryRangeAccess(range_end_addr,
+                                                              range_end_addr);
 
       if (start_access == xe::memory::PageAccess::kNoAccess ||
           end_access == xe::memory::PageAccess::kNoAccess) {

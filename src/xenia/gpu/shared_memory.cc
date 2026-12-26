@@ -353,6 +353,13 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
         system_page_flags_valid_and_gpu_written_[i] &= ~valid_bits;
       }
     }
+    if (stream_uploads_ && !written_by_gpu &&
+        memory_invalidation_callback_handle_) {
+      memory().ArmPhysicalWriteWatchesLocked(
+          global_lock, valid_page_first << page_size_log2_,
+          (valid_page_last - valid_page_first + 1) << page_size_log2_);
+      return;
+    }
   }
 
   if (memory_invalidation_callback_handle_) {
@@ -506,6 +513,9 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   }
 
   ++range_request_stats_.uploads;
+  for (uint32_t i = 0; i < current_upload_range; ++i) {
+    range_request_stats_.uploaded_pages += uploads[i].second;
+  }
   return UploadRanges(uploads, current_upload_range);
 }
 
@@ -671,6 +681,16 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       page_last = (page_last & ~uint32_t(63)) +
                   (std::max(xe::tzcnt(gpu_written_end), uint8_t(1)) - 1);
     }
+  }
+
+  // Only single-page, non-exact CPU notifications have discretionary
+  // expansion. Intersect with the previously selected safe host range.
+  const uint32_t requested = physical_address_start >> page_size_log2_;
+  if (stream_uploads_ && !exact_range &&
+      requested == (physical_address_last >> page_size_log2_)) {
+    stream_window_.Limit(requested,
+                         SharedPageValidity::Load(system_page_flags_valid_[block_first]),
+                         page_first, page_last);
   }
 
   PageReadEpoch::Change pages_changing(page_epoch_);

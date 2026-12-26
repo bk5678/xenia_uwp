@@ -56,6 +56,9 @@ DECLARE_uint32(recent_draw_log_count);
 DEFINE_uint32(waw_join_primaries, 0,
               "WaW only. Keep at most one already-queued primary boundary "
               "inside the current submission. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_uint32(waw_stream_uploads, 0,
+              "WaW only. Retain unaffected upload pages and group physical "
+              "write watches. 0 off, 1 on, 2 compare.", "GPU");
 DEFINE_uint32(waw_resident_draws, 0,
               "WaW only. Reuse read-only texture state and pack validated "
               "resident indexed draws. 0 off, 1 on, 2 compare.", "GPU");
@@ -2326,7 +2329,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     resident_attempts_ = resident_packets_ = 0;
     run_budget_ = {};
     joined_primaries_ = 0;
-    run_matches_ = run_checks_ = run_hits_ = 0;
+    run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
     priority_period_ = false;
     stream_draw_count_ = priority_draw_count_ = 0;
@@ -2339,6 +2342,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     replay_total_bytes_ = replay_parallel_bytes_ = 0;
     replay_finish_ms_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
+    shared_memory_->ConsumeUploadWindowCounts();
     Clock::ConsumeTickReadEstimate();
     render_target_cache_->ConsumeHostTargetHits();
     texture_cache_->ResetSamplerCounters();
@@ -2439,6 +2443,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                      std::to_string(int(ms + 0.5));
       }
       const auto range_stats = shared_memory_->ConsumeRangeRequestStats();
+      const auto windows = shared_memory_->ConsumeUploadWindowCounts();
       XELOGI("WAW_FRAME n={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
              "pending_pipeline_draws={} submission_fence_wait_ms={:.2f} "
@@ -2472,7 +2477,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "late_streak={} p99_ms={:.2f} run_matches={} run_checks={} "
              "run_hits={} run_failed={} joined_primaries={} rebound_raster={} "
              "bound_triangles={} bound_views={} resident_draws={} "
-             "read_only_reuses={} resident_attempts={} resident_packets={}",
+             "read_only_reuses={} resident_attempts={} resident_packets={} "
+             "upload_pages={} upload_frames={} write_events={} "
+             "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2513,12 +2520,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              uint32_t(triangle_runs_failed_), joined_primaries_,
              rebound_raster_hits_, bound_triangles_, bound_views_,
              resident_draw_count_, read_only_reuses_, resident_attempts_,
-             resident_packets_);
+             resident_packets_, range_stats.uploaded_pages, windows.frames,
+             windows.faults, windows.narrow, windows.kept, windows.sweeps,
+             depth_run_hits_);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       resident_draw_count_ = read_only_reuses_ = 0;
       resident_attempts_ = resident_packets_ = 0;
       joined_primaries_ = 0;
-      run_matches_ = run_checks_ = run_hits_ = 0;
+      run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
       triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
       swap_source_ms_ = swap_acquire_ms_ = swap_close_ms_ = queue_execute_ms_ = 0;
@@ -3222,6 +3231,20 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     DirectTriangleIndex index;
     auto* vs = static_cast<D3D12Shader*>(active_vertex_shader());
     auto* ps = static_cast<D3D12Shader*>(active_pixel_shader());
+    // Match the effective pixel stage, just like the full draw path.
+    // A previous color draw may leave a shader bound for the depth pass.
+    // Only reuse an already verified depth pipeline, and never suppress a
+    // color shader whose coverage, depth or exports can affect the result.
+    const bool check_depth = ps && !ready_triangle_pipeline_.inputs.pixel &&
+                             ready_triangle_pipeline_.ready;
+    if (check_depth) {
+      const auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+      if (mode == xenos::EdramMode::kDepthOnly ||
+          (mode == xenos::EdramMode::kColorDepth && ps->is_ucode_analyzed() &&
+           !draw_util::IsPixelShaderNeededWithRasterization(*ps, regs))) {
+        ps = nullptr;
+      }
+    }
     if (MatchTriangleRun(regs, index, vs, ps)) {
       ++run_matches_;
       TriangleRunRanges ranges;
@@ -3235,6 +3258,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         } else if (shared_memory_->TryUseVertexRanges(
                        ranges.addresses, ranges.lengths, ranges.count)) {
           ++run_budget_.hits;
+          if (check_depth && !ps) ++depth_run_hits_;
           return DrawTriangleRun(regs, index, vs, ps);
         }
       }
@@ -4679,6 +4703,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     frame_open_ = true;
+    shared_memory_->BeginStreamUploadFrame(
+        static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
+        stream_draws_ &&
+        (cvars::waw_stream_uploads == 1 ||
+         (cvars::waw_stream_uploads == 2 && waw_reporting_ &&
+          replay_compare_enabled_)));
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {

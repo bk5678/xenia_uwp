@@ -680,6 +680,17 @@ void Memory::UnregisterPhysicalMemoryReadCallback(void* callback_handle) {
   delete entry;
 }
 
+void Memory::ArmPhysicalWriteWatchesLocked(
+    const global_unique_lock_type& global_lock, uint32_t address,
+    uint32_t length) {
+  heaps_.vA0000000.EnableAccessCallbacksLocked(global_lock, address, length,
+                                               true, false);
+  heaps_.vC0000000.EnableAccessCallbacksLocked(global_lock, address, length,
+                                               true, false);
+  heaps_.vE0000000.EnableAccessCallbacksLocked(global_lock, address, length,
+                                               true, false);
+}
+
 void Memory::EnablePhysicalMemoryAccessCallbacks(
     uint32_t physical_address, uint32_t length,
     bool enable_invalidation_notifications, bool enable_data_providers) {
@@ -2008,6 +2019,19 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,
                                          uint32_t length,
                                          bool enable_invalidation_notifications,
                                          bool enable_data_providers) {
+  auto global_lock = global_critical_region_.Acquire();
+  EnableAccessCallbacksLocked(global_lock, physical_address, length,
+                              enable_invalidation_notifications,
+                              enable_data_providers);
+}
+
+void PhysicalHeap::EnableAccessCallbacksLocked(
+    const global_unique_lock_type& global_lock, uint32_t physical_address,
+    uint32_t length, bool enable_invalidation_notifications,
+    bool enable_data_providers) {
+  assert_true(global_lock.owns_lock());
+  assert_true(global_lock.mutex() == &global_critical_region_.mutex());
+  (void)global_lock;
   if (!enable_invalidation_notifications && !enable_data_providers) {
     return;
   }
@@ -2043,7 +2067,6 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,
       enable_data_providers ? xe::memory::PageAccess::kNoAccess
                             : xe::memory::PageAccess::kReadOnly;
 
-  auto global_lock = global_critical_region_.Acquire();
   if (enable_invalidation_notifications) {
     if (enable_data_providers) {
       EnableAccessCallbacksInner<true, true>(system_page_first,
@@ -2095,12 +2118,7 @@ XE_NOINLINE void PhysicalHeap::EnableAccessCallbacksInner(
     // polled for the last time without releasing the lock.
     SystemPageFlagsBlock& page_flags_block = sys_page_flags[i >> 6];
 
-#if XE_ARCH_AMD64 == 1
-    // x86 modulus shift
-    uint64_t page_flags_bit = uint64_t(1) << i;
-#else
-    uint64_t page_flags_bit = uint64_t(1) << (i & 63);
-#endif
+    const uint64_t page_flags_bit = uint64_t(1) << (i & 63);
 
     xe::memory::PageAccess current_page_access = SystemPageGuestAccess(i);
     bool protect_system_page = false;

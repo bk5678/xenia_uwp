@@ -301,6 +301,10 @@ class PhysicalHeap : public BaseHeap {
   bool Protect(uint32_t address, uint32_t size, uint32_t protect,
                uint32_t* old_protect = nullptr) override;
 
+  void EnableAccessCallbacksLocked(const global_unique_lock_type& global_lock,
+                                   uint32_t physical_address, uint32_t length,
+                                   bool enable_invalidation_notifications,
+                                   bool enable_data_providers);
   void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
                              bool enable_invalidation_notifications,
                              bool enable_data_providers);
@@ -571,6 +575,10 @@ class Memory {
 
   // Enables physical memory access callbacks for the specified memory range,
   // snapped to system page boundaries.
+  // Install the three physical aliases under the same lock as the GPU
+  // validity change. Only for callers already in the global region.
+  void ArmPhysicalWriteWatchesLocked(const global_unique_lock_type& global_lock,
+                                     uint32_t physical_address, uint32_t length);
   void EnablePhysicalMemoryAccessCallbacks(
       uint32_t physical_address, uint32_t length,
       bool enable_invalidation_notifications, bool enable_data_providers);

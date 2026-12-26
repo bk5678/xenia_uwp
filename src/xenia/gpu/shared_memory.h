@@ -12,6 +12,7 @@
 
 #include "xenia/memory.h"
 #include "xenia/gpu/draw_stream.h"
+#include "xenia/gpu/stream_upload_window.h"
 #include "xenia/gpu/validated_range_cache.h"
 
 namespace xe {
@@ -78,9 +79,21 @@ class SharedMemory {
   bool RequestRange(uint32_t start, uint32_t length,
                     bool lock_through_upload = false);
   void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
+  bool stream_uploads() const { return stream_uploads_; }
   void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
+  void BeginStreamUploadFrame(bool enabled) {
+    if (!enabled && !stream_uploads_) return;
+    auto lock = global_critical_region_.Acquire();
+    stream_uploads_ = enabled;
+    stream_window_.BeginFrame(enabled);
+  }
+  StreamUploadWindow::Counts ConsumeUploadWindowCounts() {
+    auto lock = global_critical_region_.Acquire();
+    return stream_window_.Consume();
+  }
+
   struct RangeRequestStats {
     uint64_t requests = 0;
     uint64_t cache_hits = 0;
@@ -89,6 +102,7 @@ class SharedMemory {
     uint64_t batch_hits = 0;
     uint64_t resident_hits = 0;
     uint64_t uploads = 0;
+    uint64_t uploaded_pages = 0;
     uint64_t locked_scans = 0;
   };
   // Called only on the GPU command processor thread, like RequestRange.
@@ -244,6 +258,10 @@ class SharedMemory {
   // Writers hold global_critical_region_. Exact-key probes use atomic loads.
   bool single_word_page_check_ = false;
   bool stream_checks_ = false;
+  // The GPU thread changes the switch under the lock. Guest callbacks
+  // read it and access the history only under the same lock.
+  bool stream_uploads_ = false;
+  StreamUploadWindow stream_window_;
   PageReadEpoch page_epoch_;
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.
