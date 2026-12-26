@@ -22,16 +22,11 @@ void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
     // chiplets l3
     reader_.BeginPrefetchedRead<swcache::PrefetchTag::Level2>(
         COMMAND_PROCESSOR::GetCurrentRingReadCount());
-    do {
-      if (COMMAND_PROCESSOR::ExecutePacket()) {
-        continue;
-      } else {
-        // Return up a level if we encounter a bad packet.
-        XELOGE("**** INDIRECT RINGBUFFER: Failed to execute packet.");
-        assert_always();
-        break;
-      }
-    } while (reader_.read_count());
+    if (!COMMAND_PROCESSOR::ExecutePacketRange()) {
+      // Return up a level if we encounter a bad packet.
+      XELOGE("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+      assert_always();
+    }
 
     trace_writer_.WriteIndirectBufferEnd();
     reader_ = old_reader;
@@ -265,7 +260,29 @@ void COMMAND_PROCESSOR::DisassembleCurrentPacket() XE_RESTRICT {
   }
   logger.submit('d');
 }
+// Pick the packet reader once per buffer. The ordinary single-packet
+// entry point continues to have its original meaning, including for traces.
+bool COMMAND_PROCESSOR::ExecutePacketRange() {
+#if defined(XE_D3D12_PACKET_RUNS) && defined(NDEBUG)
+  if (packet_runs_ && !trace_writer_.is_open()) {
+    do {
+      if (!COMMAND_PROCESSOR::ExecutePacketInternal<true>()) return false;
+    } while (reader_.read_count());
+    return true;
+  }
+#endif
+  do {
+    if (!COMMAND_PROCESSOR::ExecutePacket()) return false;
+  } while (reader_.read_count());
+  return true;
+}
+
 bool COMMAND_PROCESSOR::ExecutePacket() {
+  return COMMAND_PROCESSOR::ExecutePacketInternal<false>();
+}
+
+template <bool group_registers>
+bool COMMAND_PROCESSOR::ExecutePacketInternal() {
 #if XE_ENABLE_PM4_DISASM == 1
   if (cvars::disassemble_pm4 && logging::ShouldLog(LogLevel::Debug)) {
     COMMAND_PROCESSOR::DisassembleCurrentPacket();
@@ -273,6 +290,23 @@ bool COMMAND_PROCESSOR::ExecutePacket() {
 #endif
   const uint32_t packet = reader_.ReadAndSwap<uint32_t>();
   const uint32_t packet_type = packet >> 30;
+
+#if defined(XE_D3D12_PACKET_RUNS) && defined(NDEBUG)
+  // Release D3D12 only. Preserve the trace/debug paths, including packet
+  // boundaries. Draws still use the exact same indexed draw interpreter.
+  if constexpr (group_registers) {
+    // Four words, no predicate or extra flags. Preserve the visibility
+    // query token, all index formats and the normal error path.
+    constexpr uint32_t kIndexed = 0xC0030000u | (PM4_DRAW_INDX << 8);
+    if (packet == kIndexed && reader_.read_count() >= 16) {
+      ++short_draw_packets_;
+      return COMMAND_PROCESSOR::ExecutePacketType3_DRAW_INDX(packet, 4);
+    }
+    if (RegisterRun::Candidate(packet) && WriteRegisterRun(packet)) {
+      return true;
+    }
+  }
+#endif
 
   XE_LIKELY_IF(packet && packet != 0x0BADF00D) {
     XE_LIKELY_IF((packet != 0xCDCDCDCD)) {
@@ -1459,14 +1493,10 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
   // chiplets l3
   reader_.BeginPrefetchedRead<swcache::PrefetchTag::Level2>(
       GetCurrentRingReadCount());
-  do {
-    if (!COMMAND_PROCESSOR::ExecutePacket()) {
-      // This probably should be fatal - but we're going to continue anyways.
-      XELOGE("**** PRIMARY RINGBUFFER: Failed to execute packet.");
-      assert_always();
-      break;
-    }
-  } while (reader_.read_count());
+  if (!COMMAND_PROCESSOR::ExecutePacketRange()) {
+    XELOGE("**** PRIMARY RINGBUFFER: Failed to execute packet.");
+    assert_always();
+  }
 
   COMMAND_PROCESSOR::OnPrimaryBufferEnd();
 

@@ -37,6 +37,7 @@
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/dxbc_shader.h"
 #include "xenia/gpu/dxbc_shader_translator.h"
+#include "xenia/gpu/pm4_register_run.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/kernel/kernel_state.h"
@@ -239,6 +240,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
 
   virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                      uint32_t num_registers) override;
+  bool WriteRegisterRun(uint32_t packet);
   /*helper functions for WriteRegistersFromMem*/
   XE_FORCEINLINE
   void WriteShaderConstantsFromMem(uint32_t start_index, uint32_t* base,
@@ -621,6 +623,11 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool compact_draws_ = false;
   bool fast_draws_ = false;
   bool stream_draws_ = false;
+  bool packet_runs_ = false;
+  RegisterRunBudget packet_budget_;
+  uint64_t register_groups_ = 0;
+  uint64_t register_packets_ = 0;
+  uint64_t short_draw_packets_ = 0;
   bool triangle_draws_ = false;
   bool triangle_runs_ = false;
   bool packed_triangles_ = false;

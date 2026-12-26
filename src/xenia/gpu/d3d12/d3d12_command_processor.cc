@@ -56,6 +56,9 @@ DECLARE_uint32(recent_draw_log_count);
 DEFINE_uint32(waw_join_primaries, 0,
               "WaW only. Keep at most one already-queued primary boundary "
               "inside the current submission. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_uint32(waw_packet_runs, 0,
+              "WaW only. Decode contiguous register packets in one ring read. "
+              "0 off, 1 on, 2 compare.", "GPU");
 DEFINE_uint32(waw_stream_uploads, 0,
               "WaW only. Retain unaffected upload pages and group physical "
               "write watches. 0 off, 1 on, 2 compare.", "GPU");
@@ -2330,6 +2333,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     run_budget_ = {};
     joined_primaries_ = 0;
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
+    register_groups_ = register_packets_ = short_draw_packets_ = 0;
+    packet_budget_ = {};
+    packet_runs_ = false;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
     priority_period_ = false;
     stream_draw_count_ = priority_draw_count_ = 0;
@@ -2352,6 +2358,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
     fast_draw_count_ = pipeline_candidates_ = pipeline_hits_ = pipeline_checks_ = 0;
   }
+  packet_budget_.EndFrame(packet_runs_, register_groups_, register_packets_,
+                          short_draw_packets_);
+  if (!packet_budget_.Allow()) packet_runs_ = false;
   if (report) {
     const double now = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2479,7 +2488,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "bound_triangles={} bound_views={} resident_draws={} "
              "read_only_reuses={} resident_attempts={} resident_packets={} "
              "upload_pages={} upload_frames={} write_events={} "
-             "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={}",
+             "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={} "
+             "register_groups={} register_packets={} short_draw_packets={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2522,12 +2532,15 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              resident_draw_count_, read_only_reuses_, resident_attempts_,
              resident_packets_, range_stats.uploaded_pages, windows.frames,
              windows.faults, windows.narrow, windows.kept, windows.sweeps,
-             depth_run_hits_);
+             depth_run_hits_, register_groups_, register_packets_,
+             short_draw_packets_);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       resident_draw_count_ = read_only_reuses_ = 0;
       resident_attempts_ = resident_packets_ = 0;
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
+      register_groups_ = register_packets_ = short_draw_packets_ = 0;
+      packet_budget_.ResetCounters();
       triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
       swap_source_ms_ = swap_acquire_ms_ = swap_close_ms_ = queue_execute_ms_ = 0;
@@ -4654,6 +4667,10 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                               (cvars::waw_resident_draws == 2 &&
                                waw_reporting_ && replay_compare_enabled_));
     texture_cache_->EnableResidentDraws(resident_draws_);
+    packet_runs_ = stream_draws_ && packet_budget_.Allow() &&
+                   (cvars::waw_packet_runs == 1 ||
+                    (cvars::waw_packet_runs == 2 && waw_reporting_ &&
+                     replay_compare_enabled_));
     shared_memory_->EnableStreamChecks(stream_draws_);
     texture_cache_->EnableStreamChecks(stream_draws_);
     render_target_cache_->EnableHostTargetReuse(
@@ -7041,9 +7058,31 @@ void D3D12CommandProcessor::WriteZPDROVCounterRawUAVDescriptor(
   ui::d3d12::util::CreateBufferRawUAV(device, handle, nullptr, 0);
 }
 
-#define COMMAND_PROCESSOR D3D12CommandProcessor
+bool D3D12CommandProcessor::WriteRegisterRun(uint32_t packet) {
+  // ExecutePacket has already consumed the header. Leave a word before
+  // the physical wrap so the split-range handler retains the boundary.
+  const uint32_t pos = reader_.read_offset();
+  const uint32_t left = reader_.capacity() - pos;
+  if (pos < 4 || left < 8) return false;
+  const uint32_t bytes = 4 + std::min(left - 4, reader_.read_count());
+  const RegisterRun run = RegisterRun::Consume(
+      packet, reader_.buffer() + pos - 4, bytes,
+      [this](uint32_t first, uint32_t* data, uint32_t words) {
+        // Reuse all original write callbacks and cache invalidations.
+        WriteRegisterRangeFromMem_WithKnownBound<0x2000, 0x4928>(
+            first, data, words);
+      });
+  if (!run.packets) return false;
+  reader_.AdvanceRead(run.bytes - 4);
+  ++register_groups_;
+  register_packets_ += run.packets;
+  return true;
+}
 
+#define COMMAND_PROCESSOR D3D12CommandProcessor
+#define XE_D3D12_PACKET_RUNS
 #include "../pm4_command_processor_implement.h"
+#undef XE_D3D12_PACKET_RUNS
 #undef COMMAND_PROCESSOR
 }  // namespace d3d12
 }  // namespace gpu
