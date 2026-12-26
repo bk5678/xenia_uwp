@@ -211,6 +211,11 @@ void XmaDecoder::BeginTitle(uint32_t title_id) {
     supported = supported && context != nullptr;
   }
   direct_dispatch_.Configure(title_id, cvars::waw_direct_xma, supported);
+  ready_contexts_.Configure(title_id, supported, cvars::waw_direct_xma);
+  if (ready_contexts_.active()) {
+    XELOGI("WaW indexed XMA worker enabled");
+    work_event_->Set();
+  }
   if (title_id == 0x4156081C && cvars::waw_direct_xma && supported) {
     XELOGI("WaW synchronous XMA dispatch enabled");
   }
@@ -218,14 +223,18 @@ void XmaDecoder::BeginTitle(uint32_t title_id) {
 
 void XmaDecoder::WorkerThreadMain() {
   while (worker_running_) {
-    // Okay, let's loop through XMA contexts to find ones we need to decode!
+    const auto decode = [this](uint32_t id) {
+      if (!contexts_[id]->Work()) return false;
+      contexts_[id]->SignalWorkDone();
+      return true;
+    };
     bool did_work = false;
-    for (uint32_t n = 0; n < kContextCount; n++) {
-      bool worked = contexts_[n]->Work();
-      if (worked) {
-        contexts_[n]->SignalWorkDone();
+    if (ready_contexts_.active()) {
+      did_work = ready_contexts_.Drain(decode);
+    } else {
+      for (uint32_t n = 0; n < kContextCount; ++n) {
+        did_work |= decode(n);
       }
-      did_work = did_work || worked;
     }
 
     if (paused_) {
@@ -379,6 +388,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
       }
       value &= value - 1;
     }
+    ready_contexts_.Publish(base_context_id / 32, kicked_value);
     // Signal the decoder thread to start processing.
     work_event_->SetBoostPriority();
     if (dedicated_worker_) {

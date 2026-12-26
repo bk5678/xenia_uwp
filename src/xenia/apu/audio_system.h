@@ -95,8 +95,6 @@ class AudioSystem {
   } clients_[kMaximumClientCount] = {};
 
   uint32_t render_target_ = 0;
-  int32_t render_worker_priority_ = 0;
-  bool render_worker_boosted_ = false;
   void ConfigureRenderQueue(AudioDriver* driver);
   int FindFreeClient();
 

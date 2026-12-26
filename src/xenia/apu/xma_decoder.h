@@ -16,6 +16,7 @@
 
 #include "xenia/apu/xma_context.h"
 #include "xenia/apu/xma_dispatch.h"
+#include "xenia/apu/xma_ready_contexts.h"
 #include "xenia/apu/xma_register_file.h"
 #include "xenia/base/bit_map.h"
 #include "xenia/kernel/xthread.h"
@@ -87,6 +88,8 @@ class XmaDecoder {
   XmaContext* contexts_[kContextCount];
   XmaContextNew* direct_contexts_[kContextCount] = {};
   XmaDirectDispatch direct_dispatch_;
+  static_assert(kContextCount == 32 * XmaReadyContexts::kWords);
+  XmaReadyContexts ready_contexts_;
   bool dedicated_worker_ = false;
   BitMap context_bitmap_;
 

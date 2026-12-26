@@ -10,6 +10,7 @@
 #include "xenia/cpu/ppc/ppc_hir_builder.h"
 
 #include <stddef.h>
+#include <atomic>
 #include <cstring>
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -55,6 +56,21 @@ using xe::cpu::hir::Value;
 // The number of times each opcode has been translated.
 // Accumulated across the entire run.
 uint32_t opcode_translation_counts[static_cast<int>(PPCOpcode::kInvalid)] = {0};
+
+// Plugin loading makes code pages writable at module load. A single-block
+// comparison fold reads only the current HIR, keeps every context store and
+// never assumes a separate call target or a future guest instruction is fixed.
+// The wider liveness optimization still requires immutable code and no plugins.
+enum class IntegerBranchMode { kOff, kLocal, kFull };
+static constexpr IntegerBranchMode ChooseIntegerBranchMode(bool plugins,
+                                                          bool writable) {
+  if (plugins) return IntegerBranchMode::kLocal;
+  return writable ? IntegerBranchMode::kOff : IntegerBranchMode::kFull;
+}
+static_assert(ChooseIntegerBranchMode(true, true) == IntegerBranchMode::kLocal);
+static_assert(ChooseIntegerBranchMode(true, false) == IntegerBranchMode::kLocal);
+static_assert(ChooseIntegerBranchMode(false, true) == IntegerBranchMode::kOff);
+static_assert(ChooseIntegerBranchMode(false, false) == IntegerBranchMode::kFull);
 
 void DumpAllOpcodeCounts() {
   StringBuffer sb;
@@ -110,17 +126,24 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
   if (cvars::waw_cpu_branches && !with_debug_info_ && !cvars::debug &&
       !cvars::break_on_instruction && !cvars::store_all_context_values &&
       !cvars::disable_context_promotion &&
-      !cvars::writable_code_segments && !cvars::disassemble_functions &&
+      !cvars::disassemble_functions &&
       !cvars::trace_functions && !cvars::trace_function_coverage &&
       !cvars::trace_function_references && !cvars::trace_function_data &&
       !frontend_->processor()->is_debugger_attached()) {
     auto* module = dynamic_cast<XexModule*>(function_->module());
     if (module && module->is_executable()) {
       const auto* info = module->opt_execution_info();
-      fuse_integer_conditions_ =
-          info && static_cast<uint32_t>(info->title_id) == 0x4156081C;
-      optimize_integer_branches_ =
-          fuse_integer_conditions_ && !cvars::allow_plugins;
+      if (info && static_cast<uint32_t>(info->title_id) == 0x4156081C) {
+        const auto mode = ChooseIntegerBranchMode(cvars::allow_plugins,
+                                                  cvars::writable_code_segments);
+        fuse_integer_conditions_ = mode != IntegerBranchMode::kOff;
+        optimize_integer_branches_ = mode == IntegerBranchMode::kFull;
+        static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
+          XELOGI("PPC: WaW compare folding enabled={} trim_stores={}",
+                 fuse_integer_conditions_, optimize_integer_branches_);
+        }
+      }
     }
   }
   if (with_debug_info_) {

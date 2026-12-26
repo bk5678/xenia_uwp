@@ -9,8 +9,6 @@
 
 #include "xenia/apu/audio_system.h"
 
-#include <algorithm>
-
 #include <limits>
 
 #include "xenia/apu/apu_flags.h"
@@ -99,22 +97,8 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
 void AudioSystem::BeginTitle(uint32_t title_id) {
   auto global_lock = global_critical_region_.Acquire();
   render_target_ = RenderQueue::Target(title_id, cvars::waw_audio_queue);
-  // This is a host mixer pump, rather than a guest priority request. Apply
-  // a small priority increase even if the title ignores guest priorities.
-  if (worker_thread_ && worker_thread_->thread()) {
-    auto* worker = worker_thread_->thread();
-    if (render_target_) {
-      if (!render_worker_boosted_) {
-        render_worker_priority_ = worker->priority();
-        render_worker_boosted_ = true;
-      }
-      worker->set_priority(std::max(render_worker_priority_,
-                                    xe::threading::ThreadPriority::kAboveNormal));
-    } else if (render_worker_boosted_) {
-      worker->set_priority(render_worker_priority_);
-      render_worker_boosted_ = false;
-    }
-  }
+  // Leave the host callback at its normal priority. It may signal another
+  // guest thread which still has to mix and submit the actual packet.
 }
 
 void AudioSystem::ConfigureRenderQueue(AudioDriver* driver) {
