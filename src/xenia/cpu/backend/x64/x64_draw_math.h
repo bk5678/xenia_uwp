@@ -73,6 +73,104 @@ class Vectors {
     }
   }
 
+  // Fold complete VR reads immediately followed by one arithmetic operation.
+  // Operands are mapped by use, not by load order. The PPC frontend may
+  // evaluate its arguments in either order. Never consume an external user.
+  template <typename Emitter, typename Prepare>
+  bool TryArithmetic(Emitter& e, const Instr* first, const Instr** after,
+                     Prepare prepare) {
+    if (first->opcode->num != OPCODE_LOAD_CONTEXT) return false;
+    const Instr* op = first;
+    const Instr* loads[3];
+    unsigned count = 0;
+    while (op && count < 3 && op->opcode->num == OPCODE_LOAD_CONTEXT) {
+      if (op->flags || op->backend_flags || op->block != first->block ||
+          !IsVectorSlot(op) || !Reg(op->dest)) {
+        return false;
+      }
+      loads[count++] = op;
+      op = op->next;
+    }
+    if (count < 2 || !op || op->block != first->block || op->backend_flags ||
+        !Reg(op->dest)) {
+      return false;
+    }
+    const auto code = op->opcode->num;
+    const bool packed = code == OPCODE_VECTOR_ADD || code == OPCODE_VECTOR_SUB;
+    if (packed ? op->flags != FLOAT32_TYPE : op->flags != 0) return false;
+    if (count == 3 ? code != OPCODE_MUL_ADD
+                   : (!packed && code != OPCODE_ADD && code != OPCODE_SUB &&
+                      code != OPCODE_MUL)) {
+      return false;
+    }
+
+    const Value* args[3] = {op->src1.value, op->src2.value,
+                            count == 3 ? op->src3.value : nullptr};
+    uint32_t keys[3] = {};
+    const Value* reuse[3] = {};
+    for (unsigned j = 0; j < count; ++j) {
+      const auto* load = loads[j];
+      if (!OnlyUse(load->dest, op)) return false;
+      unsigned pos = 0;
+      while (pos < count && args[pos] != load->dest) ++pos;
+      if (pos == count || keys[pos]) return false;
+      const uint32_t key = uint32_t(load->src1.offset);
+      keys[pos] = key;
+      if (active_) {
+        for (const auto& slot : saved_) {
+          if (slot.offset == key) {
+            reuse[pos] = slot.value;
+            break;
+          }
+        }
+      }
+    }
+
+    // Preserve operand order and separate multiply/add rounding. CPUs
+    // with FMA keep their existing fused sequence. Only XMM0, XMM3 and
+    // the destination can be modified.
+    static_assert(Emitter::XMM_COUNT == 12);
+    if (!prepare(count == 3)) return false;
+    const auto base = e.GetContextReg();
+    auto source = [&](unsigned j, Xbyak::Xmm temp) {
+      if (reuse[j]) {
+        e.SetupReg(reuse[j], temp);
+      } else {
+        e.vmovaps(temp, e.ptr[base + keys[j]]);
+      }
+      return temp;
+    };
+    auto use = [&](unsigned j, auto emit) {
+      if (reuse[j]) {
+        Xbyak::Xmm reg;
+        e.SetupReg(reuse[j], reg);
+        emit(reg);
+      } else {
+        emit(e.ptr[base + keys[j]]);
+      }
+    };
+    Xbyak::Xmm dest;
+    e.SetupReg(op->dest, dest);
+    const auto a = source(0, e.xmm0);
+    use(1, [&](const auto& b) {
+      if (count == 3) {
+        e.vmulps(e.xmm3, a, b);
+      } else if (code == OPCODE_MUL) {
+        e.vmulps(dest, a, b);
+      } else if (code == OPCODE_SUB || code == OPCODE_VECTOR_SUB) {
+        e.vsubps(dest, a, b);
+      } else {
+        e.vaddps(dest, a, b);
+      }
+    });
+    if (count == 3) {
+      use(2, [&](const auto& c) { e.vaddps(dest, e.xmm3, c); });
+    }
+    saved_[op->dest->reg.index] = {};
+    *after = op->next;
+    return true;
+  }
+
   template <typename Emitter>
   bool TryEmit(Emitter& e, const Instr* i, const Instr** after) {
     static_assert(Emitter::XMM_COUNT == 12);
@@ -136,6 +234,45 @@ class Vectors {
   // Only record operations actually emitted by the stock selector. Stop
   // across instructions with fused tails, calls, spills and unknown effects.
   void Track(const Instr* i, const Instr* after) {
+    // Plain GPR housekeeping doesn't affect the saved VR bytes or XMM
+    // allocation. Exclude guest loads, guest stores and all unknown effects.
+    const auto code = i->opcode->num;
+    if (!i->backend_flags && after == i->next) {
+      if (!i->flags) {
+        if (code == OPCODE_LOAD_CONTEXT || code == OPCODE_STORE_CONTEXT) {
+          const auto* v = code == OPCODE_LOAD_CONTEXT ? i->dest : i->src2.value;
+          constexpr size_t gpr = offsetof(ppc::PPCContext, r);
+          if (v && v->type == INT64_TYPE &&
+              i->src1.offset - gpr < sizeof(ppc::PPCContext::r) &&
+              !(i->src1.offset & 7)) {
+            return;
+          }
+        }
+        switch (code) {
+          case OPCODE_ADD:
+          case OPCODE_SUB:
+          case OPCODE_AND:
+          case OPCODE_OR:
+          case OPCODE_XOR:
+          case OPCODE_TRUNCATE:
+          case OPCODE_ZERO_EXTEND:
+          case OPCODE_SIGN_EXTEND:
+            if (i->dest && (i->dest->type == INT64_TYPE ||
+                            i->dest->type == INT32_TYPE)) {
+              return;
+            }
+            break;
+          default:
+            break;
+        }
+      }
+      if ((code == OPCODE_VECTOR_ADD || code == OPCODE_VECTOR_SUB) &&
+          i->flags == FLOAT32_TYPE && Reg(i->dest) && Reg(i->src1.value) &&
+          Reg(i->src2.value)) {
+        saved_[i->dest->reg.index] = {};
+        return;
+      }
+    }
     if (after != i->next || i->flags || i->backend_flags) {
       Clear();
       return;

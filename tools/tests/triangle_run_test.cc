@@ -61,6 +61,7 @@ void CheckRebinding() {
 }
 void CheckInputs() {
   RegisterFile file;
+  for (auto& word : file.values) word = 0;
   std::mt19937 rng(32198765);
   for (auto r : DrawPipelineInputs::kRegisters) file[r] = uint32_t(rng());
   for (auto r : TriangleRasterInputs::kRegisters) file[r] = uint32_t(rng());
@@ -79,6 +80,19 @@ void CheckInputs() {
   };
   for (auto r : DrawPipelineInputs::kRegisters) check(r);
   for (auto r : TriangleRasterInputs::kRegisters) check(r);
+  // Check gaps as well as used registers, including the words immediately
+  // before and after every contiguous group.
+  for (uint32_t r = 0x1FFF; r < 0x2401; ++r) {
+    const uint32_t old = file[r];
+    file[r] ^= 0x80010001u;
+    const auto direct = DrawPipelineInputs::Capture(
+        file, nullptr, nullptr, 0, 0, false, false, false, false);
+    assert(MatchDrawWords<DrawPipelineInputs>(file, pipeline.regs) ==
+           (pipeline.regs == direct.regs));
+    assert(MatchDrawWords<TriangleRasterInputs>(file, raster.words) ==
+           (raster.words == TriangleRasterInputs::Capture(file)));
+    file[r] = old;
+  }
   for (auto r : {XE_GPU_REG_VGT_DMA_BASE, XE_GPU_REG_VGT_MAX_VTX_INDX,
                  XE_GPU_REG_VGT_MIN_VTX_INDX, XE_GPU_REG_VGT_INDX_OFFSET}) {
     file[r] = 0xFEED1234;

@@ -291,7 +291,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   guest_math = guest_math && !cvars::instrument_call_times;
 #endif
   draw_math::Vectors vectors;
-  uint32_t vector_sites = 0, store_sites = 0;
+  uint32_t vector_sites = 0, store_sites = 0, arithmetic_sites = 0;
 
   // Body.
   auto block = builder->first_block();
@@ -335,6 +335,15 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         continue;
       }
       if (guest_math) {
+        if (vectors.TryArithmetic(*this, instr, &new_tail, [this](bool mul_add) {
+              if (mul_add && IsFeatureEnabled(kX64EmitFMA)) return false;
+              ChangeMxcsrMode(MXCSRMode::Vmx);
+              return true;
+            })) {
+          ++arithmetic_sites;
+          instr = new_tail;
+          continue;
+        }
         if (vectors.TryEmit(*this, instr, &new_tail)) {
           ++vector_sites;
           instr = new_tail;
@@ -362,6 +371,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (arithmetic_sites) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(arithmetic_sites, std::memory_order_relaxed);
+    if (!n || (n >> 12) != ((n + arithmetic_sites) >> 12)) {
+      XELOGI("PPC: combined VMX arithmetic sites={}", n + arithmetic_sites);
+    }
+  }
   if (vector_sites || store_sites) {
     static std::atomic<uint32_t> vectors_total{0}, stores_total{0};
     const auto v = vectors_total.fetch_add(vector_sites, std::memory_order_relaxed);

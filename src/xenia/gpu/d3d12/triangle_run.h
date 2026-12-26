@@ -8,9 +8,11 @@
 #ifndef XENIA_GPU_D3D12_TRIANGLE_RUN_H_
 #define XENIA_GPU_D3D12_TRIANGLE_RUN_H_
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "xenia/gpu/d3d12/draw_pipeline_inputs.h"
 #include "xenia/gpu/d3d12/triangle_raster.h"
@@ -80,6 +82,35 @@ inline bool UpdateTextureConstants(Cache& cache, uint32_t mask, Constants& data)
   return changed != 0;
 }
 
+// Compile-time groups stay within the words already used by the capture.
+// A new register between two groups remains irrelevant. memcmp handles
+// unaligned addresses and the compiler can specialize every fixed size.
+template <typename Layout, size_t First = 0>
+inline bool MatchDrawWords(
+    const RegisterFile& regs,
+    const std::array<uint32_t, Layout::kCount>& words) {
+  static_assert(First < Layout::kCount);
+  constexpr size_t next = [] {
+    size_t end = First + 1;
+    while (end < Layout::kCount &&
+           Layout::kRegisters[end] == Layout::kRegisters[end - 1] + 1) {
+      ++end;
+    }
+    return end;
+  }();
+  constexpr size_t start = Layout::kRegisters[First];
+  static_assert(start + (next - First) <= RegisterFile::kRegisterCount);
+  if (std::memcmp(&regs[start], words.data() + First,
+                  (next - First) * sizeof(uint32_t))) {
+    return false;
+  }
+  if constexpr (next == Layout::kCount) {
+    return true;
+  } else {
+    return MatchDrawWords<Layout, next>(regs, words);
+  }
+}
+
 // Continuation of a successful native, non-exporting draw. Re-read
 // the actual registers even on platforms where not every write is observed.
 // No hashing, no guest pointers and no assumption that DMA buffers are static.
@@ -90,10 +121,8 @@ inline bool MatchTriangleRegisters(const RegisterFile& regs,
   // The target cache separately confirms the exact scissor height.
   return (allow_scissor || !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable) &&
          !regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena &&
-         state.regs == DrawPipelineInputs::CaptureRegisters(
-                           regs, std::make_index_sequence<
-                                     DrawPipelineInputs::kCount>{}) &&
-         raster.words == TriangleRasterInputs::Capture(regs);
+         MatchDrawWords<DrawPipelineInputs>(regs, state.regs) &&
+         MatchDrawWords<TriangleRasterInputs>(regs, raster.words);
 }
 
 struct TriangleRunRanges {

@@ -55,17 +55,29 @@ struct DirectTriangleIndex {
 // Viewport, scissor, tessellation limits, blend and alpha state are exact bits.
 // Index offset and limits are intentionally refreshed on each draw.
 struct TriangleRasterInputs {
+  // Internal snapshot order. Adjacent register words are compared in
+  // contiguous groups without materializing a second snapshot.
   static constexpr uint32_t kRegisters[] = {
-      XE_GPU_REG_PA_CL_VTE_CNTL,          XE_GPU_REG_PA_SU_VTX_CNTL,
-      XE_GPU_REG_PA_CL_VPORT_XSCALE,      XE_GPU_REG_PA_CL_VPORT_XOFFSET,
-      XE_GPU_REG_PA_CL_VPORT_YSCALE,      XE_GPU_REG_PA_CL_VPORT_YOFFSET,
-      XE_GPU_REG_PA_CL_VPORT_ZSCALE,      XE_GPU_REG_PA_CL_VPORT_ZOFFSET,
-      XE_GPU_REG_PA_SC_WINDOW_OFFSET,     XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL,
-      XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR, XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL,
-      XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR, XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL,
-      XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL,  XE_GPU_REG_RB_ALPHA_REF,
-      XE_GPU_REG_RB_BLEND_RED,            XE_GPU_REG_RB_BLEND_GREEN,
-      XE_GPU_REG_RB_BLEND_BLUE,           XE_GPU_REG_RB_BLEND_ALPHA,
+      XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL,
+      XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR,
+      XE_GPU_REG_PA_SC_WINDOW_OFFSET,
+      XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL,
+      XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR,
+      XE_GPU_REG_RB_BLEND_RED,
+      XE_GPU_REG_RB_BLEND_GREEN,
+      XE_GPU_REG_RB_BLEND_BLUE,
+      XE_GPU_REG_RB_BLEND_ALPHA,
+      XE_GPU_REG_RB_ALPHA_REF,
+      XE_GPU_REG_PA_CL_VPORT_XSCALE,
+      XE_GPU_REG_PA_CL_VPORT_XOFFSET,
+      XE_GPU_REG_PA_CL_VPORT_YSCALE,
+      XE_GPU_REG_PA_CL_VPORT_YOFFSET,
+      XE_GPU_REG_PA_CL_VPORT_ZSCALE,
+      XE_GPU_REG_PA_CL_VPORT_ZOFFSET,
+      XE_GPU_REG_PA_CL_VTE_CNTL,
+      XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL,
+      XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL,
+      XE_GPU_REG_PA_SU_VTX_CNTL,
   };
   static constexpr size_t kCount = sizeof(kRegisters) / sizeof(kRegisters[0]);
   uint32_t scale_x;

@@ -44,7 +44,70 @@ struct Node {
   }
 };
 
+void TestArithmetic() {
+  constexpr size_t base = offsetof(xe::cpu::ppc::PPCContext, v);
+  // Include reverse operand order, destination overlap and every lane type
+  // we accept. The compiler may reuse an input register for the result.
+  for (auto code : {OPCODE_ADD, OPCODE_SUB, OPCODE_MUL, OPCODE_VECTOR_ADD,
+                    OPCODE_VECTOR_SUB, OPCODE_MUL_ADD}) {
+    for (unsigned reverse = 0; reverse != 2; ++reverse) {
+      Emitter e;
+      dm::Vectors cache;
+      Node a(OPCODE_LOAD_CONTEXT, 0), b(OPCODE_LOAD_CONTEXT, 4);
+      Node c(OPCODE_LOAD_CONTEXT, 11), op(code, 4);
+      const bool triple = code == OPCODE_MUL_ADD;
+      if (code == OPCODE_VECTOR_ADD || code == OPCODE_VECTOR_SUB) {
+        op.i.flags = FLOAT32_TYPE;
+      }
+      a.i.src1.offset = base;
+      b.i.src1.offset = base + 16;
+      c.i.src1.offset = base + 127 * 16;
+      a.Connect(op);
+      b.Connect(op);
+      if (triple) c.Connect(op);
+      a.i.next = &b.i;
+      if (triple) {
+        b.i.next = &c.i;
+        op.i.src3.value = &c.value;
+      }
+      op.i.src1.value = reverse ? &b.value : &a.value;
+      op.i.src2.value = reverse ? &a.value : &b.value;
+      const Instr* after = nullptr;
+      auto valid = [triple](bool mul_add) {
+        assert(mul_add == triple);
+        return true;
+      };
+      auto reject = [&]() {
+        assert(!cache.TryArithmetic(e, &a.i, &after, valid));
+        assert(!after && !e.getSize());
+      };
+      b.i.backend_flags = 1;
+      reject();
+      b.i.backend_flags = 0;
+      ++a.i.src1.offset;
+      reject();
+      --a.i.src1.offset;
+      Value::Use extra{};
+      a.use.next = &extra;
+      reject();
+      a.use.next = nullptr;
+      op.value.reg.index = 12;
+      reject();
+      op.value.reg.index = 4;
+      const auto flags = op.i.flags;
+      op.i.flags = 0x100;
+      reject();
+      op.i.flags = flags;
+      assert(!cache.TryArithmetic(e, &a.i, &after, [](bool) { return false; }));
+      assert(!after && !e.getSize());
+      assert(cache.TryArithmetic(e, &a.i, &after, valid));
+      assert(!after && e.getSize());
+    }
+  }
+}
+
 int main() {
+  TestArithmetic();
   Emitter e;
   dm::Vectors v;
   const Instr* after = nullptr;
@@ -93,5 +156,5 @@ int main() {
   cmp.use.next = &another;
   assert(!dm::TryStoreConditions(e, &cmp.i, &after));
   assert(e.getSize() > 0);
-  std::puts("PASS x64 vector registers, invalidation, splat lanes and CR uses");
+  std::puts("PASS VMX arithmetic, vector registers, invalidation, splat lanes and CR uses");
 }

@@ -24,33 +24,35 @@ namespace xe::gpu::d3d12 {
 // actual words, without relying on register writes going through one API.
 // Index base/count, viewport, texture data and constants remain dynamic.
 struct DrawPipelineInputs {
+  // Internal snapshot order. Adjacent register words are compared in
+  // contiguous groups without materializing a second snapshot.
   static constexpr uint32_t kRegisters[] = {
-      XE_GPU_REG_RB_MODECONTROL,
       XE_GPU_REG_RB_SURFACE_INFO,
-      XE_GPU_REG_RB_DEPTH_INFO,
-      XE_GPU_REG_RB_DEPTHCONTROL,
-      XE_GPU_REG_RB_COLORCONTROL,
-      XE_GPU_REG_RB_COLOR_MASK,
       XE_GPU_REG_RB_COLOR_INFO,
+      XE_GPU_REG_RB_DEPTH_INFO,
       XE_GPU_REG_RB_COLOR1_INFO,
       XE_GPU_REG_RB_COLOR2_INFO,
       XE_GPU_REG_RB_COLOR3_INFO,
+      XE_GPU_REG_RB_COLOR_MASK,
+      XE_GPU_REG_RB_STENCILREFMASK_BF,
+      XE_GPU_REG_RB_STENCILREFMASK,
+      XE_GPU_REG_SQ_PROGRAM_CNTL,
+      XE_GPU_REG_SQ_CONTEXT_MISC,
+      XE_GPU_REG_SQ_INTERPOLATOR_CNTL,
+      XE_GPU_REG_RB_DEPTHCONTROL,
       XE_GPU_REG_RB_BLENDCONTROL0,
+      XE_GPU_REG_RB_COLORCONTROL,
+      XE_GPU_REG_PA_CL_CLIP_CNTL,
+      XE_GPU_REG_PA_SU_SC_MODE_CNTL,
+      XE_GPU_REG_RB_MODECONTROL,
       XE_GPU_REG_RB_BLENDCONTROL1,
       XE_GPU_REG_RB_BLENDCONTROL2,
       XE_GPU_REG_RB_BLENDCONTROL3,
-      XE_GPU_REG_RB_STENCILREFMASK,
-      XE_GPU_REG_RB_STENCILREFMASK_BF,
-      XE_GPU_REG_PA_SU_SC_MODE_CNTL,
-      XE_GPU_REG_PA_CL_CLIP_CNTL,
+      XE_GPU_REG_VGT_OUTPUT_PATH_CNTL,
       XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE,
       XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET,
       XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_SCALE,
       XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_OFFSET,
-      XE_GPU_REG_VGT_OUTPUT_PATH_CNTL,
-      XE_GPU_REG_SQ_PROGRAM_CNTL,
-      XE_GPU_REG_SQ_CONTEXT_MISC,
-      XE_GPU_REG_SQ_INTERPOLATOR_CNTL,
   };
   static constexpr size_t kCount = sizeof(kRegisters) / sizeof(kRegisters[0]);
   const void* vertex;
