@@ -29,12 +29,14 @@ inline bool OnlyUse(const Instr* src, const Instr* consumer,
   return use && use->instr == consumer && !use->next;
 }
 
-// Effective addresses are 32-bit even for a 64-bit guest ADD. This is
+// Effective addresses are 32-bit for 64-bit guest sums, too. This is
 // valid only when a single ordinary memory instruction consumes the sum.
 // Keep the allocator's register and lifetime. An update-form instruction,
-// observer, spill, carry or second use must still see the full 64-bit ADD.
+// observer, spill, carry or second use must still see the full result.
 inline const Instr* AddressUse(const Instr* add, unsigned gprs) {
-  if (add->opcode->num != OPCODE_ADD || add->flags || add->backend_flags ||
+  const auto op = add->opcode->num;
+  if ((op != OPCODE_ADD && op != OPCODE_SUB) ||
+      add->flags || add->backend_flags ||
       !add->dest || add->dest->IsConstant() || add->dest->type != INT64_TYPE ||
       uint32_t(add->dest->reg.index) >= gprs || !add->dest->use_head) {
     return nullptr;
@@ -43,6 +45,7 @@ inline const Instr* AddressUse(const Instr* add, unsigned gprs) {
   const auto* rhs = add->src2.value;
   if (!lhs || !rhs || lhs->type != INT64_TYPE || rhs->type != INT64_TYPE ||
       lhs->IsConstant() || uint32_t(lhs->reg.index) >= gprs ||
+      (op == OPCODE_SUB && !rhs->IsConstant()) ||
       (!rhs->IsConstant() && uint32_t(rhs->reg.index) >= gprs)) {
     return nullptr;
   }
@@ -77,8 +80,9 @@ void EmitAddress(Emitter& e, const Instr* add) {
   e.SetupReg(add->dest, dst);
   e.SetupReg(add->src1.value, lhs);
   if (add->src2.value->IsConstant()) {
-    const auto offset = int32_t(add->src2.value->constant.i64);
-    e.lea(dst.cvt32(), e.ptr[lhs + offset]);
+    uint32_t offset = uint32_t(add->src2.value->constant.i64);
+    if (add->opcode->num == OPCODE_SUB) offset = 0u - offset;
+    e.lea(dst.cvt32(), e.ptr[lhs + int32_t(offset)]);
   } else {
     e.SetupReg(add->src2.value, rhs);
     e.lea(dst.cvt32(), e.ptr[lhs + rhs]);

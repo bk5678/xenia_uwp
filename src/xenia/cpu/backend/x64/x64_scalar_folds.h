@@ -112,6 +112,55 @@ bool TryInteger(Emitter& e, const Instr* first, const Instr** after) {
   return true;
 }
 
+// A shift followed by a low-word mask often implements a field extract
+// or a scaled index. If the high source bits cannot reach the result, a
+// 32-bit destination both performs the operation and clears the high half.
+template <typename Emitter>
+bool TryMaskedShift(Emitter& e, const Instr* first, const Instr** after) {
+  const bool left = first->opcode->num == OPCODE_SHL;
+  if ((!left && first->opcode->num != OPCODE_SHR) || first->flags ||
+      first->backend_flags || !first->dest ||
+      first->dest->type != INT64_TYPE || !first->next ||
+      first->next->opcode->num != OPCODE_AND ||
+      !SingleNextUse(first, first->next)) {
+    return false;
+  }
+  const auto* input = first->src1.value;
+  const auto* amount = first->src2.value;
+  const auto* last = first->next;
+  const auto* mask = last->src2.value;
+  if (!input || input->IsConstant() || input->type != INT64_TYPE ||
+      !amount || !amount->IsConstant() || amount->type != INT8_TYPE ||
+      !mask || !mask->IsConstant() || mask->type != INT64_TYPE ||
+      uint64_t(mask->constant.i64) > UINT32_MAX ||
+      last->dest->type != INT64_TYPE || last->dest->IsConstant() ||
+      uint32_t(input->reg.index) >= Emitter::GPR_COUNT ||
+      uint32_t(last->dest->reg.index) >= Emitter::GPR_COUNT) {
+    return false;
+  }
+  const uint8_t shift = uint8_t(amount->constant.i8);
+  if (!shift || shift >= 32) return false;
+  const uint32_t keep = uint32_t(mask->constant.i64);
+  const uint32_t live = left ? UINT32_MAX << shift : UINT32_MAX >> shift;
+  if (!left && (keep & ~live)) return false;
+  Xbyak::Reg64 src, dst;
+  e.SetupReg(input, src);
+  e.SetupReg(last->dest, dst);
+  if (left && shift <= 3 && (keep & live) == live) {
+    e.lea(dst.cvt32(), e.ptr[src * (1 << shift)]);
+  } else {
+    if (src.getIdx() != dst.getIdx()) e.mov(dst.cvt32(), src.cvt32());
+    if (left) {
+      e.shl(dst.cvt32(), shift);
+    } else {
+      e.shr(dst.cvt32(), shift);
+    }
+    if ((keep & live) != live) e.and_(dst.cvt32(), keep);
+  }
+  *after = last->next;
+  return true;
+}
+
 // Preserve the stock converter's signaling bit on NaNs. Ordinary numbers and
 // infinities never have to leave XMM registers. The unordered test must come
 // before the conversion, since allocation can alias the input and result.

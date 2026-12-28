@@ -12,6 +12,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/ppc/ppc_hir_builder.h"
+#include "xenia/cpu/ppc/ppc_word_rotate.h"
 
 namespace xe {
 namespace cpu {
@@ -1007,6 +1008,33 @@ int InstrEmit_rldimix(PPCHIRBuilder& f, const InstrData& i) {
   return 0;
 }
 
+// When the instruction only selects low-word bits, avoid constructing
+// a duplicate 64-bit source. Keep both the final GPR write and the normal
+// CR0 update, including when the destination is one of the input registers.
+static Value* MaskedWordRotate(PPCHIRBuilder& f, Value* input,
+                               uint32_t shift, uint32_t mask) {
+  switch (WordRotate::Select(shift, mask)) {
+    case WordRotate::Kind::kMask:
+      break;
+    case WordRotate::Kind::kLeft:
+      input = f.Shl(input, int8_t(shift));
+      mask = WordRotate::LeftMask(shift, mask);
+      break;
+    case WordRotate::Kind::kRight:
+      input = f.Shr(input, int8_t(32 - shift));
+      break;
+    case WordRotate::Kind::kRotate: {
+      Value* word = f.Truncate(input, INT32_TYPE);
+      word = f.RotateLeft(word, f.LoadConstantInt8(int8_t(shift)));
+      if (mask != UINT32_MAX) {
+        word = f.And(word, f.LoadConstantUint32(mask));
+      }
+      return f.ZeroExtend(word, INT64_TYPE);
+    }
+  }
+  return f.And(input, f.LoadConstantUint64(mask));
+}
+
 int InstrEmit_rlwimix(PPCHIRBuilder& f, const InstrData& i) {
   // n <- SH
   // r <- ROTL32((RS)[32:63], n)
@@ -1014,15 +1042,19 @@ int InstrEmit_rlwimix(PPCHIRBuilder& f, const InstrData& i) {
   // RA <- r&m | (RA)&¬m
   Value* v = f.LoadGPR(i.M.RT);
   // (x||x)
-  v = f.Or(f.Shl(v, 32), f.ZeroExtend(f.Truncate(v, INT32_TYPE), INT64_TYPE));
-  if (i.M.SH) {
-    v = f.RotateLeft(v, f.LoadConstantInt8(i.M.SH));
-  }
-  // Compiler sometimes masks with 0xFFFFFFFF (identity) - avoid the work here
-  // as our truncation/zero-extend does it for us.
-  uint64_t m = XEMASK(i.M.MB + 32, i.M.ME + 32);
-  if (m != 0xFFFFFFFFFFFFFFFFull) {
-    v = f.And(v, f.LoadConstantUint64(m));
+  const uint64_t m = XEMASK(i.M.MB + 32, i.M.ME + 32);
+  if (f.fuse_integer_conditions() && m <= UINT32_MAX) {
+    v = MaskedWordRotate(f, v, i.M.SH, uint32_t(m));
+  } else {
+    v = f.Or(f.Shl(v, 32), f.ZeroExtend(f.Truncate(v, INT32_TYPE), INT64_TYPE));
+    if (i.M.SH) {
+      v = f.RotateLeft(v, f.LoadConstantInt8(i.M.SH));
+    }
+    // Compiler sometimes masks with 0xFFFFFFFF (identity) - avoid the work here
+    // as our truncation/zero-extend does it for us.
+    if (m != 0xFFFFFFFFFFFFFFFFull) {
+      v = f.And(v, f.LoadConstantUint64(m));
+    }
   }
   v = f.Or(v, f.And(f.LoadGPR(i.M.RA), f.LoadConstantUint64(~m)));
   f.StoreGPR(i.M.RA, v);
@@ -1055,7 +1087,9 @@ int InstrEmit_rlwinmx(PPCHIRBuilder& f, const InstrData& i) {
   uint64_t m = XEMASK(i.M.MB + 32, i.M.ME + 32);
 
   // in uint32 range (so no register concat/truncate/zx needed) and no rotation
-  if (m < (1ULL << 32) && (rotation == 0)) {
+  if (f.fuse_integer_conditions() && m <= UINT32_MAX) {
+    v = MaskedWordRotate(f, v, rotation, uint32_t(m));
+  } else if (m < (1ULL << 32) && (rotation == 0)) {
     v = f.And(v, f.LoadConstantUint64(m));
   }
   // masks out all the bits that are rotated in from the right, so just do a
@@ -1107,9 +1141,16 @@ int InstrEmit_rlwnmx(PPCHIRBuilder& f, const InstrData& i) {
       f.And(f.Truncate(f.LoadGPR(i.M.SH), INT8_TYPE), f.LoadConstantInt8(0x1F));
   Value* v = f.LoadGPR(i.M.RT);
   // (x||x)
-  v = f.Or(f.Shl(v, 32), f.ZeroExtend(f.Truncate(v, INT32_TYPE), INT64_TYPE));
-  v = f.RotateLeft(v, sh);
-  v = f.And(v, f.LoadConstantUint64(XEMASK(i.M.MB + 32, i.M.ME + 32)));
+  const uint64_t m = XEMASK(i.M.MB + 32, i.M.ME + 32);
+  if (f.fuse_integer_conditions() && m <= UINT32_MAX) {
+    v = f.RotateLeft(f.Truncate(v, INT32_TYPE), sh);
+    if (m != UINT32_MAX) v = f.And(v, f.LoadConstantUint32(uint32_t(m)));
+    v = f.ZeroExtend(v, INT64_TYPE);
+  } else {
+    v = f.Or(f.Shl(v, 32), f.ZeroExtend(f.Truncate(v, INT32_TYPE), INT64_TYPE));
+    v = f.RotateLeft(v, sh);
+    v = f.And(v, f.LoadConstantUint64(m));
+  }
   f.StoreGPR(i.M.RA, v);
   if (i.M.Rc) {
     f.UpdateCR(0, v);

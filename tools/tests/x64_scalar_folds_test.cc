@@ -148,7 +148,66 @@ void CheckFloat() {
   e.Finish();
 }
 
+void CheckMaskedShifts() {
+  uint64_t rng = 0xBC1A03E81ULL;
+  unsigned total = 0;
+  for (bool left : {false, true}) {
+    for (unsigned shift = 0; shift < 64; ++shift) {
+      for (unsigned variant = 0; variant < 10; ++variant) {
+        const auto cut = shift & 31u;
+        const uint32_t live = left ? UINT32_MAX << cut : UINT32_MAX >> cut;
+        uint64_t keep = variant == 0 ? UINT64_MAX : variant == 1 ? UINT32_MAX
+            : variant == 2 ? 0 : variant == 3 ? ~uint64_t(UINT32_MAX)
+            : variant == 4 ? 0x13579BDFu : variant < 7 ? live
+            : uint32_t(rng) & live;
+        Node src(OPCODE_LOAD_CONTEXT, INT64_TYPE, 0);
+        Node count(OPCODE_LOAD_CONTEXT, INT8_TYPE);
+        Node mask(OPCODE_LOAD_CONTEXT, INT64_TYPE);
+        Node op(left ? OPCODE_SHL : OPCODE_SHR, INT64_TYPE, 1);
+        Node limit(OPCODE_AND, INT64_TYPE, variant & 1);
+        count.v.set_constant(int8_t(shift));
+        mask.v.set_constant(int64_t(keep));
+        op.i.src1.value = &src.v;
+        op.i.src2.value = &count.v;
+        op.Link(limit);
+        limit.i.src2.value = &mask.v;
+        const Instr* after = nullptr;
+        Emitter e;
+        op.i.flags = 1;
+        assert(!sf::TryMaskedShift(e, &op.i, &after));
+        op.i.flags = 0;
+        op.use.next = &op.use;
+        assert(!sf::TryMaskedShift(e, &op.i, &after));
+        op.use.next = nullptr;
+        assert(e.getSize() == 0);
+#if defined(_WIN32)
+        e.mov(e.r8, e.rcx);
+#else
+        e.mov(e.r8, e.rdi);
+#endif
+        const bool ok = sf::TryMaskedShift(e, &op.i, &after);
+        assert(ok == (shift && shift < 32 && keep <= UINT32_MAX &&
+                      (left || !(keep & ~live))));
+        if (!ok) continue;
+        assert(!after);
+        e.mov(e.rax, variant & 1 ? e.r9 : e.r8);
+        e.Finish();
+        auto run = e.getCode<uint64_t (*)(uint64_t)>();
+        for (unsigned j = 0; j < 4096; ++j) {
+          rng = rng * 6364136223846793005ULL + 1;
+          const uint64_t x = j < 64 ? uint64_t(1) << j : rng;
+          const uint64_t expect = (left ? x << shift : x >> shift) & keep;
+          assert(run(x) == expect);
+          ++total;
+        }
+      }
+    }
+  }
+  std::printf("Checked %u masked shifts\n", total);
+}
+
 int main() {
+  CheckMaskedShifts();
   CheckNarrow();
   CheckFloat();
   std::puts("PASS narrow context reads, register extensions and conversion guards");

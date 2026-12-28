@@ -144,9 +144,11 @@ unsigned Addresses() {
                          INT64_C(4), INT64_C(4096), INT64_C(0x80000000),
                          INT64_C(0x100000007)}) {
       for (bool indexed : {false, true}) {
+        // Alternate addition and subtraction for constant displacements.
+        const bool subtract = !indexed && alias == 2;
         Node lhs(OPCODE_LOAD_CONTEXT, INT64_TYPE, 0);
         Node rhs(OPCODE_LOAD_CONTEXT, INT64_TYPE, 1);
-        Node add(OPCODE_ADD, INT64_TYPE, alias);
+        Node add(subtract ? OPCODE_SUB : OPCODE_ADD, INT64_TYPE, alias);
         Node read(OPCODE_LOAD, INT32_TYPE, 2);
         add.i.src1.value = &lhs.v;
         add.i.src2.value = &rhs.v;
@@ -165,6 +167,11 @@ unsigned Addresses() {
         assert(!wa::AddressUse(&add.i, 7));
         mid.op.num = OPCODE_CAST;
         assert(wa::AddressUse(&add.i, 7) == &read.i);
+        if (indexed) {
+          add.op.num = OPCODE_SUB;
+          assert(!wa::AddressUse(&add.i, 7));
+          add.op.num = OPCODE_ADD;
+        }
         Emitter e;
 #if defined(_WIN32)
         e.mov(e.r8, e.rcx);
@@ -182,7 +189,8 @@ unsigned Addresses() {
         auto fn = e.getCode<uint64_t (*)(uint64_t, uint64_t)>();
         for (unsigned i = 0; i < 32768; ++i) {
           const uint64_t x = random(), y = random();
-          const uint32_t expected = uint32_t(x + (indexed ? y : uint64_t(disp)));
+          const uint64_t off = indexed ? y : uint64_t(disp);
+          const uint32_t expected = uint32_t(subtract ? x - off : x + off);
           assert(fn(x, y) == expected);
           ++checks;
         }

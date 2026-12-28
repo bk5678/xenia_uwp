@@ -340,7 +340,14 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         continue;
       }
       if (guest_math) {
-        if (instr->opcode->num == hir::OPCODE_ADD && TryAddressAdd(instr)) {
+        if (scalar_folds::TryMaskedShift(*this, instr, &new_tail)) {
+          ++narrow_sites;
+          vectors.Clear();
+          instr = new_tail;
+          continue;
+        }
+        if ((instr->opcode->num == hir::OPCODE_ADD ||
+             instr->opcode->num == hir::OPCODE_SUB) && TryAddressAdd(instr)) {
           ++word_sites;
           vectors.Clear();
           instr = instr->next;
