@@ -69,6 +69,16 @@ jobs:
       # MSBuild incremental compilation uses .obj / .tlog files in build/.
       # Cache the full generated tree, including bookkeeping, under a stable
       # Windows+build-system key. A source edit is still checked by MSBuild.
+      - name: Verify D3D12 constant copies on x64
+        if: github.ref_name == 'waw-one-x-throughput'
+        shell: cmd
+        run: |
+          @echo off
+          for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "XENIA_VS=%%v"
+          if not defined XENIA_VS exit /b 1
+          call "%XENIA_VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /I. tools\tests\draw_constant_copy_test.cc /Fe:draw_constant_copy_test.exe || exit /b 1
+          draw_constant_copy_test.exe || exit /b 1
       - name: Restore incremental CMake and MSVC build cache
         uses: actions/cache@v4
         with:

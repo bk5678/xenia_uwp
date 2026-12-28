@@ -27,6 +27,7 @@
 #include "xenia/emulator.h"
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
 #include "xenia/gpu/d3d12/d3d12_shader.h"
+#include "xenia/gpu/d3d12/draw_constant_copy.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/packet_disassembler.h"
@@ -3100,13 +3101,13 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
       ++packed_uploads_;
     }
     if (write_bool) {
-      xe::smallcpy_const<kBoolBytes>(data + bool_off,
-                                      &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031]);
+      CopyDrawConstants<kBoolBytes>(
+          data + bool_off, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031]);
       cbuffer_binding_bool_loop_ = {base + bool_off, true};
     }
     if (write_fetch) {
-      xe::smallcpy_const<kFetchBytes>(data + fetch_off,
-                                       &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+      CopyDrawConstants<kFetchBytes>(
+          data + fetch_off, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
       cbuffer_binding_fetch_ = {base + fetch_off, true};
     }
   }
@@ -6076,8 +6077,13 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     if (bool_loop_constants == nullptr) {
       return false;
     }
-    xe::smallcpy_const<kBoolLoopConstantsSize>(
-        bool_loop_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031]);
+    if (packed_triangles_) {
+      CopyDrawConstants<kBoolLoopConstantsSize>(
+          bool_loop_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031]);
+    } else {
+      xe::smallcpy_const<kBoolLoopConstantsSize>(
+          bool_loop_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031]);
+    }
 
     cbuffer_binding_bool_loop_.up_to_date = true;
     current_graphics_root_up_to_date_ &=
@@ -6092,8 +6098,13 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     if (fetch_constants == nullptr) {
       return false;
     }
-    xe::smallcpy_const<kFetchConstantsSize>(
-        fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+    if (packed_triangles_) {
+      CopyDrawConstants<kFetchConstantsSize>(
+          fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+    } else {
+      xe::smallcpy_const<kFetchConstantsSize>(
+          fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+    }
 
     cbuffer_binding_fetch_.up_to_date = true;
     current_graphics_root_up_to_date_ &=
