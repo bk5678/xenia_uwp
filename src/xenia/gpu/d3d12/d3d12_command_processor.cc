@@ -60,7 +60,7 @@ DEFINE_uint32(waw_join_primaries, 0,
               "WaW only. Keep at most one already-queued primary boundary "
               "inside the current submission. 0 off, 1 on, 2 compare.", "GPU");
 DEFINE_uint32(waw_packet_runs, 0,
-              "WaW only. Decode contiguous register packets in one ring read. "
+              "WaW only. Group contiguous register writes and draws. "
               "0 off, 1 on, 2 compare.", "GPU");
 DEFINE_uint32(waw_geometry_uploads, 0,
               "WaW only. Group recurring CPU-invalidated geometry uploads. "
@@ -2342,7 +2342,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     joined_primaries_ = 0;
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
-    run_resumes_ = stream_indexed_ = stream_skipped_ = 0;
+    run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
     packet_budget_ = {};
     packet_runs_ = false;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
@@ -2498,7 +2498,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "read_only_reuses={} resident_attempts={} resident_packets={} "
              "upload_pages={} upload_frames={} write_events={} "
              "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={} run_resumes={} "
-             "stream_indexed={} stream_skipped={} "
+             "stream_draw_packets={} stream_skipped={} "
              "register_groups={} register_packets={} short_draw_packets={} "
              "geometry_groups={} geometry_extra={} geometry_refused={} "
              "write_halves={} write_conflicts={}",
@@ -2544,7 +2544,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              resident_draw_count_, read_only_reuses_, resident_attempts_,
              resident_packets_, range_stats.uploaded_pages, windows.frames,
              windows.faults, windows.narrow, windows.kept, windows.sweeps,
-             depth_run_hits_, run_resumes_, stream_indexed_, stream_skipped_,
+             depth_run_hits_, run_resumes_, stream_draws_read_, stream_skipped_,
              register_groups_, register_packets_,
              short_draw_packets_, range_stats.geometry_groups,
              range_stats.geometry_extra, range_stats.geometry_refused,
@@ -2555,7 +2555,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
-      run_resumes_ = stream_indexed_ = stream_skipped_ = 0;
+      run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
       packet_budget_.ResetCounters();
       triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
@@ -7123,20 +7123,27 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
              bool token) {
         auto& regs = *register_file_;
         regs.values[XE_GPU_REG_VGT_DRAW_INITIATOR] = vgt.value;
-        regs.values[XE_GPU_REG_VGT_DMA_BASE] = base;
-        regs.values[XE_GPU_REG_VGT_DMA_SIZE] = dma.value;
+        const bool indexed = vgt.source_select == xenos::SourceSelect::kDMA;
+        // Auto-index draws only write VGT_DRAW_INITIATOR. The next DMA
+        // packet must still see the old base and size until it sets them.
+        if (indexed) {
+          regs.values[XE_GPU_REG_VGT_DMA_BASE] = base;
+          regs.values[XE_GPU_REG_VGT_DMA_SIZE] = dma.value;
+        }
         const auto query = regs.Get<reg::PA_SC_VIZ_QUERY>();
         if (!(query.viz_query_ena && query.kill_pix_post_hi_z)) {
-          const uint32_t width =
-              vgt.index_size == xenos::IndexFormat::kInt16 ? 2u : 4u;
           IndexBufferInfo info;
-          info.guest_base = base & ~(width - 1);
-          info.endianness = dma.swap_mode;
-          info.format = vgt.index_size;
-          info.length = dma.num_words * width;
-          info.count = vgt.num_indices;
+          if (indexed) {
+            const uint32_t width =
+                vgt.index_size == xenos::IndexFormat::kInt16 ? 2u : 4u;
+            info.guest_base = base & ~(width - 1);
+            info.endianness = dma.swap_mode;
+            info.format = vgt.index_size;
+            info.length = dma.num_words * width;
+            info.count = vgt.num_indices;
+          }
           if (!D3D12CommandProcessor::IssueDraw(
-                  vgt.prim_type, vgt.num_indices, &info,
+                  vgt.prim_type, vgt.num_indices, indexed ? &info : nullptr,
                   xenos::IsMajorModeExplicit(vgt.major_mode, vgt.prim_type))) {
             XELOGE("{}({}, {}, {}): Failed in backend",
                    token ? "PM4_DRAW_INDX" : "PM4_DRAW_INDX_2",
@@ -7151,7 +7158,7 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
   if (!batch.bytes) return false;
   register_groups_ += batch.writes != 0;
   register_packets_ += batch.writes;
-  stream_indexed_ += batch.draws;
+  stream_draws_read_ += batch.draws;
   stream_skipped_ += batch.skipped;
   return true;
 }

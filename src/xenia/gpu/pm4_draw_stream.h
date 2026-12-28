@@ -12,7 +12,7 @@
 
 namespace xe::gpu {
 
-// A release D3D12 reader for contiguous register and indexed draw packets.
+// A release D3D12 reader for contiguous register writes and draws.
 // Commit the ring position before calling the backend. Draws can open a
 // submission, so don't read (or even validate) a successor until the current
 // draw returns. Never include an indirect buffer, bin change, wait or swap.
@@ -40,23 +40,31 @@ struct DrawStream {
       const bool type3 = (packet >> 30) == 3;
       const uint32_t opcode = (packet >> 8) & 0x7Fu;
       const bool token = opcode == xenos::PM4_DRAW_INDX;
-      const bool indexed =
+      const bool draw_packet =
           type3 && (token || opcode == xenos::PM4_DRAW_INDX_2);
+      const bool nop = type3 && opcode == xenos::PM4_NOP;
       // Only type 3 has a bin predicate. Preserve bit 0 of a type 0 index.
       const uint32_t plain = type3 ? packet & ~1u : packet;
-      if (!indexed && !RegisterRun::Candidate(plain)) break;
-      if (type3 && (packet & 1u) && !bin_visible) {
-        // A rejected packet cannot access the data it references.
+      if (!draw_packet && !nop && !RegisterRun::Candidate(plain)) break;
+      if (nop || (type3 && (packet & 1u) && !bin_visible)) {
+        // Padding and rejected packets must never read a payload.
         ++out.skipped;
-      } else if (indexed) {
-        if (count != (token ? 4u : 3u)) break;
-        const uint8_t* values = ptr + (token ? 8 : 4);
+      } else if (draw_packet) {
+        const uint32_t header_words = token ? 2u : 1u;
+        if (count < header_words) break;
+        const uint8_t* values = ptr + header_words * 4;
         reg::VGT_DRAW_INITIATOR initiator;
         initiator.value = RegisterRun::Read(values);
-        if (initiator.source_select != xenos::SourceSelect::kDMA) break;
-        const uint32_t base = RegisterRun::Read(values + 4);
-        reg::VGT_DMA_SIZE dma;
-        dma.value = RegisterRun::Read(values + 8);
+        uint32_t base = 0;
+        reg::VGT_DMA_SIZE dma{};
+        if (initiator.source_select == xenos::SourceSelect::kDMA) {
+          if (count != header_words + 2) break;
+          base = RegisterRun::Read(values + 4);
+          dma.value = RegisterRun::Read(values + 8);
+        } else if (initiator.source_select != xenos::SourceSelect::kAutoIndex ||
+                   count != header_words) {
+          break;
+        }
         advance(pending + size);
         pending = 0;
         ++out.draws;

@@ -243,7 +243,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool WriteRegisterRun(uint32_t packet);
   bool ExecuteDrawStream();
   bool draw_stream_enabled_ = false;
-  uint64_t stream_indexed_ = 0;
+  uint64_t stream_draws_read_ = 0;
   uint64_t stream_skipped_ = 0;
   /*helper functions for WriteRegistersFromMem*/
   XE_FORCEINLINE

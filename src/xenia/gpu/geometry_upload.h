@@ -74,9 +74,12 @@ class GeometryUpload {
         }
         const bool same = h.current == h.prior;
         h.split_history = uint8_t((same ? h.split_history << 1 : 0) |
-                                  h.split);
-        if (h.prior && !same) h.variable = 4;
-        else if (h.variable) --h.variable;
+                                  int(h.split));
+        if (h.prior && !same) {
+          h.variable = 4;
+        } else if (h.variable) {
+          --h.variable;
+        }
         h.stable = h.pair & h.current;
         h.pair = h.prior & h.current;
         h.prior = h.current;
@@ -175,7 +178,8 @@ class GeometryUpload {
       f.uncertain = false;
     }
     f.grouped |= uint8_t(1u << ((installed.first & 63) >> 4));
-    f.uncertain |= h.variable || !h.stable || h.stable != h.prior;
+    f.uncertain =
+        f.uncertain || h.variable || !h.stable || h.stable != h.prior;
   }
 
  private:

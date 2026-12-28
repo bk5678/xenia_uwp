@@ -147,7 +147,7 @@ void CheckBoundaries() {
   for (unsigned op = 0; op < 128; ++op) {
     if (op != PM4_DRAW_INDX && op != PM4_DRAW_INDX_2 &&
         op != PM4_SET_CONSTANT && op != PM4_SET_CONSTANT2 &&
-        op != PM4_SET_SHADER_CONSTANTS) {
+        op != PM4_SET_SHADER_CONSTANTS && op != PM4_NOP) {
       reject(Type3(op, 4, false));
     }
   }
@@ -163,6 +163,25 @@ void CheckBoundaries() {
   reg::VGT_DRAW_INITIATOR other{};
   other.source_select = SourceSelect::kAutoIndex;
   reject(Type3(PM4_DRAW_INDX_2, 3, false), other.value);
+  // Both draw encodings, a token, predication and a long padding packet.
+  Words padding(21, 0);
+  padding[0] = xe::byte_swap(Type3(PM4_NOP, 15, false));
+  padding[16] = xe::byte_swap(Type3(PM4_DRAW_INDX, 2, false));
+  padding[18] = xe::byte_swap(other.value);
+  padding[19] = xe::byte_swap(Type3(PM4_DRAW_INDX_2, 1, true));
+  padding[20] = xe::byte_swap(other.value);
+  const auto visible = Stream(padding, 84, true, 3, false);
+  assert(visible.position == 84 && visible.draws == 2 && visible.skipped == 1);
+  assert(visible.calls == Words({1, other.value, 0, 0, 76,
+                                 2, other.value, 0, 0, 84}));
+  const auto hidden = Stream(padding, 84, false, 3, false);
+  assert(hidden.position == 84 && hidden.draws == 1 && hidden.skipped == 2);
+  assert(Stream(padding, 63, true, 3, false).position == 0);
+  assert(Stream(padding, 75, true, 3, false).position == 64);
+  assert(Stream(padding, 83, true, 3, false).position == 76);
+  reject(Type3(PM4_DRAW_INDX, 1, false));
+  other.source_select = SourceSelect::kImmediate;
+  reject(Type3(PM4_DRAW_INDX_2, 1, false), other.value);
   Words be{xe::byte_swap(Type3(PM4_DRAW_INDX_2, 3, false)),
            xe::byte_swap(Dma(0x12340000)), 0, 0, 0, 0};
   for (uint32_t n = 0; n < 16; ++n) {
