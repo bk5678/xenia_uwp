@@ -10,6 +10,10 @@
 
 #include "xenia/gpu/pm4_register_run.h"
 
+#if XE_ARCH_AMD64
+#include <immintrin.h>
+#endif
+
 namespace xe::gpu {
 
 // A release D3D12 reader for contiguous register writes and draws.
@@ -22,6 +26,49 @@ struct DrawStream {
   uint32_t writes = 0;
   uint32_t draws = 0;
   uint32_t skipped = 0;
+
+  // The caller has validated the full register bank and the payload.
+  // Compare and install short constants with the same byte swaps. Never
+  // read padding or the header of the next packet. An unsupported length
+  // is left completely untouched for the regular copy.
+  enum class Update { kUnsupported, kSame, kChanged };
+  static Update Replace(uint32_t* dest, const uint32_t* src, uint32_t count) {
+    if (count == 2) {
+      const auto* bytes = reinterpret_cast<const uint8_t*>(src);
+      const uint32_t a = RegisterRun::Read(bytes);
+      const uint32_t b = RegisterRun::Read(bytes + 4);
+      if (!((a ^ dest[0]) | (b ^ dest[1]))) return Update::kSame;
+      dest[0] = a;
+      dest[1] = b;
+      return Update::kChanged;
+    }
+#if XE_ARCH_AMD64
+    if (count == 4 || count == 6 || count == 8) {
+      const auto shuffle = _mm_setr_epi8(
+          3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+      auto* out = reinterpret_cast<__m128i*>(dest);
+      auto* in = reinterpret_cast<const __m128i*>(src);
+      const auto a = _mm_shuffle_epi8(_mm_loadu_si128(in), shuffle);
+      auto diff = _mm_xor_si128(_mm_loadu_si128(out), a);
+      if (count == 4) {
+        if (_mm_testz_si128(diff, diff)) return Update::kSame;
+      } else if (count == 6) {
+        const auto b = _mm_shuffle_epi8(_mm_loadl_epi64(in + 1), shuffle);
+        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadl_epi64(out + 1), b));
+        if (_mm_testz_si128(diff, diff)) return Update::kSame;
+        _mm_storel_epi64(out + 1, b);
+      } else {
+        const auto b = _mm_shuffle_epi8(_mm_loadu_si128(in + 1), shuffle);
+        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128(out + 1), b));
+        if (_mm_testz_si128(diff, diff)) return Update::kSame;
+        _mm_storeu_si128(out + 1, b);
+      }
+      _mm_storeu_si128(out, a);
+      return Update::kChanged;
+    }
+#endif
+    return Update::kUnsupported;
+  }
 
   template <typename Write, typename Draw, typename Advance>
   static DrawStream Consume(uint8_t* ptr, uint32_t available, bool bin_visible,

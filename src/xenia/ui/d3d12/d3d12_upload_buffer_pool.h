@@ -25,6 +25,18 @@ class D3D12UploadBufferPool : public GraphicsUploadBufferPool {
   uint8_t* Request(uint64_t submission_index, size_t size, size_t alignment,
                    ID3D12Resource** buffer_out, size_t* offset_out,
                    D3D12_GPU_VIRTUAL_ADDRESS* gpu_address_out);
+  // Prepacked root constants need only the CPU and GPU addresses.
+  uint8_t* RequestConstants(uint64_t submission_index, size_t size,
+                            D3D12_GPU_VIRTUAL_ADDRESS& gpu_address_out) {
+    size_t offset;
+    const D3D12Page* page = static_cast<const D3D12Page*>(
+        RequestAligned<D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT>(
+            submission_index, size, offset));
+    if (!page) return nullptr;
+    gpu_address_out = page->gpu_address_ + offset;
+    return static_cast<uint8_t*>(page->mapping_) + offset;
+  }
+
   uint8_t* RequestPartial(uint64_t submission_index, size_t size,
                           size_t alignment, ID3D12Resource** buffer_out,
                           size_t* offset_out, size_t* size_out,

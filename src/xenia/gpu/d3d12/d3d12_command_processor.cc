@@ -2119,13 +2119,20 @@ constexpr bool bounds_may_have_bounds(uint32_t reg, uint32_t last_reg) {
 XE_FORCEINLINE
 void D3D12CommandProcessor::WriteShaderConstantsFromMem(
     uint32_t start_index, uint32_t* base, uint32_t num_registers) {
+  bool installed = false;
   if (stream_draws_ && num_registers &&
       start_index < RegisterFile::kRegisterCount &&
-      num_registers <= RegisterFile::kRegisterCount - start_index &&
-      RepeatedShaderWords(&register_file_->values[start_index], base,
-                          num_registers)) {
-    ++repeated_constants_;
-    return;
+      num_registers <= RegisterFile::kRegisterCount - start_index) {
+    auto* dest = &register_file_->values[start_index];
+    const auto update = draw_stream_enabled_
+                            ? DrawStream::Replace(dest, base, num_registers)
+                            : DrawStream::Update::kUnsupported;
+    installed = update == DrawStream::Update::kChanged;
+    if (!installed && (update == DrawStream::Update::kSame ||
+                       RepeatedShaderWords(dest, base, num_registers))) {
+      ++repeated_constants_;
+      return;
+    }
   }
   if (frame_open_ && num_registers) {
     const uint32_t component = start_index - XE_GPU_REG_SHADER_CONSTANT_000_X;
@@ -2142,8 +2149,10 @@ void D3D12CommandProcessor::WriteShaderConstantsFromMem(
   }
 
   // maybe use non-temporal copy if possible...
-  copy_and_swap_32_unaligned(&register_file_->values[start_index], base,
-                             num_registers);
+  if (!installed) {
+    copy_and_swap_32_unaligned(&register_file_->values[start_index], base,
+                               num_registers);
+  }
 }
 XE_FORCEINLINE
 void D3D12CommandProcessor::WriteBoolLoopFromMem(uint32_t start_index,
@@ -2157,13 +2166,20 @@ XE_FORCEINLINE
 void D3D12CommandProcessor::WriteFetchFromMem(uint32_t start_index,
                                               uint32_t* base,
                                               uint32_t num_registers) {
+  bool installed = false;
   if (stream_draws_ && num_registers &&
       start_index < RegisterFile::kRegisterCount &&
-      num_registers <= RegisterFile::kRegisterCount - start_index &&
-      RepeatedShaderWords(&register_file_->values[start_index], base,
-                          num_registers)) {
-    ++repeated_fetches_;
-    return;
+      num_registers <= RegisterFile::kRegisterCount - start_index) {
+    auto* dest = &register_file_->values[start_index];
+    const auto update = draw_stream_enabled_
+                            ? DrawStream::Replace(dest, base, num_registers)
+                            : DrawStream::Update::kUnsupported;
+    installed = update == DrawStream::Update::kChanged;
+    if (!installed && (update == DrawStream::Update::kSame ||
+                       RepeatedShaderWords(dest, base, num_registers))) {
+      ++repeated_fetches_;
+      return;
+    }
   }
   cbuffer_binding_fetch_.up_to_date = false;
 
@@ -2176,8 +2192,10 @@ void D3D12CommandProcessor::WriteFetchFromMem(uint32_t start_index,
        6);
   texture_cache_->TextureFetchConstantsWritten(first_fetch, last_fetch);
 
-  copy_and_swap_32_unaligned(&register_file_->values[start_index], base,
-                             num_registers);
+  if (!installed) {
+    copy_and_swap_32_unaligned(&register_file_->values[start_index], base,
+                               num_registers);
+  }
 }
 
 void D3D12CommandProcessor::WritePossiblySpecialRegistersFromMem(
@@ -3063,9 +3081,8 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
     const uint32_t bool_off = write_bool ? layout.Add(kBoolBytes) : 0;
     const uint32_t fetch_off = write_fetch ? layout.Add(kFetchBytes) : 0;
     D3D12_GPU_VIRTUAL_ADDRESS base;
-    uint8_t* data = constant_buffer_pool_->Request(
-        frame_current_, layout.bytes, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-        nullptr, nullptr, &base);
+    uint8_t* data = constant_buffer_pool_->RequestConstants(
+        frame_current_, layout.bytes, base);
     if (!data) return false;
     assert_zero(base & 255);
     if (write_system) {
@@ -7109,8 +7126,15 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
         // Decode has already rejected cross-bank and special writes.
         LogRegisterSets(first, data, words);
         if (first < 0x4000) {
-          copy_and_swap_32_unaligned(&register_file_->values[first], data,
-                                     words);
+          auto* dest = &register_file_->values[first];
+          if (words == 1) {
+            dest[0] = xe::byte_swap(data[0]);
+          } else if (words == 2) {
+            dest[0] = xe::byte_swap(data[0]);
+            dest[1] = xe::byte_swap(data[1]);
+          } else {
+            copy_and_swap_32_unaligned(dest, data, words);
+          }
         } else if (first < 0x4800) {
           WriteShaderConstantsFromMem(first, data, words);
         } else if (first < 0x48C0) {

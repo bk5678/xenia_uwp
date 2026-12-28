@@ -45,6 +45,8 @@
 #include "xenia/cpu/symbol.h"
 #include "xenia/cpu/thread_state.h"
 
+DECLARE_bool(no_round_to_single);
+
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
             "War. Requires waw_cpu_branches. Restart to change.", "CPU");
@@ -340,7 +342,8 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         continue;
       }
       if (guest_math) {
-        if (scalar_folds::TryMaskedShift(*this, instr, &new_tail)) {
+        if (scalar_folds::TryMaskedShift(*this, instr, &new_tail) ||
+            scalar_folds::TryRotateWord(*this, instr, &new_tail)) {
           ++narrow_sites;
           vectors.Clear();
           instr = new_tail;
@@ -354,6 +357,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
           continue;
         }
         if ((instr->opcode->num == hir::OPCODE_LOAD ||
+             instr->opcode->num == hir::OPCODE_LOAD_CONTEXT ||
              instr->opcode->num == hir::OPCODE_LOAD_OFFSET ||
              instr->opcode->num == hir::OPCODE_TRUNCATE) &&
             TryWordAccess(instr, &new_tail)) {
@@ -364,7 +368,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         }
         if (scalar_folds::TryFloat(*this, instr, [this]() {
               ChangeMxcsrMode(MXCSRMode::Fpu);
-            })) {
+            }, !cvars::no_round_to_single)) {
           ++scalar_sites;
           vectors.Clear();
           instr = instr->next;

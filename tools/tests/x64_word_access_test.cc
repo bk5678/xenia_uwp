@@ -38,6 +38,7 @@ struct Node {
 };
 
 struct Emitter : Xbyak::CodeGenerator {
+  Xbyak::Reg64 GetContextReg() const { return r11; }
   static void SetupReg(const Value* v, Xbyak::Reg64& r) {
     r = Xbyak::Reg64(8 + v->reg.index);
   }
@@ -199,10 +200,75 @@ unsigned Addresses() {
   }
   return checks;
 }
+unsigned ContextStores(bool movbe) {
+  std::mt19937_64 rng(232034);
+  unsigned checked = 0;
+  for (auto w : {INT8_TYPE, INT16_TYPE, INT32_TYPE}) {
+    for (bool swap : {false, true}) {
+      if (w == INT8_TYPE && swap) continue;
+      for (unsigned slot = 0; slot < 32; ++slot) {
+        Node base(OPCODE_LOAD_CONTEXT, INT64_TYPE, 1);
+        Node read(OPCODE_LOAD_CONTEXT, INT64_TYPE);
+        Node narrow(OPCODE_TRUNCATE, w);
+        Node store(OPCODE_STORE, INT32_TYPE);
+        read.Link(narrow);
+        narrow.Link(store);
+        store.i.src1.value = &base.v;
+        store.i.src2.value = &narrow.v;
+        store.i.dest = nullptr;
+        store.i.flags = swap ? LOAD_STORE_BYTE_SWAP : 0;
+        constexpr size_t regs = offsetof(xe::cpu::ppc::PPCContext, r);
+        wa::Access access;
+        read.i.src1.offset = regs + 256;
+        assert(!wa::Match(&read.i, access, 7));
+        read.i.src1.offset = regs + 8 * slot + 1;
+        assert(!wa::Match(&read.i, access, 7));
+        read.i.src1.offset = regs + 8 * slot;
+        Value::Use second{};
+        read.use.next = &second;
+        assert(!wa::Match(&read.i, access, 7));
+        read.use.next = nullptr;
+        assert(wa::Match(&read.i, access, 7));
+        assert(access.context == &read.i && access.end == &store.i);
+        Emitter e;
+#if defined(_WIN32)
+        e.mov(e.r10, e.rcx);
+        e.mov(e.r11, e.rdx);
+#else
+        e.mov(e.r10, e.rdi);
+        e.mov(e.r11, e.rsi);
+#endif
+        wa::Emit(e, access, e.r10 + 1, movbe);
+        e.ret();
+        e.ready();
+        auto fn = e.getCode<void (*)(void*, void*)>();
+        std::array<uint8_t, regs + 256> ctx{};
+        const unsigned n = w == INT8_TYPE ? 1 : w == INT16_TYPE ? 2 : 4;
+        for (int j = 0; j < 2048; ++j) {
+          uint64_t value = rng();
+          std::memcpy(&ctx[regs + slot * 8], &value, 8);
+          std::array<uint8_t, 10> data;
+          data.fill(0xC6);
+          auto expected = data;
+          for (unsigned k = 0; k < n; ++k) {
+            expected[1 + (swap ? n - 1 - k : k)] = uint8_t(value >> (8 * k));
+          }
+          fn(data.data(), ctx.data());
+          assert(expected == data);
+          ++checked;
+        }
+      }
+    }
+  }
+  return checked;
+}
 }  // namespace
 int main() {
   std::printf("Checked %u address sums\n", Addresses());
   Xbyak::util::Cpu cpu;
+  const unsigned stores = ContextStores(false) +
+      (cpu.has(Xbyak::util::Cpu::tMOVBE) ? ContextStores(true) : 0);
+  std::printf("Checked %u contextual stores\n", stores);
   unsigned checks = 0;
   for (auto w : {INT8_TYPE, INT16_TYPE, INT32_TYPE}) {
     for (bool offset : {false, true}) {

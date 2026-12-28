@@ -161,11 +161,64 @@ bool TryMaskedShift(Emitter& e, const Instr* first, const Instr** after) {
   return true;
 }
 
+// A 32-bit rotate writes its entire destination and clears the upper
+// half. Preserve the original shift count even if it aliases the result.
+// The allocator reserves RCX for transient counts.
+template <typename Emitter>
+bool TryRotateWord(Emitter& e, const Instr* first, const Instr** after) {
+  if (first->opcode->num != OPCODE_TRUNCATE || first->flags ||
+      first->backend_flags || !first->dest || first->dest->type != INT32_TYPE ||
+      !first->next || first->next->opcode->num != OPCODE_ROTATE_LEFT ||
+      !SingleNextUse(first, first->next)) return false;
+  const auto* src = first->src1.value;
+  const auto* rot = first->next;
+  const auto* amount = rot->src2.value;
+  if (!src || src->IsConstant() || src->type != INT64_TYPE ||
+      uint32_t(src->reg.index) >= Emitter::GPR_COUNT ||
+      rot->dest->type != INT32_TYPE || !amount || amount->type != INT8_TYPE ||
+      (!amount->IsConstant() &&
+       uint32_t(amount->reg.index) >= Emitter::GPR_COUNT)) return false;
+  uint32_t mask = UINT32_MAX;
+  const Instr* last = rot;
+  if (rot->next && rot->next->opcode->num == OPCODE_AND) {
+    const auto* m = rot->next;
+    if (!SingleNextUse(rot, m) || m->dest->type != INT32_TYPE ||
+        !m->src2.value || m->src2.value->type != INT32_TYPE ||
+        !m->src2.value->IsConstant()) return false;
+    mask = m->src2.value->constant.u32;
+    last = m;
+  }
+  const Instr* ext = last->next;
+  if (!ext || ext->opcode->num != OPCODE_ZERO_EXTEND ||
+      !SingleNextUse(last, ext) || ext->dest->type != INT64_TYPE ||
+      ext->dest->IsConstant() ||
+      uint32_t(ext->dest->reg.index) >= Emitter::GPR_COUNT) return false;
+  Xbyak::Reg64 input, output;
+  e.SetupReg(src, input);
+  e.SetupReg(ext->dest, output);
+  if (!amount->IsConstant()) {
+    Xbyak::Reg64 count;
+    e.SetupReg(amount, count);
+    e.mov(e.ecx, count.cvt32());
+  }
+  // Also clear the high half when the count is zero, a legal no-op.
+  e.mov(output.cvt32(), input.cvt32());
+  if (amount->IsConstant()) {
+    e.rol(output.cvt32(), uint8_t(amount->constant.u8 & 31));
+  } else {
+    e.rol(output.cvt32(), e.cl);
+  }
+  if (mask != UINT32_MAX) e.and_(output.cvt32(), mask);
+  *after = ext->next;
+  return true;
+}
+
 // Preserve the stock converter's signaling bit on NaNs. Ordinary numbers and
 // infinities never have to leave XMM registers. The unordered test must come
 // before the conversion, since allocation can alias the input and result.
 template <typename Emitter, typename Prepare>
-bool TryFloat(Emitter& e, const Instr* i, Prepare prepare) {
+bool TryFloat(Emitter& e, const Instr* i, Prepare prepare,
+              bool round_to_single = false) {
   if (i->opcode->num != OPCODE_CONVERT || i->backend_flags ||
       (i->flags != 0 && i->flags != ROUND_DYNAMIC) || !i->src1.value ||
       !i->dest || i->src1.value->IsConstant() || i->dest->IsConstant() ||
@@ -181,6 +234,19 @@ bool TryFloat(Emitter& e, const Instr* i, Prepare prepare) {
   e.SetupReg(i->src1.value, src);
   e.SetupReg(i->dest, dst);
   prepare();
+  // With rounding enabled, TO_SINGLE has already used CVTSD2SS and
+  // CVTSS2SD. It cannot produce a signaling NaN. Keep the conversion,
+  // including its rounding and status effects, but skip the signaling
+  // bit repair test on these proven results only.
+  if (!expand && round_to_single) {
+    const auto* def = i->src1.value->def;
+    if (def && def->block == i->block && !def->flags &&
+        !def->backend_flags && def->dest == i->src1.value &&
+        def->opcode->num == OPCODE_TO_SINGLE) {
+      e.vcvtsd2ss(dst, src);
+      return true;
+    }
+  }
   auto& resume = e.NewCachedLabel();
   auto& cold = e.AddToTail(
       [src, dst, expand, &resume](Emitter& a, Xbyak::Label& label) {

@@ -206,7 +206,91 @@ void CheckMaskedShifts() {
   std::printf("Checked %u masked shifts\n", total);
 }
 
+void CheckRotates() {
+  uint64_t random = 0x405040020810LL;
+  unsigned checked = 0;
+  for (bool constant : {false, true}) {
+    for (unsigned count = 0; count < 64; ++count) {
+      for (uint32_t mask : {0u, 1u, 0x80000000u, 0x422301FFu, UINT32_MAX}) {
+        for (int alias : {0, 1, 2}) {
+          Node input(OPCODE_LOAD_CONTEXT, INT64_TYPE, 0);
+          Node narrow(OPCODE_TRUNCATE, INT32_TYPE);
+          Node amount(OPCODE_LOAD_CONTEXT, INT8_TYPE, 1);
+          Node rot(OPCODE_ROTATE_LEFT, INT32_TYPE);
+          Node keep(OPCODE_AND, INT32_TYPE);
+          Node bits(OPCODE_LOAD_CONTEXT, INT32_TYPE);
+          Node extend(OPCODE_ZERO_EXTEND, INT64_TYPE, alias);
+          input.Link(narrow);
+          narrow.Link(rot);
+          rot.i.src2.value = &amount.v;
+          if (constant) amount.v.set_constant(uint8_t(count));
+          if (mask == UINT32_MAX) {
+            rot.Link(extend);
+          } else {
+            rot.Link(keep);
+            bits.v.set_constant(mask);
+            keep.i.src2.value = &bits.v;
+            keep.Link(extend);
+          }
+          Emitter e;
+#if defined(_WIN32)
+          e.mov(e.r8, e.rcx);
+          e.mov(e.r9, e.rdx);
+#else
+          e.mov(e.r8, e.rdi);
+          e.mov(e.r9, e.rsi);
+#endif
+          const Instr* after = &input.i;
+          const auto start = e.getSize();
+          Value::Use extra{};
+          rot.use.next = &extra;
+          assert(!sf::TryRotateWord(e, &narrow.i, &after));
+          rot.use.next = nullptr;
+          extend.i.backend_flags = 1;
+          assert(!sf::TryRotateWord(e, &narrow.i, &after));
+          extend.i.backend_flags = 0;
+          assert(e.getSize() == start);
+          assert(sf::TryRotateWord(e, &narrow.i, &after));
+          assert(!after);
+          e.mov(e.rax, Xbyak::Reg64(8 + alias));
+          e.Finish();
+          auto fn = e.getCode<uint64_t (*)(uint64_t, uint64_t)>();
+          for (int trial = 0; trial < 512; ++trial) {
+            random = random * 0x123456432109e63ULL + 318521;
+            const unsigned shift = count & 31;
+            const uint32_t word = uint32_t(random);
+            const uint32_t result =
+                (word << shift) | (word >> ((32 - shift) & 31));
+            const uint64_t value = fn(random, uint64_t(count) | (random << 8));
+            assert(value == (result & mask));
+            ++checked;
+          }
+        }
+      }
+    }
+  }
+  std::printf("Checked %u word rotates\n", checked);
+}
+
+void CheckRoundedSource() {
+  Node in(OPCODE_TO_SINGLE, FLOAT64_TYPE);
+  Node cvt(OPCODE_CONVERT, FLOAT32_TYPE);
+  in.Link(cvt);
+  in.v.def = &in.i;
+  Emitter e;
+  assert(sf::TryFloat(e, &cvt.i, [] {}, true));
+  assert(e.tails.empty());
+  assert(sf::TryFloat(e, &cvt.i, [] {}, false));
+  assert(e.tails.size() == 1);
+  in.i.backend_flags = 1;
+  assert(sf::TryFloat(e, &cvt.i, [] {}, true));
+  assert(e.tails.size() == 2);
+  e.Finish();
+}
+
 int main() {
+  CheckRotates();
+  CheckRoundedSource();
   CheckMaskedShifts();
   CheckNarrow();
   CheckFloat();

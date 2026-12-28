@@ -190,8 +190,43 @@ void CheckBoundaries() {
   auto result = Stream(be, 24, true, 10, true);
   assert(result.writes == 1 && result.draws == 1 && result.position == 24);
 }
+void CheckConstantUpdates() {
+  std::mt19937 random(982231);
+  for (uint32_t length = 0; length <= 36; ++length) {
+    for (uint32_t left = 0; left < 8; ++left) {
+      for (uint32_t right = 0; right < 8; ++right) {
+        for (uint32_t change = 0; change <= length; ++change) {
+          Words guest(length + left), host(length + right, 0xFFFFEEA1u);
+          for (uint32_t i = 0; i < length; ++i) {
+            guest[left + i] = random();
+            host[right + i] = xe::byte_swap(guest[left + i]);
+          }
+          const Words expected = host;
+          if (change < length) host[right + change] ^= 0x01234567u;
+          const auto before = host;
+          const auto result = DrawStream::Replace(
+              right ? host.data() + right : host.data(),
+              left ? guest.data() + left : guest.data(), length);
+          bool supported = length == 2;
+#if XE_ARCH_AMD64
+          supported |= length == 4 || length == 6 || length == 8;
+#endif
+          if (!supported) {
+            assert(result == DrawStream::Update::kUnsupported && host == before);
+          } else {
+            assert(host == expected);
+            assert(result == (change == length ? DrawStream::Update::kSame
+                                              : DrawStream::Update::kChanged));
+          }
+        }
+      }
+    }
+  }
+  std::puts("PASS register updates, isolated changes and exact boundaries");
+}
 }  // namespace
 int main() {
+  CheckConstantUpdates();
   CheckOrdering();
   CheckBoundaries();
 }

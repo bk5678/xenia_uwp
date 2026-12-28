@@ -53,6 +53,24 @@ class GraphicsUploadBufferPool {
   // one doesn't have enough free space.
   Page* Request(uint64_t submission_index, size_t size, size_t alignment,
                 size_t& offset_out);
+  // Inline the common allocation when the current page already has
+  // enough aligned space. Keep page creation, flushing, reclamation and
+  // failure handling in Request. No speculative range is reserved.
+  template <size_t Alignment>
+  Page* RequestAligned(uint64_t submission_index, size_t size,
+                       size_t& offset_out) {
+    static_assert(Alignment && !(Alignment & (Alignment - 1)));
+    const size_t used = current_page_used_;
+    if (writable_first_ && size && !((used | size) & (Alignment - 1)) &&
+        used <= page_size_ && size <= page_size_ - used) {
+      writable_first_->last_submission_index_ = submission_index;
+      offset_out = used;
+      current_page_used_ = used + size;
+      return writable_first_;
+    }
+    return Request(submission_index, size, Alignment, offset_out);
+  }
+
   // Request to write data in multiple parts, filling the buffer entirely.
   Page* RequestPartial(uint64_t submission_index, size_t size, size_t alignment,
                        size_t& offset_out, size_t& size_out);

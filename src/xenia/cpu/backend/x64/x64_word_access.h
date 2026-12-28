@@ -12,6 +12,7 @@
 
 #include "third_party/xbyak/xbyak/xbyak.h"
 #include "xenia/cpu/hir/instr.h"
+#include "xenia/cpu/ppc/ppc_context.h"
 
 namespace xe::cpu::backend::x64::word_access {
 using namespace xe::cpu::hir;
@@ -97,10 +98,22 @@ struct Access {
   bool swap = false;
   bool store = false;
   bool sign = false;
+  const Instr* context = nullptr;
 };
 
 inline bool Match(const Instr* first, Access& out, unsigned gprs) {
   if (first->backend_flags || !first->dest || !first->next) return false;
+  out.context = nullptr;
+  if (first->opcode->num == OPCODE_LOAD_CONTEXT) {
+    const auto* trunc = first->next;
+    const uint64_t slot = first->src1.offset - offsetof(ppc::PPCContext, r);
+    if (first->flags || first->dest->type != INT64_TYPE || slot >= 32 * 8 ||
+        (slot & 7) || trunc->opcode->num != OPCODE_TRUNCATE ||
+        !OnlyUse(first, trunc, trunc->src1.value) ||
+        !trunc->dest || !trunc->next) return false;
+    out.context = first;
+    first = trunc;
+  }
   const auto op = first->opcode->num;
   if (op != OPCODE_LOAD && op != OPCODE_LOAD_OFFSET && op != OPCODE_TRUNCATE) {
     return false;
@@ -174,7 +187,15 @@ template <typename Emitter>
 void Emit(Emitter& e, const Access& a, const Xbyak::RegExp& address,
           bool movbe) {
   Xbyak::Reg64 reg;
-  e.SetupReg(a.value, reg);
+  if (a.context) {
+    // The only user of this private GPR slot read is a narrow store.
+    // Load its low word straight into the byte-swap scratch register.
+    // No guest access is narrowed and no live register is clobbered.
+    reg = e.rcx;
+    e.mov(e.ecx, e.dword[e.GetContextReg() + uint32_t(a.context->src1.offset)]);
+  } else {
+    e.SetupReg(a.value, reg);
+  }
   if (a.store) {
     if (a.width == INT8_TYPE) {
       e.mov(e.byte[address], reg.cvt8());
@@ -184,7 +205,7 @@ void Emit(Emitter& e, const Access& a, const Xbyak::RegExp& address,
       } else if (movbe) {
         e.movbe(e.word[address], reg.cvt16());
       } else {
-        e.mov(e.ecx, reg.cvt32());
+        if (!a.context) e.mov(e.ecx, reg.cvt32());
         e.ror(e.cx, 8);
         e.mov(e.word[address], e.cx);
       }
@@ -193,7 +214,7 @@ void Emit(Emitter& e, const Access& a, const Xbyak::RegExp& address,
     } else if (movbe) {
       e.movbe(e.dword[address], reg.cvt32());
     } else {
-      e.mov(e.ecx, reg.cvt32());
+      if (!a.context) e.mov(e.ecx, reg.cvt32());
       e.bswap(e.ecx);
       e.mov(e.dword[address], e.ecx);
     }
