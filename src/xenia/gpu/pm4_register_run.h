@@ -87,6 +87,39 @@ struct RegisterRun {
            opcode == xenos::PM4_SET_SHADER_CONSTANTS;
   }
 
+  // Caller has validated all count payload words are contiguous.
+  static bool Decode(uint32_t packet, uint8_t* ptr, uint32_t count,
+                     uint32_t& first, uint32_t& words, uint8_t*& payload) {
+    words = count;
+    payload = ptr + 4;
+    if (!(packet & 0xC0008000u)) {
+      first = packet & 0x7FFFu;
+    } else {
+      if ((packet & 0xC0000001u) != 0xC0000000u || count < 2) return false;
+      const uint32_t opcode = (packet >> 8) & 0x7Fu;
+      if (opcode == xenos::PM4_SET_CONSTANT) {
+        const uint32_t offset_type = Read(payload);
+        const uint32_t type = (offset_type >> 16) & 0xFF;
+        constexpr uint32_t bases[] = {0x4000, 0x4800, 0x4900, 0x4908,
+                                      0x2000};
+        if (type >= 5) return false;
+        first = bases[type] + (offset_type & 0x7FF);
+        // The typed handlers assume that the start is in its bank.
+        if (type == 1 && first >= 0x48C0) return false;
+        if ((type == 2 || type == 3) && first >= 0x4928) return false;
+      } else if (opcode == xenos::PM4_SET_CONSTANT2 ||
+                 opcode == xenos::PM4_SET_SHADER_CONSTANTS) {
+        first = Read(payload) & 0xFFFF;
+      } else {
+        return false;
+      }
+      --words;
+      payload += 4;
+    }
+    if (!Supported(first, words)) return false;
+    return true;
+  }
+
   template <typename Write>
   static RegisterRun Consume(uint32_t packet, uint8_t* begin, uint32_t available,
                              Write write) {
@@ -97,34 +130,9 @@ struct RegisterRun {
       const uint32_t count = ((packet >> 16) & 0x3FFF) + 1;
       const uint32_t bytes = (count + 1) * 4;
       if (bytes > available) break;
-      uint32_t first;
-      uint32_t words = count;
-      uint8_t* payload = ptr + 4;
-      if (!(packet & 0xC0008000u)) {
-        first = packet & 0x7FFFu;
-      } else {
-        if ((packet & 0xC0000001u) != 0xC0000000u || count < 2) break;
-        const uint32_t opcode = (packet >> 8) & 0x7Fu;
-        if (opcode == xenos::PM4_SET_CONSTANT) {
-          const uint32_t offset_type = Read(payload);
-          const uint32_t type = (offset_type >> 16) & 0xFF;
-          constexpr uint32_t bases[] = {0x4000, 0x4800, 0x4900, 0x4908,
-                                        0x2000};
-          if (type >= 5) break;
-          first = bases[type] + (offset_type & 0x7FF);
-          // The typed handlers assume that the start is in its bank.
-          if (type == 1 && first >= 0x48C0) break;
-          if ((type == 2 || type == 3) && first >= 0x4928) break;
-        } else if (opcode == xenos::PM4_SET_CONSTANT2 ||
-                   opcode == xenos::PM4_SET_SHADER_CONSTANTS) {
-          first = Read(payload) & 0xFFFF;
-        } else {
-          break;
-        }
-        --words;
-        payload += 4;
-      }
-      if (!Supported(first, words)) break;
+      uint32_t first, words;
+      uint8_t* payload;
+      if (!Decode(packet, ptr, count, first, words, payload)) break;
       write(first, reinterpret_cast<uint32_t*>(payload), words);
       ++result.packets;
       result.bytes += bytes;

@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 
+#include "xenia/gpu/pm4_draw_stream.h"
+
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -2340,6 +2342,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     joined_primaries_ = 0;
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
+    run_resumes_ = stream_indexed_ = stream_skipped_ = 0;
     packet_budget_ = {};
     packet_runs_ = false;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
@@ -2494,7 +2497,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "bound_triangles={} bound_views={} resident_draws={} "
              "read_only_reuses={} resident_attempts={} resident_packets={} "
              "upload_pages={} upload_frames={} write_events={} "
-             "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={} "
+             "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={} run_resumes={} "
+             "stream_indexed={} stream_skipped={} "
              "register_groups={} register_packets={} short_draw_packets={} "
              "geometry_groups={} geometry_extra={} geometry_refused={} "
              "write_halves={} write_conflicts={}",
@@ -2540,7 +2544,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              resident_draw_count_, read_only_reuses_, resident_attempts_,
              resident_packets_, range_stats.uploaded_pages, windows.frames,
              windows.faults, windows.narrow, windows.kept, windows.sweeps,
-             depth_run_hits_, register_groups_, register_packets_,
+             depth_run_hits_, run_resumes_, stream_indexed_, stream_skipped_,
+             register_groups_, register_packets_,
              short_draw_packets_, range_stats.geometry_groups,
              range_stats.geometry_extra, range_stats.geometry_refused,
              windows.halves, windows.conflicts);
@@ -2550,6 +2555,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
+      run_resumes_ = stream_indexed_ = stream_skipped_ = 0;
       packet_budget_.ResetCounters();
       triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
@@ -3127,6 +3133,7 @@ bool D3D12CommandProcessor::TryResidentTriangle(
   }
   ++index_reuses_;
   ++resident_packets_;
+  if (run_budget_.ResumeAfterResident()) ++run_resumes_;
   memexport_ranges_.clear();
   triangle_state_valid_ = true;
   if (replay_eligible_ && submission_open_ &&
@@ -3242,8 +3249,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       sample_draw = (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1;
     }
   }
-  GuestDrawSample<> draw_sample(sample_draw ? &waw_window_ : nullptr);
-  ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
   bool audit_run = false;
@@ -3288,6 +3293,18 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
 
+  return IssueGeneralDraw(primitive_type, previous_fixed, previous_triangle,
+                          audit_run, sample_draw);
+}
+
+// The general path contains the large primitive, viewport and export
+// scratch arrays. Only enter it for a miss, a diagnostic sample or an
+// audit. Never consume the previous snapshot a second time on fallback.
+bool D3D12CommandProcessor::IssueGeneralDraw(
+    xenos::PrimitiveType primitive_type, uint32_t previous_fixed,
+    bool previous_triangle, bool audit_run, bool sample_draw) {
+  GuestDrawSample<> draw_sample(sample_draw ? &waw_window_ : nullptr);
+  const RegisterFile& regs = *register_file_;
   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (edram_mode == xenos::EdramMode::kCopy) {
     // Special copy handling.
@@ -4678,7 +4695,11 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                               (cvars::waw_resident_draws == 2 &&
                                waw_reporting_ && replay_compare_enabled_));
     texture_cache_->EnableResidentDraws(resident_draws_);
-    packet_runs_ = stream_draws_ && packet_budget_.Allow() &&
+    // Mixed streams need not contain consecutive register packets. A
+    // single write between two indexed draws is common in a depth pass.
+    draw_stream_enabled_ = resident_draws_ && cvars::waw_packet_runs == 1;
+    packet_runs_ = stream_draws_ && !draw_stream_enabled_ &&
+                   packet_budget_.Allow() &&
                    (cvars::waw_packet_runs == 1 ||
                     (cvars::waw_packet_runs == 2 && waw_reporting_ &&
                      replay_compare_enabled_));
@@ -7072,6 +7093,67 @@ void D3D12CommandProcessor::WriteZPDROVCounterRawUAVDescriptor(
   }
 
   ui::d3d12::util::CreateBufferRawUAV(device, handle, nullptr, 0);
+}
+
+bool D3D12CommandProcessor::ExecuteDrawStream() {
+  const uint32_t pos = reader_.read_offset();
+  const uint32_t left = reader_.capacity() - pos;
+  // Leave the initial full-ring case and the physical wrap to the regular
+  // reader. In particular, a full indirect buffer starts with read_count 0.
+  const uint32_t available = reader_.read_count();
+  if (left < 12 || available < 8) return false;
+  auto* start = reader_.buffer() + pos;
+  const auto batch = DrawStream::Consume(
+      start, std::min(left - 4, available), (bin_select_ & bin_mask_) != 0,
+      [this](uint32_t first, uint32_t* data, uint32_t words) {
+        // Decode has already rejected cross-bank and special writes.
+        LogRegisterSets(first, data, words);
+        if (first < 0x4000) {
+          copy_and_swap_32_unaligned(&register_file_->values[first], data,
+                                     words);
+        } else if (first < 0x4800) {
+          WriteShaderConstantsFromMem(first, data, words);
+        } else if (first < 0x48C0) {
+          WriteFetchFromMem(first, data, words);
+        } else {
+          WriteBoolLoopFromMem(first, data, words);
+        }
+      },
+      [this](reg::VGT_DRAW_INITIATOR vgt, uint32_t base, reg::VGT_DMA_SIZE dma,
+             bool token) {
+        auto& regs = *register_file_;
+        regs.values[XE_GPU_REG_VGT_DRAW_INITIATOR] = vgt.value;
+        regs.values[XE_GPU_REG_VGT_DMA_BASE] = base;
+        regs.values[XE_GPU_REG_VGT_DMA_SIZE] = dma.value;
+        const auto query = regs.Get<reg::PA_SC_VIZ_QUERY>();
+        if (!(query.viz_query_ena && query.kill_pix_post_hi_z)) {
+          const uint32_t width =
+              vgt.index_size == xenos::IndexFormat::kInt16 ? 2u : 4u;
+          IndexBufferInfo info;
+          info.guest_base = base & ~(width - 1);
+          info.endianness = dma.swap_mode;
+          info.format = vgt.index_size;
+          info.length = dma.num_words * width;
+          info.count = vgt.num_indices;
+          if (!D3D12CommandProcessor::IssueDraw(
+                  vgt.prim_type, vgt.num_indices, &info,
+                  xenos::IsMajorModeExplicit(vgt.major_mode, vgt.prim_type))) {
+            XELOGE("{}({}, {}, {}): Failed in backend",
+                   token ? "PM4_DRAW_INDX" : "PM4_DRAW_INDX_2",
+                   uint32_t(vgt.num_indices), uint32_t(vgt.prim_type),
+                   uint32_t(vgt.source_select));
+            return false;
+          }
+        }
+        return draw_stream_enabled_ && !trace_writer_.is_open();
+      },
+      [this](uint32_t bytes) { reader_.AdvanceRead(bytes); });
+  if (!batch.bytes) return false;
+  register_groups_ += batch.writes != 0;
+  register_packets_ += batch.writes;
+  stream_indexed_ += batch.draws;
+  stream_skipped_ += batch.skipped;
+  return true;
 }
 
 bool D3D12CommandProcessor::WriteRegisterRun(uint32_t packet) {

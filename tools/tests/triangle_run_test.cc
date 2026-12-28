@@ -51,6 +51,23 @@ void CheckRebinding() {
     assert(data == expected);
     assert(!UpdateTextureConstants(src, mask, data));
   }
+  for (uint32_t skip = 1; skip < 384; ++skip) {
+    TriangleRunBudget sparse;
+    for (int n = 0; n < 64; ++n) assert(sparse.Probe());
+    for (uint32_t i = 0; i < skip; ++i) assert(!sparse.Probe());
+    assert(sparse.ResumeAfterResident());
+    assert(!sparse.ResumeAfterResident());
+    for (int n = 0; n < 64; ++n) assert(sparse.Probe());
+    assert(!sparse.Probe());
+  }
+  for (unsigned successes = 0; successes <= 64; ++successes) {
+    TriangleRunBudget mixed;
+    for (unsigned i = 0; i < 64; ++i) {
+      assert(mixed.Probe());
+      if (i < successes) ++mixed.hits;
+    }
+    assert(mixed.Probe() == (successes >= 12));
+  }
   TriangleRunBudget budget;
   for (int i = 0; i < 64; ++i) assert(budget.Probe());
   for (int i = 0; i < 384; ++i) assert(!budget.Probe());

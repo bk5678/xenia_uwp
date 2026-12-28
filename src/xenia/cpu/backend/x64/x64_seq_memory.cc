@@ -17,6 +17,7 @@
 #include "xenia/cpu/backend/x64/x64_op.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
+#include "xenia/cpu/backend/x64/x64_word_access.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
 DEFINE_bool(
@@ -207,33 +208,30 @@ RegExp ComputeMemoryAddress(X64Emitter& e, const T& guest) {
       return e.GetMembaseReg() + e.rax;
     }
   } else {
+    // A private LEA result is already zero-extended. The usual E0
+    // correction still runs at the access, including wrapped addresses.
+    const bool sum = e.IsAddressSum(guest.value);
+    const auto target = sum ? guest.reg().cvt32() : e.eax;
+    if (!sum) e.mov(target, guest.reg().cvt32());
     if (xe::memory::allocation_granularity() > 0x1000 &&
         !is_definitely_not_eo(guest)) {
       // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
       // it via memory mapping.
       Xbyak::Label& jmpback = e.NewCachedLabel();
 
-      e.mov(e.eax, guest.reg().cvt32());
-
       e.cmp(guest.reg().cvt32(), e.GetContextReg().cvt32());
 
       Xbyak::Label& fixup_label =
-          e.AddToTail([&jmpback](X64Emitter& e, Xbyak::Label& our_tail_label) {
+          e.AddToTail([&jmpback, target](X64Emitter& e, Xbyak::Label& our_tail_label) {
             e.L(our_tail_label);
-            Do0x1000Add(e, e.eax);
+            Do0x1000Add(e, target);
             e.jmp(jmpback, e.T_NEAR);
           });
       e.jae(fixup_label, e.T_NEAR);
 
       e.L(jmpback);
-      return e.GetMembaseReg() + e.rax;
-
-    } else {
-      // Clear the top 32 bits, as they are likely garbage.
-      // TODO(benvanik): find a way to avoid doing this.
-      e.mov(e.eax, guest.reg().cvt32());
     }
-    return e.GetMembaseReg() + e.rax;
+    return e.GetMembaseReg() + target.cvt64();
   }
 }
 template <typename T>
@@ -1148,6 +1146,44 @@ static bool IsPossibleMMIOInstruction(X64Emitter& e, const hir::Instr* i) {
 
   return flags && flags->accessed_mmio;
 }
+
+bool X64Emitter::TryAddressAdd(const hir::Instr* add) {
+  const auto* mem = word_access::AddressUse(add, GPR_COUNT);
+  if (!mem || cvars::emit_inline_mmio_checks || IsTracingData() ||
+      IsPossibleMMIOInstruction(*this, mem)) {
+    return false;
+  }
+  word_access::EmitAddress(*this, add);
+  address_sum_ = add->dest;
+  return true;
+}
+
+bool X64Emitter::TryWordAccess(const hir::Instr* first,
+                               const hir::Instr** after) {
+  word_access::Access access;
+  if (!word_access::Match(first, access, GPR_COUNT) ||
+      cvars::emit_inline_mmio_checks || IsTracingData() ||
+      (access.width == INT32_TYPE &&
+       IsPossibleMMIOInstruction(*this, access.memory))) {
+    return false;
+  }
+  I64Op base;
+  base.Load(access.memory->src1);
+  const auto opcode = access.memory->opcode->num;
+  const bool movbe = IsFeatureEnabled(kX64EmitMovbe);
+  if (opcode == OPCODE_LOAD_OFFSET || opcode == OPCODE_STORE_OFFSET) {
+    I64Op displacement;
+    displacement.Load(access.memory->src2);
+    word_access::Emit(*this, access,
+                      ComputeMemoryAddressOffset(*this, base, displacement),
+                      movbe);
+  } else {
+    word_access::Emit(*this, access, ComputeMemoryAddress(*this, base), movbe);
+  }
+  *after = access.end->next;
+  return true;
+}
+
 template <typename T, bool swap>
 static void MMIOAwareStore(void* _ctx, unsigned int guestaddr, T value) {
   if (swap) {

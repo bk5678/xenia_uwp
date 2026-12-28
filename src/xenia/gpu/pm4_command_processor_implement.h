@@ -264,6 +264,16 @@ void COMMAND_PROCESSOR::DisassembleCurrentPacket() XE_RESTRICT {
 // entry point continues to have its original meaning, including for traces.
 bool COMMAND_PROCESSOR::ExecutePacketRange() {
 #if defined(XE_D3D12_PACKET_RUNS) && defined(NDEBUG)
+  if (draw_stream_enabled_ && !trace_writer_.is_open()) {
+    do {
+      if (draw_stream_enabled_ && !trace_writer_.is_open() &&
+          COMMAND_PROCESSOR::ExecuteDrawStream()) {
+        continue;
+      }
+      if (!COMMAND_PROCESSOR::ExecutePacketInternal<false>()) return false;
+    } while (reader_.read_count());
+    return true;
+  }
   if (packet_runs_ && !trace_writer_.is_open()) {
     do {
       if (!COMMAND_PROCESSOR::ExecutePacketInternal<true>()) return false;

@@ -291,6 +291,9 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 #if XE_X64_PROFILER_AVAILABLE == 1
   guest_math = guest_math && !cvars::instrument_call_times;
 #endif
+  address_sum_ = nullptr;
+  fast_mode_checks_ = guest_math;
+  uint32_t word_sites = 0;
   draw_math::Vectors vectors;
   uint32_t scalar_sites = 0, narrow_sites = 0;
   uint32_t vector_sites = 0, store_sites = 0, arithmetic_sites = 0;
@@ -337,6 +340,21 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         continue;
       }
       if (guest_math) {
+        if (instr->opcode->num == hir::OPCODE_ADD && TryAddressAdd(instr)) {
+          ++word_sites;
+          vectors.Clear();
+          instr = instr->next;
+          continue;
+        }
+        if ((instr->opcode->num == hir::OPCODE_LOAD ||
+             instr->opcode->num == hir::OPCODE_LOAD_OFFSET ||
+             instr->opcode->num == hir::OPCODE_TRUNCATE) &&
+            TryWordAccess(instr, &new_tail)) {
+          ++word_sites;
+          vectors.Clear();
+          instr = new_tail;
+          continue;
+        }
         if (scalar_folds::TryFloat(*this, instr, [this]() {
               ChangeMxcsrMode(MXCSRMode::Fpu);
             })) {
@@ -386,6 +404,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (word_sites) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(word_sites, std::memory_order_relaxed);
+    if (!n || (n >> 14) != ((n + word_sites) >> 14)) {
+      XELOGI("PPC: folded address and word sites={}", n + word_sites);
+    }
+  }
   if (scalar_sites || narrow_sites) {
     static std::atomic<uint32_t> conversions{0}, integers{0};
     const auto a = conversions.fetch_add(scalar_sites, std::memory_order_relaxed);
@@ -1742,7 +1767,12 @@ Xbyak::Label& X64Emitter::NewCachedLabel() {
 template <bool switching_to_fpu>
 static void ChangeMxcsrModeDynamicHelper(X64Emitter& e) {
   auto flags = e.GetBackendFlagsPtr();
-  if (switching_to_fpu) {
+  const bool defer_write = e.fast_mode_checks();
+  if (defer_write) {
+    // BT produces the same carry as BTR/BTS without rewriting the
+    // thread's flags on every block that is already in the right mode.
+    e.bt(flags, kX64BackendMXCSRModeBit);
+  } else if (switching_to_fpu) {
     e.btr(flags, 0);  // bit 0 set to 0 = is fpu mode
   } else {
     e.bts(flags, 0);  // bit 0 set to 1 = is vmx mode
@@ -1750,8 +1780,16 @@ static void ChangeMxcsrModeDynamicHelper(X64Emitter& e) {
   Xbyak::Label& come_back = e.NewCachedLabel();
 
   Xbyak::Label& reload_bailout =
-      e.AddToTail([&come_back](X64Emitter& e, Xbyak::Label& thislabel) {
+      e.AddToTail([&come_back, defer_write](X64Emitter& e,
+                                             Xbyak::Label& thislabel) {
         e.L(thislabel);
+        if (defer_write) {
+          if (switching_to_fpu) {
+            e.btr(e.GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
+          } else {
+            e.bts(e.GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
+          }
+        }
         if (switching_to_fpu) {
           e.LoadFpuMxcsrDirect();
         } else {

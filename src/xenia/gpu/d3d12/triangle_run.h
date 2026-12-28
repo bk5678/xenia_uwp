@@ -37,6 +37,17 @@ struct TriangleRunBudget {
   uint32_t hits = 0;
   uint32_t cooldown = 0;
 
+  // A successful resident draw on the regular path has already verified
+  // the same pipeline, the raster snapshot, the textures and the pages.
+  // A previous burst of unrelated draws is no longer a reason to wait
+  // hundreds of draws. This is only a scheduling hint. Probe again from
+  // scratch and run the usual integrity checks on the next draw.
+  bool ResumeAfterResident() {
+    if (!cooldown) return false;
+    cooldown = 0;
+    return true;
+  }
+
   bool Probe() {
     if (cooldown) {
       --cooldown;
@@ -44,7 +55,7 @@ struct TriangleRunBudget {
     }
     if (!remaining) {
       remaining = 64;
-      const bool sparse = hits < 32;
+      const bool sparse = hits < 12;
       hits = 0;
       if (sparse) {
         cooldown = 383;

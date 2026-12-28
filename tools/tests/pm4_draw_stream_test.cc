@@ -1,0 +1,178 @@
+// Standalone C++20 test, assertions enabled. No GPU or title files needed.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+#include "xenia/gpu/pm4_draw_stream.h"
+
+namespace {
+using namespace xe::gpu;
+using namespace xe::gpu::xenos;
+using Words = std::vector<uint32_t>;
+constexpr uint32_t Type3(uint32_t op, uint32_t count, bool predicate) {
+  return 0xC0000000u | ((count - 1) << 16) | (op << 8) | uint32_t(predicate);
+}
+uint32_t Dma(uint32_t v) {
+  reg::VGT_DRAW_INITIATOR r;
+  r.value = v;
+  r.source_select = SourceSelect::kDMA;
+  return r.value;
+}
+struct Observation {
+  uint32_t position = 0;
+  uint32_t writes = 0;
+  uint32_t draws = 0;
+  uint32_t skipped = 0;
+  Words calls;
+  bool operator==(const Observation&) const = default;
+};
+Observation Stream(Words& be, uint32_t bytes, bool visible, uint32_t limit,
+                   bool mutate) {
+  Observation actual;
+  const auto out = DrawStream::Consume(
+      reinterpret_cast<uint8_t*>(be.data()), bytes, visible,
+      [&](uint32_t index, uint32_t* ptr, uint32_t count) {
+        ++actual.writes;
+        actual.calls.insert(actual.calls.end(), {0, index, count});
+        for (uint32_t i = 0; i < count; ++i) {
+          actual.calls.push_back(xe::byte_swap(ptr[i]));
+        }
+      },
+      [&](reg::VGT_DRAW_INITIATOR init, uint32_t base, reg::VGT_DMA_SIZE dma,
+          bool token) {
+        ++actual.draws;
+        assert(actual.position <= bytes);
+        actual.calls.insert(actual.calls.end(),
+                            {token ? 1u : 2u, init.value, base, dma.value,
+                             actual.position});
+        if (mutate && actual.position + 4 <= bytes) {
+          // A draw is allowed to change the next packet.
+          be[actual.position / 4] = xe::byte_swap(uint32_t(0x2001));
+        }
+        return actual.draws < limit;
+      },
+      [&](uint32_t size) {
+        assert(size && size <= bytes - actual.position);
+        actual.position += size;
+      });
+  assert(out.bytes == actual.position && out.writes == actual.writes &&
+         out.draws == actual.draws);
+  actual.skipped = out.skipped;
+  return actual;
+}
+
+void CheckOrdering() {
+  std::mt19937 rng(45249);
+  uint64_t calls = 0;
+  for (uint32_t i = 0; i < 9000; ++i) {
+    Words be;
+    auto push = [&](uint32_t word) { be.push_back(xe::byte_swap(word)); };
+    bool visible = (rng() & 1) != 0;
+    uint32_t limit = (i % 3) ? 500 : 1 + (rng() % 10);
+    uint32_t cut = rng() % 2600;
+    if (!(i % 4)) cut = 65536;
+    Observation expected;
+    for (unsigned j = 0; j < 276; ++j) {
+      uint32_t kind = rng() % 8;
+      bool pred = kind != 0 && (rng() & 1);
+      uint32_t first = 0;
+      Words data;
+      if (kind < 5) {
+        const uint32_t banks[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
+        uint32_t bank = rng() % 5;
+        uint32_t offset = rng() % (bank >= 2 && bank < 4 ? 4 : 96);
+        first = banks[bank] + offset;
+        const uint32_t n = 1 + rng() % (bank >= 2 && bank < 4 ? 16 : 64);
+        if (kind == 0) {
+          push(first | ((n - 1) << 16));
+        } else if (kind <= 2) {
+          push(Type3(PM4_SET_CONSTANT, n + 1, pred));
+          push((bank << 16) | offset);
+        } else {
+          push(Type3(kind == 3 ? PM4_SET_SHADER_CONSTANTS : PM4_SET_CONSTANT2,
+                     n + 1, pred));
+          push(first);
+        }
+        data = {0, first, n};
+        for (unsigned k = 0; k < n; ++k) {
+          const uint32_t w = uint32_t(rng());
+          push(w);
+          data.push_back(w);
+        }
+      } else {
+        const bool token = kind & 1;
+        push(Type3(token ? PM4_DRAW_INDX : PM4_DRAW_INDX_2,
+                   token ? 4 : 3, pred));
+        if (token) push(uint32_t(rng()));
+        const uint32_t a = Dma(uint32_t(rng()));
+        const uint32_t b = uint32_t(rng()), c = uint32_t(rng());
+        push(a);
+        push(b);
+        push(c);
+        data = {token ? 1u : 2u, a, b, c, uint32_t(be.size() * 4)};
+      }
+      if (be.size() * 4 > cut || expected.draws == limit || j >= 256) break;
+      ++calls;
+      expected.position = uint32_t(be.size() * 4);
+      if (pred && !visible) {
+        ++expected.skipped;
+      } else {
+        expected.calls.insert(expected.calls.end(), data.begin(), data.end());
+        if (kind >= 5) {
+          ++expected.draws;
+        } else {
+          ++expected.writes;
+        }
+      }
+    }
+    if (cut > be.size() * 4) cut = uint32_t(be.size() * 4);
+    assert(Stream(be, cut, visible, limit, false) == expected);
+  }
+  std::printf("Checked %llu ordered packets\n",
+              static_cast<unsigned long long>(calls));
+}
+void CheckBoundaries() {
+  auto reject = [](uint32_t header, uint32_t payload = 0) {
+    Words words(24, 0);
+    words[0] = xe::byte_swap(header);
+    words[1] = xe::byte_swap(payload);
+    assert(Stream(words, 96, true, 10, false) == Observation{});
+  };
+  for (unsigned op = 0; op < 128; ++op) {
+    if (op != PM4_DRAW_INDX && op != PM4_DRAW_INDX_2 &&
+        op != PM4_SET_CONSTANT && op != PM4_SET_CONSTANT2 &&
+        op != PM4_SET_SHADER_CONSTANTS) {
+      reject(Type3(op, 4, false));
+    }
+  }
+  for (uint32_t h : {0u, 0xCDCDCDCDu, 0x0BADF00Du, 0xFFFF0000u, 0x1FFFu,
+                     0x000127FFu, 0x000147FFu, 0x000148BFu, 0x00014927u,
+                     0x0000A000u, 0x80000000u, 0x40000000u}) {
+    reject(h);
+  }
+  reject(Type3(PM4_DRAW_INDX, 3, false));
+  reject(Type3(PM4_DRAW_INDX_2, 4, false));
+  reject(Type3(PM4_SET_CONSTANT, 3, true), 5 << 16);
+  reject(Type3(PM4_SET_CONSTANT, 1, false));
+  reg::VGT_DRAW_INITIATOR other{};
+  other.source_select = SourceSelect::kAutoIndex;
+  reject(Type3(PM4_DRAW_INDX_2, 3, false), other.value);
+  Words be{xe::byte_swap(Type3(PM4_DRAW_INDX_2, 3, false)),
+           xe::byte_swap(Dma(0x12340000)), 0, 0, 0, 0};
+  for (uint32_t n = 0; n < 16; ++n) {
+    assert(Stream(be, n, true, 10, false) == Observation{});
+  }
+  auto result = Stream(be, 24, true, 10, true);
+  assert(result.writes == 1 && result.draws == 1 && result.position == 24);
+}
+}  // namespace
+int main() {
+  CheckOrdering();
+  CheckBoundaries();
+}

@@ -314,6 +314,12 @@ class X64Emitter : public Xbyak::CodeGenerator {
   size_t stack_size() const { return stack_size_; }
   SimdDomain DeduceSimdDomain(const hir::Value* for_value);
 
+  bool TryWordAccess(const hir::Instr* first, const hir::Instr** after);
+  bool TryAddressAdd(const hir::Instr* add);
+  bool IsAddressSum(const hir::Value* value) const {
+    return address_sum_ && value == address_sum_;
+  }
+  bool fast_mode_checks() const { return fast_mode_checks_; }
   void ForgetMxcsrMode() { mxcsr_mode_ = MXCSRMode::Unknown; }
   /*
         returns true if had to load mxcsr. DOT_PRODUCT can use this to skip
@@ -427,6 +433,8 @@ class X64Emitter : public Xbyak::CodeGenerator {
       label_cache_;  // for creating labels that need to be referenced much
                      // later by tail emitters
   MXCSRMode mxcsr_mode_ = MXCSRMode::Unknown;
+  const hir::Value* address_sum_ = nullptr;
+  bool fast_mode_checks_ = false;
 };
 
 }  // namespace x64

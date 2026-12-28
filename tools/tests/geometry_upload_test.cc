@@ -114,5 +114,29 @@ int main() {
     assert(p.Plan(head, 0, 0) == (i < 4 ? head : strip));
     p.Observe(base + 1, base + 6);
   }
+  // Four independently recycled streams sharing one page-validity word.
+  p.Reset();
+  for (unsigned i = 0; i < 32; ++i) {
+    p.Begin(true);
+    for (unsigned sector = 0; sector < 4; ++sector) {
+      const unsigned a = sector * 16;
+      p.Invalidate(a, a + 15, UINT64_MAX, false);
+      p.Observe(a, a);
+      const Span head{a, a}, strip{a, a + 2};
+      const auto batch = p.Plan(head, 0, 0);
+      assert(batch == (i < 3 ? head : strip));
+      if (batch != head) p.Commit(head, batch);
+      p.Observe(a + 1, a + 2);
+    }
+  }
+  // A second write to the actual grouped sector still stops grouping.
+  p.Invalidate(16, 31, UINT64_MAX, false);
+  const Span left{0, 0}, right{16, 16};
+  assert(p.Plan(left, 0, 0) == left);
+  assert(p.Plan(right, 0, 0) == right);
+  assert(p.Plan(left, 2, 0) == left);
+  assert(p.Plan(left, 0, 2) == left);
+  p.Invalidate(0, 63, UINT64_MAX, true);
+  assert(p.Plan(left, 0, 0) == left);
   std::puts("PASS geometry windows, residency, exclusions and producer conflicts");
 }

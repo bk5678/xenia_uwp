@@ -241,6 +241,10 @@ class D3D12CommandProcessor final : public CommandProcessor {
   virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                      uint32_t num_registers) override;
   bool WriteRegisterRun(uint32_t packet);
+  bool ExecuteDrawStream();
+  bool draw_stream_enabled_ = false;
+  uint64_t stream_indexed_ = 0;
+  uint64_t stream_skipped_ = 0;
   /*helper functions for WriteRegistersFromMem*/
   XE_FORCEINLINE
   void WriteShaderConstantsFromMem(uint32_t start_index, uint32_t* base,
@@ -650,6 +654,12 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint32_t late_carry_ = 0;
   bool joined_primary_ = false;
   uint64_t joined_primaries_ = 0;
+  // Keep the scratch space of the general draw path off the hot stack.
+  XE_NOINLINE bool IssueGeneralDraw(xenos::PrimitiveType primitive_type,
+                                    uint32_t previous_fixed,
+                                    bool previous_triangle, bool audit_run,
+                                    bool sample_draw);
+  uint64_t run_resumes_ = 0;
   bool TryResidentTriangle(const RegisterFile& regs,
                            const DirectTriangleIndex& index, D3D12Shader* vs,
                            D3D12Shader* ps);

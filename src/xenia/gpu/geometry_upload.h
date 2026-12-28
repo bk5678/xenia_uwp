@@ -72,16 +72,26 @@ class GeometryUpload {
         } else if (h.predicted) {
           h.delay = uint8_t(h.delay / 2);
         }
+        const bool same = h.current == h.prior;
+        h.split_history = uint8_t((same ? h.split_history << 1 : 0) |
+                                  h.split);
+        if (h.prior && !same) h.variable = 4;
+        else if (h.variable) --h.variable;
         h.stable = h.pair & h.current;
         h.pair = h.prior & h.current;
         h.prior = h.current;
       } else {
         h = {};
       }
+      h.split = false;
       h.predicted = h.current = 0;
       h.frame = frame_;
     }
-    h.current |= SectorMask(first, last);
+    const uint16_t requested = SectorMask(first, last);
+    // A single three-page request is already one upload. Only learn a
+    // short run when separate requests actually extend its footprint.
+    if (h.current && (requested & ~h.current)) h.split = true;
+    h.current |= requested;
   }
 
  public:
@@ -95,11 +105,22 @@ class GeometryUpload {
       return;
     }
     Fault& f = faults_[first >> 6];
+    // A conflict only affects previously grouped sectors written again
+    // this frame. Retain a conservative whole-word fallback while learning
+    // the layout, including during camera cuts and changing footprints.
     if (f.grouped && f.batch_frame == frame_) {
-      f.cooling = true;
-      f.conflict = frame_;
+      const uint32_t first_sector = (first & 63) >> 4;
+      const uint32_t last_sector = (last & 63) >> 4;
+      const uint8_t touched = uint8_t((0xFu << first_sector) &
+                                      (0xFu >> (3 - last_sector)));
+      if (f.uncertain || (f.grouped & touched)) {
+        f.cooling = true;
+        f.conflict = frame_;
+        f.grouped = 0;
+      }
+    } else {
+      f.grouped = 0;
     }
-    f.grouped = false;
     uint64_t revoked = valid & Mask(first, last);
     if (frame_ != f.frame) f.revoked = 0;
     f.revoked |= revoked;
@@ -125,14 +146,17 @@ class GeometryUpload {
     // only the previous actual geometry footprint, with a conservative
     // three-visit intersection after speculative pages go unused.
     const uint16_t demand = h.cooldown ? h.stable : h.prior;
-    if (std::popcount(demand) < (h.cooldown ? 8 : 4)) return request;
+    const bool split = !h.cooldown && (h.split_history & 7) == 7 &&
+                       h.stable == h.prior && std::popcount(demand) <= 3;
+    if (!split && std::popcount(demand) < (h.cooldown ? 8 : 4)) return request;
     const uint64_t mask = (uint64_t(demand) << (a & 48)) &
                           f.revoked & ~(valid | gpu_written);
     const uint64_t wanted = Mask(a, b);
     if ((mask & wanted) != wanted) return request;
     const uint32_t before = std::countl_one(mask << (63 - (a & 63)));
     const uint32_t after = std::countr_one(mask >> (b & 63));
-    if (before + after < (h.cooldown ? 4u : 5u)) return request;
+    const uint32_t min_width = split ? 2u : (h.cooldown ? 3u : 4u);
+    if (before + after - 1 < min_width) return request;
     return {a + 1 - before, b + after - 1};
   }
 
@@ -145,8 +169,13 @@ class GeometryUpload {
                      ~(SectorMask(requested.first, requested.last) | h.current);
     }
     Fault& f = faults_[installed.first >> 6];
-    f.batch_frame = frame_;
-    f.grouped = true;
+    if (f.batch_frame != frame_) {
+      f.batch_frame = frame_;
+      f.grouped = 0;
+      f.uncertain = false;
+    }
+    f.grouped |= uint8_t(1u << ((installed.first & 63) >> 4));
+    f.uncertain |= h.variable || !h.stable || h.stable != h.prior;
   }
 
  private:
@@ -158,13 +187,16 @@ class GeometryUpload {
   }
   struct History {
     uint16_t prior = 0, current = 0, pair = 0, stable = 0, predicted = 0;
-    uint8_t cooldown = 0, delay = 0;
+    uint8_t cooldown = 0, delay = 0, split_history = 0;
+    uint8_t variable = 0;
+    bool split = false;
     uint32_t frame = 0;
   };
   struct Fault {
     uint64_t revoked = 0;
     uint32_t frame = 0, batch_frame = 0, conflict = 0;
-    bool grouped = false, cooling = false;
+    uint8_t grouped = 0;
+    bool uncertain = false, cooling = false;
   };
   std::array<History, kBlocks * 4> history_{};
   std::array<Fault, kBlocks> faults_{};
