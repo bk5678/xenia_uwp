@@ -25,7 +25,7 @@ namespace xe::gpu::d3d12 {
 // stores retain the existing upload pool's publication and fence rules.
 template <size_t Bytes>
 inline void CopyDrawConstants(void* destination, const void* source) {
-  static_assert(Bytes == 768 || Bytes == 160);
+  static_assert(Bytes == 768 || Bytes == 160 || Bytes == 64);
 #if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
   auto* out = static_cast<uint8_t*>(destination);
   auto* in = static_cast<const uint8_t*>(source);

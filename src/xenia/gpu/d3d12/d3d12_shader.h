@@ -12,6 +12,7 @@
 
 #include <atomic>
 
+#include "xenia/gpu/d3d12/draw_fetch_plan.h"
 #include "xenia/gpu/d3d12/draw_upload_plan.h"
 #include "xenia/gpu/dxbc_shader.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
@@ -72,6 +73,12 @@ class D3D12Shader : public DxbcShader {
   }
 
   // Only used by the GPU command processor after shader analysis.
+  uint32_t FetchConstantLines() const {
+    if (!is_ucode_analyzed()) return FetchUploadPlan::kAll;
+    return fetch_upload_.Lines(constant_register_map().vertex_fetch_bitmap,
+                               texture_bindings());
+  }
+
   void CopyUsedFloats(const void* source, uint8_t* target) const {
     upload_.Copy(constant_register_map().float_bitmap, source, target);
   }
@@ -80,6 +87,7 @@ class D3D12Shader : public DxbcShader {
   Translation* CreateTranslationInstance(uint64_t modification) override;
 
  private:
+  mutable FetchUploadPlan fetch_upload_;
   mutable FloatUploadPlan upload_;
   std::atomic_flag binding_layout_user_uids_set_up_ = ATOMIC_FLAG_INIT;
   size_t texture_binding_layout_user_uid_ = 0;

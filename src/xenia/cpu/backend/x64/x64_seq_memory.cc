@@ -9,6 +9,7 @@
 
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "xenia/base/cvar.h"
@@ -1158,6 +1159,152 @@ bool X64Emitter::TryAddressAdd(const hir::Instr* add) {
   return true;
 }
 
+// A guest command packet is often assembled with consecutive offset
+// stores using one unmodified base. Keep the individual stores in source
+// order (including overlapping writes); share only the address calculation.
+// All eligibility and MMIO tests run during translation.
+static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
+                        const word_access::Access& initial, const I64Op& base,
+                        bool movbe, const hir::Instr** after) {
+  using namespace xe::cpu::hir;
+  if (base.is_constant || !initial.store ||
+      initial.memory->opcode->num != OPCODE_STORE_OFFSET ||
+      !initial.end->next ||
+      initial.end->next->opcode->num != OPCODE_SOURCE_OFFSET) {
+    return false;
+  }
+  struct Store {
+    const Instr* location;
+    const Instr* load;
+    word_access::Access access;
+    int32_t displacement;
+  };
+  struct Run {
+    Store items[16];
+    uint32_t count;
+  };
+  const auto* location = first->prev;
+  while (location && location->block == first->block &&
+         location->opcode->num == OPCODE_LOAD_CONTEXT) {
+    location = location->prev;
+  }
+  if (!location || location->block != first->block ||
+      location->opcode->num != OPCODE_SOURCE_OFFSET) {
+    return false;
+  }
+  auto offset = [](const word_access::Access& a) {
+    return int32_t(a.memory->src2.value->constant.i64);
+  };
+  int32_t lo = offset(initial), hi = lo;
+  if (lo < -32768 || lo > 32767) return false;
+  Run run{};
+  run.items[0] = {location, nullptr, initial, lo};
+  run.count = 1;
+  const auto* next = initial.end->next;
+  while (run.count < 16 && next && next->block == first->block &&
+         next->opcode->num == OPCODE_SOURCE_OFFSET &&
+         !next->backend_flags && !next->flags && next->next) {
+    word_access::Access a;
+    const Instr* load = nullptr;
+    if (!word_access::Match(next->next, a, X64Emitter::GPR_COUNT)) {
+      // A source reused by later instructions keeps its full context
+      // read in its assigned GPR, even on the address-wrap fallback.
+      load = next->next;
+      if (load->opcode->num != OPCODE_LOAD_CONTEXT) break;
+      const size_t slot = load->src1.offset - offsetof(ppc::PPCContext, r);
+      if (load->flags ||
+          load->backend_flags || !load->dest || load->dest->IsConstant() ||
+          load->dest->type != INT64_TYPE || slot >= 32 * 8 || (slot & 7) ||
+          uint32_t(load->dest->reg.index) >= X64Emitter::GPR_COUNT ||
+          load->dest->reg.index == initial.memory->src1.value->reg.index ||
+          !load->next || load->next->opcode->num != OPCODE_TRUNCATE ||
+          !word_access::Match(load->next, a, X64Emitter::GPR_COUNT) ||
+          a.value != load->dest) {
+        break;
+      }
+    }
+    if (!a.store || a.memory->opcode->num != OPCODE_STORE_OFFSET ||
+        a.memory->src1.value != initial.memory->src1.value ||
+        a.memory->block != first->block ||
+        (a.width == INT32_TYPE && IsPossibleMMIOInstruction(e, a.memory))) {
+      break;
+    }
+    int32_t disp = offset(a);
+    if (disp < -32768 || disp > 32767) break;
+    lo = std::min(lo, disp);
+    hi = std::max(hi, disp);
+    run.items[run.count++] = {next, load, a, disp};
+    next = a.end->next;
+  }
+  if (run.count < 3) return false;
+  auto emit_store = [](X64Emitter& host, const Store& s, int32_t offset,
+                       bool use_movbe) {
+    if (s.load) {
+      Xbyak::Reg64 dest;
+      host.SetupReg(s.load->dest, dest);
+      host.mov(dest, host.qword[host.GetContextReg() + s.load->src1.offset]);
+    }
+    word_access::Emit(host, s.access, host.GetMembaseReg() + host.rdx + offset,
+                      use_movbe);
+  };
+  const auto src = base.reg();
+  auto& resume = e.NewCachedLabel();
+  if (xe::memory::allocation_granularity() <= 0x1000 ||
+      is_definitely_not_eo(base)) {
+    // Match the original zero-extended base + signed 64-bit displacement.
+    e.mov(e.edx, src.cvt32());
+    hi = 0;
+  } else {
+    // The low word of the largest address must be at least the span,
+    // otherwise the group straddles address zero. All lower displacements
+    // then belong to the same uncorrected region if the maximum is low.
+    uint32_t span = uint32_t(hi - lo);
+    auto& ready = e.NewCachedLabel();
+    auto& mixed = e.NewCachedLabel();
+    auto& high = e.AddToTail([run, src, span, movbe, emit_store, &ready, &mixed, &resume](
+                                X64Emitter& t, Xbyak::Label& label) {
+      t.L(label);
+      t.lea(t.eax, t.ptr[t.rdx - int32_t(span)]);
+      t.cmp(t.eax, t.GetContextReg().cvt32());
+      t.jb(mixed, t.T_NEAR);
+      Do0x1000Add(t, t.edx);
+      t.jnc(ready, t.T_NEAR);
+      // Crossing E0, address wrap, or wrap of the 4 KiB correction.
+      // Re-evaluate each address independently and retain the guest PC
+      // for host fault recovery on this path too.
+      t.L(mixed);
+      for (uint32_t i = 0; i != run.count; ++i) {
+        const auto& s = run.items[i];
+        t.MarkSourceOffset(s.location);
+        t.lea(t.edx, t.ptr[src + s.displacement]);
+        t.cmp(t.edx, t.GetContextReg().cvt32());
+        Xbyak::Label low;
+        t.jb(low, t.T_SHORT);
+        Do0x1000Add(t, t.edx);
+        t.L(low);
+        emit_store(t, s, 0, movbe);
+      }
+      t.jmp(resume, t.T_NEAR);
+    });
+    e.lea(e.edx, e.ptr[src + hi]);
+    if (span) {
+      e.cmp(e.edx, span);
+      e.jb(mixed, e.T_NEAR);
+    }
+    e.cmp(e.edx, e.GetContextReg().cvt32());
+    e.jae(high, e.T_NEAR);
+    e.L(ready);
+  }
+  for (uint32_t i = 0; i != run.count; ++i) {
+    const auto& s = run.items[i];
+    if (i) e.MarkSourceOffset(s.location);
+    emit_store(e, s, s.displacement - hi, movbe);
+  }
+  e.L(resume);
+  *after = next;
+  return true;
+}
+
 bool X64Emitter::TryWordAccess(const hir::Instr* first,
                                const hir::Instr** after) {
   word_access::Access access;
@@ -1171,6 +1318,10 @@ bool X64Emitter::TryWordAccess(const hir::Instr* first,
   base.Load(access.memory->src1);
   const auto opcode = access.memory->opcode->num;
   const bool movbe = IsFeatureEnabled(kX64EmitMovbe);
+  if (opcode == OPCODE_STORE_OFFSET &&
+      TryStoreRun(*this, first, access, base, movbe, after)) {
+    return true;
+  }
   if (opcode == OPCODE_LOAD_OFFSET || opcode == OPCODE_STORE_OFFSET) {
     I64Op displacement;
     displacement.Load(access.memory->src2);

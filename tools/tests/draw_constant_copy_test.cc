@@ -28,6 +28,7 @@
 #endif
 
 #include "src/xenia/gpu/d3d12/draw_constant_copy.h"
+#include "src/xenia/gpu/d3d12/draw_fetch_plan.h"
 
 namespace {
 using xe::gpu::d3d12::CopyDrawConstants;
@@ -89,7 +90,123 @@ void Validate() {
   }
 }
 
+using xe::gpu::d3d12::FetchUploadPlan;
+
+struct Stage {
+  uint32_t mask;
+  uint32_t FetchConstantLines() const { return mask; }
+};
+
+// Independent byte reference: neither the vertex nor the texture calculation
+// below uses the production code's bit scanning or first/last line formula.
+void CheckFetchLines() {
+  constexpr uint32_t all = FetchUploadPlan::kAll;
+  static_assert(all == 4095);
+  struct Binding {
+    uint32_t fetch_constant;
+  };
+  auto check = [](uint32_t vertex, uint32_t texture) {
+    FetchUploadPlan plan;
+    uint32_t vertex_map[3]{};
+    uint32_t expected = 0;
+    auto include = [&](uint32_t slot, uint32_t bytes) {
+      for (uint32_t i = 0; i < bytes; ++i) {
+        expected |= 1u << ((slot * bytes + i) / 64);
+      }
+    };
+    std::vector<Binding> bindings;
+    if (vertex < 96) {
+      vertex_map[vertex / 32] |= 1u << (vertex % 32);
+      include(vertex, 8);
+    }
+    if (texture < 32) {
+      bindings.push_back({texture});
+      include(texture, 24);
+    }
+    assert(plan.Lines(vertex_map, bindings) == expected);
+    assert(plan.Lines(vertex_map, bindings) == expected);
+  };
+  for (uint32_t v = 0; v <= 96; ++v) {
+    for (uint32_t t = 0; t <= 32; ++t) check(v, t);
+  }
+  uint32_t vertex_map[3]{};
+  for (uint32_t invalid : {32u, 35u, UINT32_MAX}) {
+    FetchUploadPlan plan;
+    const Binding malformed[] = {{0}, {invalid}};
+    assert(plan.Lines(vertex_map, malformed) == all);
+  }
+  Stage vs{0}, ps{0};
+  assert(FetchUploadPlan::Required<Stage>(nullptr, &ps) == all);
+  assert(FetchUploadPlan::Required<Stage>(&vs, nullptr) == all);
+  assert(FetchUploadPlan::Required(&vs, &ps) == all);
+  vs.mask = 1;
+  ps.mask = 4096;
+  assert(FetchUploadPlan::Required(&vs, &ps) == all);
+
+  Page src, dst;
+  std::mt19937 rng(45676);
+  std::vector<uint8_t> data(src.size), expected(dst.size);
+  for (auto& byte : data) byte = uint8_t(rng());
+  std::memcpy(src.data, data.data(), data.size());
+  assert(src.size == dst.size && src.size >= 1024);
+  for (uint32_t mask = 0; mask <= all + 2; ++mask) {
+    const uint32_t valid = mask && mask <= all ? mask : all;
+    for (int pass = 0; pass < 3; ++pass) {
+      size_t in = pass == 0 ? 0 : pass == 1 ? src.size - 768 : rng() % 64;
+      size_t out = pass == 0 ? dst.size - 768 : pass == 1 ? 0 : rng() % 64;
+      std::memset(dst.data, 0x97, dst.size);
+      std::memset(expected.data(), 0x97, expected.size());
+      for (uint32_t i = 0; i < 768; ++i) {
+        if ((valid >> (i / 64)) & 1) expected[out + i] = data[in + i];
+      }
+      FetchUploadPlan::Copy(dst.data + out, src.data + in, mask);
+      assert(!std::memcmp(dst.data, expected.data(), expected.size()));
+      assert(!std::memcmp(src.data, data.data(), data.size()));
+    }
+  }
+
+  // Change shaders without changing registers, then invalidate an allocation.
+  // Poison each new slice, including all the lines its producer did not need.
+  uint32_t present = 0;
+  for (uint32_t i = 0; i != 100000; ++i) {
+    bool dirty = (i % 13) == 0;
+    if (dirty) src.data[rng() % 768] ^= 0xFF;
+    vs.mask = rng() & all;
+    ps.mask = (i % 3) ? (rng() & all) : 0;
+    const uint32_t used = vs.mask | ps.mask;
+    const uint32_t needed = FetchUploadPlan::Required(&vs, &ps);
+    assert(needed == (used ? used : all));
+    if (dirty || (needed & ~present)) {
+      std::memset(dst.data, 0x42, 768);
+      FetchUploadPlan::Copy(dst.data, src.data, needed);
+      present = needed;
+    }
+    for (uint32_t line = 0; line < 12; ++line) {
+      if ((needed >> line) & 1) {
+        assert(!std::memcmp(src.data + 64 * line, dst.data + 64 * line, 64));
+      }
+    }
+  }
+  std::puts("PASS exhaustive fetch masks, guards and 100000 shader switches");
+}
+
 #if defined(_MSC_VER) && defined(_M_X64)
+constexpr std::array<uint32_t, 8> kFetchMasks{
+    0x800, 0x801, 0x803, 0x807, 0x80F, 0x81F, 0x83F, 0x807};
+
+template <bool Partial>
+__declspec(noinline) void WriteFetch(uint8_t* dst, const uint8_t* src,
+                                     size_t count) {
+  for (size_t i = 0; i < count; ++i, dst += 768) {
+    const uint8_t* s = src + ((i * 4) & 252);
+    if constexpr (Partial) {
+      FetchUploadPlan::Copy(dst, s, kFetchMasks[i % kFetchMasks.size()]);
+    } else {
+      CopyDrawConstants<768>(dst, s);
+    }
+  }
+}
+
 template <size_t Size, bool New>
 __declspec(noinline) void WriteBlocks(uint8_t* dst, const uint8_t* src,
                                       size_t count) {
@@ -108,7 +225,7 @@ __declspec(noinline) void WriteBlocks(uint8_t* dst, const uint8_t* src,
 // Measure on the build host only. Report the distribution without imposing
 // a timing gate on shared CI hardware. A write-combined allocation exercises
 // the write-only access pattern normally used by an upload heap.
-template <size_t Size>
+template <size_t Size, bool Fetch = false>
 void Benchmark(bool streaming) {
   constexpr size_t count = 8192;
   constexpr size_t stride = (Size + 255u) & ~size_t(255);
@@ -131,7 +248,14 @@ void Benchmark(bool streaming) {
       const int mode = (i + pair + 2) & 1;
       source[0] = uint8_t(random());
       auto begin = std::chrono::steady_clock::now();
-      if (mode) {
+      if constexpr (Fetch) {
+        static_assert(Size == 768);
+        if (mode) {
+          WriteFetch<true>(dst, source.data(), count);
+        } else {
+          WriteFetch<false>(dst, source.data(), count);
+        }
+      } else if (mode) {
         WriteBlocks<Size, true>(dst, source.data(), count);
       } else {
         WriteBlocks<Size, false>(dst, source.data(), count);
@@ -141,15 +265,27 @@ void Benchmark(bool streaming) {
                      std::chrono::steady_clock::now() - begin).count();
       if (pair >= 0) totals[mode] += dt[mode];
       for (size_t j : {size_t(0), count / 2, count - 1}) {
-        assert(!std::memcmp(dst + j * stride,
-                            source.data() + ((j * 4) & 252), Size));
+        const uint8_t* block = dst + j * stride;
+        const uint8_t* input = source.data() + ((j * 4) & 252);
+        if constexpr (Fetch) {
+          const auto mask = mode ? kFetchMasks[j % kFetchMasks.size()]
+                                 : FetchUploadPlan::kAll;
+          for (uint32_t line = 0; line < 12; ++line) {
+            if ((mask >> line) & 1) {
+              assert(!std::memcmp(block + line * 64, input + line * 64, 64));
+            }
+          }
+        } else {
+          assert(!std::memcmp(block, input, Size));
+        }
       }
     }
     if (pair >= 0) ratios[pair] = dt[1] / dt[0];
   }
   std::sort(ratios.begin(), ratios.end());
-  std::printf("BLOCK_COPY bytes=%zu wc=%d old_us=%.2f new_us=%.2f "
-              "median_ratio=%.4f pairs=24\n", Size, int(streaming),
+  std::printf("%s bytes=%zu wc=%d old_us=%.2f new_us=%.2f "
+              "median_ratio=%.4f pairs=24\n",
+              Fetch ? "FETCH_LINES" : "BLOCK_COPY", Size, int(streaming),
               totals[0] / 24, totals[1] / 24,
               0.5 * (ratios[11] + ratios[12]));
   assert(VirtualFree(dst, 0, MEM_RELEASE));
@@ -160,11 +296,13 @@ void Benchmark(bool streaming) {
 int main() {
   Validate<160>();
   Validate<768>();
+  CheckFetchLines();
   std::puts("PASS 16900 exact shader copies with source and destination guards");
 #if defined(_MSC_VER) && defined(_M_X64)
   for (bool streaming : {false, true}) {
     Benchmark<160>(streaming);
     Benchmark<768>(streaming);
+    Benchmark<768, true>(streaming);
   }
 #endif
 }

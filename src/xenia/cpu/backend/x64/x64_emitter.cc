@@ -29,6 +29,7 @@
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
 #include "xenia/cpu/backend/x64/x64_condition_branch.h"
 #include "xenia/cpu/backend/x64/x64_draw_math.h"
+#include "xenia/cpu/backend/x64/x64_float_conditions.h"
 #include "xenia/cpu/backend/x64/x64_scalar_folds.h"
 #include "xenia/cpu/backend/x64/x64_function.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
@@ -295,7 +296,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 #endif
   address_sum_ = nullptr;
   fast_mode_checks_ = guest_math;
-  uint32_t word_sites = 0;
+  uint32_t word_sites = 0, fcmp_sites = 0;
   draw_math::Vectors vectors;
   uint32_t scalar_sites = 0, narrow_sites = 0;
   uint32_t vector_sites = 0, store_sites = 0, arithmetic_sites = 0;
@@ -342,6 +343,15 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         continue;
       }
       if (guest_math) {
+        if (instr->opcode->num == hir::OPCODE_IS_NAN &&
+            float_conditions::TryEmit(*this, instr, &new_tail, [this]() {
+              ChangeMxcsrMode(MXCSRMode::Fpu);
+            })) {
+          ++fcmp_sites;
+          vectors.Clear();
+          instr = new_tail;
+          continue;
+        }
         if (scalar_folds::TryMaskedShift(*this, instr, &new_tail) ||
             scalar_folds::TryRotateWord(*this, instr, &new_tail)) {
           ++narrow_sites;
@@ -430,6 +440,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         ((a + b) >> 14) != ((a + b + scalar_sites + narrow_sites) >> 14)) {
       XELOGI("PPC: scalar conversions={} narrow reads={}",
              a + scalar_sites, b + narrow_sites);
+    }
+  }
+  if (fcmp_sites) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(fcmp_sites, std::memory_order_relaxed);
+    if (!n || (n >> 12) != ((n + fcmp_sites) >> 12)) {
+      XELOGI("PPC: combined FP conditions={}", n + fcmp_sites);
     }
   }
   if (arithmetic_sites) {

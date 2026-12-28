@@ -28,6 +28,7 @@
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
 #include "xenia/gpu/d3d12/d3d12_shader.h"
 #include "xenia/gpu/d3d12/draw_constant_copy.h"
+#include "xenia/gpu/d3d12/draw_fetch_plan.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/packet_disassembler.h"
@@ -2360,6 +2361,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     run_budget_ = {};
     joined_primaries_ = 0;
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
+    run_geometry_uploads_ = run_texture_updates_ = run_refresh_retries_ = 0;
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
     run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
     packet_budget_ = {};
@@ -2520,7 +2522,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "stream_draw_packets={} stream_skipped={} "
              "register_groups={} register_packets={} short_draw_packets={} "
              "geometry_groups={} geometry_extra={} geometry_refused={} "
-             "write_halves={} write_conflicts={}",
+             "write_halves={} write_conflicts={} run_geometry={} "
+             "run_textures={} run_retries={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2567,12 +2570,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              register_groups_, register_packets_,
              short_draw_packets_, range_stats.geometry_groups,
              range_stats.geometry_extra, range_stats.geometry_refused,
-             windows.halves, windows.conflicts);
+             windows.halves, windows.conflicts, run_geometry_uploads_,
+             run_texture_updates_, run_refresh_retries_);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       resident_draw_count_ = read_only_reuses_ = 0;
       resident_attempts_ = resident_packets_ = 0;
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
+      run_geometry_uploads_ = run_texture_updates_ = run_refresh_retries_ = 0;
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
       run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
       packet_budget_.ResetCounters();
@@ -3056,7 +3061,9 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
     return false;
   }
 
-  const bool write_fetch = !cbuffer_binding_fetch_.up_to_date;
+  const uint32_t lines = FetchUploadPlan::Required(vs, ps);
+  const bool write_fetch = !cbuffer_binding_fetch_.up_to_date ||
+                           (lines & ~current_fetch_lines_);
   const bool write_vs = !cbuffer_binding_float_vertex_.up_to_date;
   // A depth-only PSO already has valid descriptor tables. No pixel shader
   // reads constants here. Preserve their dirty bit for the next color draw.
@@ -3106,8 +3113,9 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
       cbuffer_binding_bool_loop_ = {base + bool_off, true};
     }
     if (write_fetch) {
-      CopyDrawConstants<kFetchBytes>(
-          data + fetch_off, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+      FetchUploadPlan::Copy(
+          data + fetch_off, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], lines);
+      current_fetch_lines_ = lines;
       cbuffer_binding_fetch_ = {base + fetch_off, true};
     }
   }
@@ -3179,7 +3187,6 @@ bool D3D12CommandProcessor::MatchTriangleRun(const RegisterFile& regs,
       ff_blend_factor_update_needed_ || ff_stencil_ref_update_needed_ ||
       last.scale_x != 1 || last.scale_y != 1 ||
       last.targets != memo.bound_targets ||
-      !texture_cache_->CanRepeatReadOnlyTextures(last.used_textures) ||
       last.anisotropy != cvars::anisotropic_override ||
       last.volume_as_2d != cvars::gpu_3d_to_2d_texture ||
       last.gamma_as_unorm != render_target_cache_->gamma_render_target_as_unorm16() ||
@@ -3202,9 +3209,69 @@ bool D3D12CommandProcessor::MatchTriangleRun(const RegisterFile& regs,
   return true;
 }
 
+// A new texture or a missing geometry page alone does not change the
+// shaders or rasterizer. Do the regular resource work and revalidate the
+// snapshot before drawing. A failed refresh never records a draw.
+bool D3D12CommandProcessor::RefreshTriangle(
+    const RegisterFile& regs, const DirectTriangleIndex& index,
+    const TriangleRunRanges& ranges, D3D12Shader* vs, D3D12Shader* ps,
+    bool textures, bool geometry) {
+  const auto submission = GetCurrentSubmission();
+  const auto fixed = fixed_state_change_;
+  const auto mask = last_triangle_state_.used_textures;
+  // Use the same byte ranges, upload path and write watches as the
+  // general draw. In particular, preserve the byte-exact DMA list when
+  // the first 16-bit index starts halfway through a word.
+  if (geometry &&
+      !shared_memory_->RequestRange(index.start, index.count * 2u, false, true)) {
+    return false;
+  }
+  if (textures) texture_cache_->RequestTextures(mask);
+  if (geometry) {
+    for (uint32_t i = 1; i < ranges.count; ++i) {
+      if (!shared_memory_->RequestRange(ranges.addresses[i] << 2,
+                                        ranges.lengths[i] << 2, true, true)) {
+        return false;
+      }
+    }
+  }
+
+  // A texture load may dispatch compute, change the active pipeline,
+  // invalidate the targets or retire this submission. Never carry the
+  // prior bindings into a new submission or through a state change.
+  DirectTriangleIndex current;
+  if (!submission_open_ || submission != GetCurrentSubmission() ||
+      fixed != fixed_state_change_ ||
+      !texture_cache_->CanRepeatReadOnlyTextures(mask) ||
+      !MatchTriangleRun(regs, current, vs, ps) ||
+      current.start != index.start || current.count != index.count ||
+      current.endian != index.endian) {
+    return false;
+  }
+  TriangleRunRanges verified;
+  if (!verified.Collect(regs, vs->constant_register_map().vertex_fetch_bitmap,
+                        current, cvars::gpu_allow_invalid_fetch_constants) ||
+      verified.count != ranges.count ||
+      std::memcmp(verified.addresses, ranges.addresses,
+                  ranges.count * sizeof(uint32_t)) ||
+      std::memcmp(verified.lengths, ranges.lengths,
+                  ranges.count * sizeof(uint32_t)) ||
+      !shared_memory_->TryUseVertexRanges(
+          verified.addresses, verified.lengths, verified.count)) {
+    return false;
+  }
+  if (geometry && !textures) {
+    shared_memory_->UseForReading();
+    SubmitBarriers();
+  }
+  if (geometry) ++run_geometry_uploads_;
+  if (textures) ++run_texture_updates_;
+  return true;
+}
+
 bool D3D12CommandProcessor::DrawTriangleRun(
     const RegisterFile& regs, const DirectTriangleIndex& index,
-    D3D12Shader* vs, D3D12Shader* ps) {
+    D3D12Shader* vs, D3D12Shader* ps, bool update_textures) {
   // The index and vertex pages have just passed one coherent residency
   // probe. Shader constants and index limits still change independently.
   ++run_hits_;
@@ -3217,11 +3284,21 @@ bool D3D12CommandProcessor::DrawTriangleRun(
   const uint32_t previous_fixed = fixed_state_change_;
   render_target_cache_->ContinueTriangleRun();
   UpdateZPDScale(1);
+  if (update_textures) {
+    ++rebound_raster_hits_;
+    if (UpdateTextureConstants(*texture_cache_, last_triangle_state_.used_textures,
+                               system_constants_)) {
+      cbuffer_binding_system_.up_to_date = false;
+    }
+  }
   if (UpdateTriangleIndices(regs, index.endian, system_constants_)) {
     cbuffer_binding_system_.up_to_date = false;
   }
-  if (!packed_triangles_ || !TryBoundTriangle(regs, index, vs, ps)) {
-    if (!UpdateBindings(vs, ps, current_graphics_root_signature_, false, true)) {
+  // Rebound resources require a real descriptor and sampler check.
+  if (update_textures || !packed_triangles_ ||
+      !TryBoundTriangle(regs, index, vs, ps)) {
+    if (!UpdateBindings(vs, ps, current_graphics_root_signature_, false,
+                        !update_textures)) {
       ready_triangle_pipeline_.Reset();
       return false;
     }
@@ -3270,6 +3347,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   const RegisterFile& regs = *register_file_;
 
   bool audit_run = false;
+  bool retry_fresh = false;
   if (previous_triangle && triangle_runs_ && !triangle_failed_ &&
       !triangle_runs_failed_ && !pipeline_reuse_failed_ &&
       primitive_type == xenos::PrimitiveType::kTriangleList && !sample_draw &&
@@ -3292,6 +3370,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       }
     }
     if (MatchTriangleRun(regs, index, vs, ps)) {
+      const bool textures =
+          !texture_cache_->CanRepeatReadOnlyTextures(last_triangle_state_.used_textures);
       ++run_matches_;
       TriangleRunRanges ranges;
       if (ranges.Collect(regs, vs->constant_register_map().vertex_fetch_bitmap,
@@ -3299,20 +3379,37 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         // Periodically execute the reference path, including primitive,
         // pipeline and raster validation. A miss never emits a partial draw.
         if (waw_reporting_ && (++run_serial_ & 255) == 1) {
-          audit_run = true;
-          ++run_checks_;
-        } else if (shared_memory_->TryUseVertexRanges(
-                       ranges.addresses, ranges.lengths, ranges.count)) {
-          ++run_budget_.hits;
-          if (check_depth && !ps) ++depth_run_hits_;
-          return DrawTriangleRun(regs, index, vs, ps);
+          audit_run = !textures;
+          if (audit_run) ++run_checks_;
+        } else {
+          const bool geometry = !shared_memory_->TryUseVertexRanges(
+              ranges.addresses, ranges.lengths, ranges.count);
+          bool ready = !textures && !geometry;
+          if (!ready && resident_draws_ && packed_triangles_ &&
+              !trace_writer_.is_open() && ranges.CanRefresh(
+                  D3D12SharedMemory::kBufferSize / sizeof(uint32_t))) {
+            ready = RefreshTriangle(regs, index, ranges, vs, ps, textures,
+                                    geometry);
+            if (!ready) {
+              // RequestTextures may already have consumed a dirty flag.
+              // Force fresh descriptors and system constants on the retry.
+              ++run_refresh_retries_;
+              ready_triangle_pipeline_.Reset();
+              retry_fresh = true;
+            }
+          }
+          if (ready) {
+            ++run_budget_.hits;
+            if (check_depth && !ps) ++depth_run_hits_;
+            return DrawTriangleRun(regs, index, vs, ps, textures);
+          }
         }
       }
     }
   }
 
-  return IssueGeneralDraw(primitive_type, previous_fixed, previous_triangle,
-                          audit_run, sample_draw);
+  return IssueGeneralDraw(primitive_type, previous_fixed,
+                          previous_triangle && !retry_fresh, audit_run, sample_draw);
 }
 
 // The general path contains the large primitive, viewport and export
@@ -6089,7 +6186,14 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     current_graphics_root_up_to_date_ &=
         ~(1u << root_parameter_bool_loop_constants);
   }
-  if (!cbuffer_binding_fetch_.up_to_date) {
+  // A PSO switch can expose additional fetch slots even with no register
+  // writes. A partial upload is usable only for a subset of the same bank.
+  const uint32_t fetch_lines = packed_triangles_ && bindless_resources_used_
+                                   ? FetchUploadPlan::Required(vertex_shader,
+                                                               pixel_shader)
+                                   : FetchUploadPlan::kAll;
+  if (!cbuffer_binding_fetch_.up_to_date ||
+      (fetch_lines & ~current_fetch_lines_)) {
     constexpr uint32_t kFetchConstantsSize = 32 * 6 * sizeof(uint32_t);
     uint8_t* fetch_constants = constant_buffer_pool_->Request(
         frame_current_, kFetchConstantsSize,
@@ -6099,13 +6203,15 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
       return false;
     }
     if (packed_triangles_) {
-      CopyDrawConstants<kFetchConstantsSize>(
-          fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+      FetchUploadPlan::Copy(fetch_constants,
+                            &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0],
+                            fetch_lines);
     } else {
       xe::smallcpy_const<kFetchConstantsSize>(
           fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
     }
 
+    current_fetch_lines_ = fetch_lines;
     cbuffer_binding_fetch_.up_to_date = true;
     current_graphics_root_up_to_date_ &=
         ~(1u << root_parameter_fetch_constants);
