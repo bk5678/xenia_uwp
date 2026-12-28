@@ -2209,7 +2209,9 @@ D3D12CommandProcessor::WriteRegisterRangeFromMem_WithKnownBound(
   LogRegisterSets(start_index, base, num_registers);
   uint32_t current_index = start_index;
 
-  auto get_end_before_qty = [&end, current_index](uint32_t regnum) {
+  // Each callback advances the cursor. A packet crossing a register bank
+  // must consume only the remaining words, even after the first split.
+  auto get_end_before_qty = [&end, &current_index](uint32_t regnum) {
     return std::min<uint32_t>(regnum, end) - current_index;
   };
 #define REGULAR_WRITE_CALLBACK(s, e, i, b, n) \
@@ -2494,7 +2496,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "upload_pages={} upload_frames={} write_events={} "
              "tight_writes={} kept_pages={} write_sweeps={} depth_reuse={} "
              "register_groups={} register_packets={} short_draw_packets={} "
-             "geometry_groups={} geometry_extra={} geometry_refused={}",
+             "geometry_groups={} geometry_extra={} geometry_refused={} "
+             "write_halves={} write_conflicts={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2539,7 +2542,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              windows.faults, windows.narrow, windows.kept, windows.sweeps,
              depth_run_hits_, register_groups_, register_packets_,
              short_draw_packets_, range_stats.geometry_groups,
-             range_stats.geometry_extra, range_stats.geometry_refused);
+             range_stats.geometry_extra, range_stats.geometry_refused,
+             windows.halves, windows.conflicts);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       resident_draw_count_ = read_only_reuses_ = 0;
       resident_attempts_ = resident_packets_ = 0;

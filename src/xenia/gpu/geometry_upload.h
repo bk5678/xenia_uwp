@@ -44,23 +44,47 @@ class GeometryUpload {
   // The command thread records the pages actually requested by geometry,
   // including hits on grouped uploads. Never count prefetched bytes as demand.
   void Observe(uint32_t first, uint32_t last) {
-    if (!enabled_ || (first >> 6) != (last >> 6) || last < first ||
-        (last >> 6) >= kBlocks || last - first >= 16) return;
-    History& h = history_[first >> 6];
+    if (!enabled_ || last < first || (last >> 6) >= kBlocks ||
+        last - first >= 16) return;
+    if ((first >> 4) != (last >> 4)) {
+      Record(first, first | 15u);
+      first = last & ~15u;
+    }
+    Record(first, last);
+  }
+
+ private:
+  // A four-way ring can fill four sectors in the same 64-page word.
+  // Demand in a different sector must not erase the other three histories.
+  void Record(uint32_t first, uint32_t last) {
+    History& h = history_[first >> 4];
     if (h.frame != frame_) {
       if (frame_ - h.frame <= 4) {
+        // Validate speculative *extra* pages against actual requests. A
+        // partial draw, camera cut or alternating producer can otherwise
+        // cause the same unused data to be uploaded on every appearance.
+        if (h.predicted && 2 * std::popcount(uint16_t(h.predicted & h.current)) <
+                               std::popcount(h.predicted)) {
+          h.delay = uint8_t(std::min(128u, std::max(8u, 2u * h.delay)));
+          h.cooldown = h.delay;
+        } else if (h.cooldown) {
+          --h.cooldown;
+        } else if (h.predicted) {
+          h.delay = uint8_t(h.delay / 2);
+        }
         h.stable = h.pair & h.current;
         h.pair = h.prior & h.current;
         h.prior = h.current;
       } else {
-        h.stable = h.pair = h.prior = 0;
+        h = {};
       }
-      h.current = 0;
+      h.predicted = h.current = 0;
       h.frame = frame_;
     }
-    h.current |= Mask(first, last);
+    h.current |= SectorMask(first, last);
   }
 
+ public:
   // Only under the global lock. Exact notifications, including heap changes,
   // and GPU writes remove pages from consideration. A second CPU write after
   // grouping in this frame indicates interleaved producers. Back off.
@@ -90,27 +114,37 @@ class GeometryUpload {
     const uint32_t b = request.last;
     if (!enabled_ || b < a || b - a >= 8 || (a >> 4) != (b >> 4) ||
         (a >> 6) >= kBlocks) return request;
-    const History& h = history_[a >> 6];
+    const History& h = history_[a >> 4];
     Fault& f = faults_[a >> 6];
-    if (h.frame != frame_ || frame_ - f.frame > 1 || !h.stable) return request;
+    if (h.frame != frame_ || frame_ - f.frame > 1 || !h.prior) return request;
     if (f.cooling) {
       if (frame_ - f.conflict < 12) return request;
       f.cooling = false;
     }
-    const uint64_t sector = uint64_t(0xFFFF) << (a & 48);
-    if (std::popcount(h.stable & sector) < 8) return request;
-    const uint64_t mask =
-        h.stable & f.revoked & ~(valid | gpu_written) & sector;
+    // Rotating buffers often have a different tail in every frame. Use
+    // only the previous actual geometry footprint, with a conservative
+    // three-visit intersection after speculative pages go unused.
+    const uint16_t demand = h.cooldown ? h.stable : h.prior;
+    if (std::popcount(demand) < (h.cooldown ? 8 : 4)) return request;
+    const uint64_t mask = (uint64_t(demand) << (a & 48)) &
+                          f.revoked & ~(valid | gpu_written);
     const uint64_t wanted = Mask(a, b);
     if ((mask & wanted) != wanted) return request;
     const uint32_t before = std::countl_one(mask << (63 - (a & 63)));
     const uint32_t after = std::countr_one(mask >> (b & 63));
-    if (before + after < 4) return request;
+    if (before + after < (h.cooldown ? 4u : 5u)) return request;
     return {a + 1 - before, b + after - 1};
   }
 
-  void Commit(uint32_t first) {
-    Fault& f = faults_[first >> 6];
+  // Only the command thread commits a planned range. Never count demand
+  // already seen in this frame as a successful prediction.
+  void Commit(Span requested, Span installed) {
+    History& h = history_[installed.first >> 4];
+    if (!h.cooldown) {
+      h.predicted |= SectorMask(installed.first, installed.last) &
+                     ~(SectorMask(requested.first, requested.last) | h.current);
+    }
+    Fault& f = faults_[installed.first >> 6];
     f.batch_frame = frame_;
     f.grouped = true;
   }
@@ -119,8 +153,12 @@ class GeometryUpload {
   static uint64_t Mask(uint32_t first, uint32_t last) {
     return (UINT64_MAX << (first & 63)) & (UINT64_MAX >> (63 - (last & 63)));
   }
+  static uint16_t SectorMask(uint32_t first, uint32_t last) {
+    return uint16_t((0xFFFFu << (first & 15)) & (0xFFFFu >> (15 - (last & 15))));
+  }
   struct History {
-    uint64_t prior = 0, current = 0, pair = 0, stable = 0;
+    uint16_t prior = 0, current = 0, pair = 0, stable = 0, predicted = 0;
+    uint8_t cooldown = 0, delay = 0;
     uint32_t frame = 0;
   };
   struct Fault {
@@ -128,7 +166,7 @@ class GeometryUpload {
     uint32_t frame = 0, batch_frame = 0, conflict = 0;
     bool grouped = false, cooling = false;
   };
-  std::array<History, kBlocks> history_{};
+  std::array<History, kBlocks * 4> history_{};
   std::array<Fault, kBlocks> faults_{};
   uint32_t frame_ = 0;
   bool enabled_ = false;

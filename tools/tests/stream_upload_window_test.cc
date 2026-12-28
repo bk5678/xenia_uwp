@@ -7,6 +7,9 @@
  */
 #include "xenia/gpu/stream_upload_window.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -74,7 +77,40 @@ static void CheckCooldown() {
   assert(fault(4) == 16);
 }
 
+static void CheckHalves() {
+  for (uint32_t p = 0; p < 64; ++p) {
+    StreamUploadWindow window;
+    auto fault = [&](uint32_t page, uint64_t valid = UINT64_MAX) {
+      uint32_t left = 0, right = 63;
+      window.Limit(page, valid, left, right);
+      assert(left <= page && right >= page);
+      return right + 1 - left;
+    };
+    window.BeginFrame(true);
+    assert(fault(p) == 64);
+    for (int k = 0; k < 3; ++k) assert(fault(p) == 16);
+    for (int k = 0; k < 2; ++k) {
+      window.BeginFrame(true);
+      assert(fault(p) == 16);
+    }
+    window.BeginFrame(true);
+    assert(fault(p) == 8);
+    assert(fault(p ^ 8u) == 16);
+    for (int k = 0; k < 31; ++k) {
+      window.BeginFrame(true);
+      assert(fault(p) == 16);
+    }
+    window.BeginFrame(true);
+    assert(fault(p) == 8);
+    auto counts = window.Consume();
+    assert(counts.halves == 2 && counts.conflicts == 1);
+    window.BeginFrame(true);
+    assert(fault(p, uint64_t(7) << ((p ^ 8u) & 56)) == 64);
+  }
+}
+
 int main() {
+  CheckHalves();
   CheckBoundaries();
   CheckCooldown();
   StreamUploadWindow window;

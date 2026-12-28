@@ -29,6 +29,7 @@
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
 #include "xenia/cpu/backend/x64/x64_condition_branch.h"
 #include "xenia/cpu/backend/x64/x64_draw_math.h"
+#include "xenia/cpu/backend/x64/x64_scalar_folds.h"
 #include "xenia/cpu/backend/x64/x64_function.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
 #include "xenia/cpu/backend/x64/x64_sequences.h"
@@ -291,6 +292,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   guest_math = guest_math && !cvars::instrument_call_times;
 #endif
   draw_math::Vectors vectors;
+  uint32_t scalar_sites = 0, narrow_sites = 0;
   uint32_t vector_sites = 0, store_sites = 0, arithmetic_sites = 0;
 
   // Body.
@@ -335,6 +337,19 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         continue;
       }
       if (guest_math) {
+        if (scalar_folds::TryFloat(*this, instr, [this]() {
+              ChangeMxcsrMode(MXCSRMode::Fpu);
+            })) {
+          ++scalar_sites;
+          vectors.Clear();
+          instr = instr->next;
+          continue;
+        }
+        if (scalar_folds::TryInteger(*this, instr, &new_tail)) {
+          ++narrow_sites;
+          instr = new_tail;
+          continue;
+        }
         if (vectors.TryArithmetic(*this, instr, &new_tail, [this](bool mul_add) {
               if (mul_add && IsFeatureEnabled(kX64EmitFMA)) return false;
               ChangeMxcsrMode(MXCSRMode::Vmx);
@@ -371,6 +386,16 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (scalar_sites || narrow_sites) {
+    static std::atomic<uint32_t> conversions{0}, integers{0};
+    const auto a = conversions.fetch_add(scalar_sites, std::memory_order_relaxed);
+    const auto b = integers.fetch_add(narrow_sites, std::memory_order_relaxed);
+    if (!(a + b) ||
+        ((a + b) >> 14) != ((a + b + scalar_sites + narrow_sites) >> 14)) {
+      XELOGI("PPC: scalar conversions={} narrow reads={}",
+             a + scalar_sites, b + narrow_sites);
+    }
+  }
   if (arithmetic_sites) {
     static std::atomic<uint32_t> total{0};
     const auto n = total.fetch_add(arithmetic_sites, std::memory_order_relaxed);

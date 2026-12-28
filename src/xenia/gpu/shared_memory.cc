@@ -540,7 +540,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
         range_request_stats_.geometry_extra += length_in_pages - count;
         first = span.first;
         count = length_in_pages;
-        geometry_upload_.Commit(first);
+        geometry_upload_.Commit(requested, span);
         lock_through_upload = true;
       } else {
         ++range_request_stats_.geometry_refused;

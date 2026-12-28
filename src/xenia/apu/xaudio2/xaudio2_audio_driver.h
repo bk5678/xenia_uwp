@@ -113,6 +113,7 @@ class XAudio2AudioDriver : public AudioDriver {
   float frames_[frame_count_][kFrameSamplesMax];
   uint32_t current_frame_ = 0;
   RenderQueue queue_;
+  float applied_ratio_ = -1.0f;
 };
 
 }  // namespace xaudio2

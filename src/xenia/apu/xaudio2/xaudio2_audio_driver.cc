@@ -76,6 +76,7 @@ XAudio2AudioDriver::XAudio2AudioDriver(xe::threading::Semaphore* semaphore,
 XAudio2AudioDriver::~XAudio2AudioDriver() = default;
 
 bool XAudio2AudioDriver::Initialize() {
+  applied_ratio_ = -1.0f;
   voice_callback_ = new VoiceCallback(semaphore_, &queue_);
 
   // Load the XAudio2 DLL dynamically. Needed both for 2.7 and for
@@ -274,20 +275,24 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
     RenderQueue::Stats stats;
     if (queue_.TakeStats(stats)) {
       XELOGI("WAW_AUDIO n={} target={} low={} high={} avg_x100={} empty={} "
-             "starved={} errors={} held={} max_gap_us={}",
+             "starved={} errors={} held={} max_gap_us={} elapsed_us={} "
+             "max_late_us={} decisions={} unanswered={} rescues={}",
              stats.frames, queue_.target(), stats.low, stats.high,
              stats.avg_x100, stats.empty, stats.starved, stats.errors,
-             stats.held, stats.max_gap_us);
+             stats.held, stats.max_gap_us, stats.elapsed_us, stats.max_late_us,
+             stats.decisions, stats.unanswered, stats.rescues);
     }
   }
 
   // Update playback ratio to our time scalar.
   // This will keep audio in sync with the game clock.
-  float frequency_ratio = static_cast<float>(xe::Clock::guest_time_scalar());
-  if (api_minor_version_ >= 8) {
-    objects_.api_2_8.pcm_voice->SetFrequencyRatio(frequency_ratio);
-  } else {
-    objects_.api_2_7.pcm_voice->SetFrequencyRatio(frequency_ratio);
+  const float frequency_ratio =
+      static_cast<float>(xe::Clock::guest_time_scalar());
+  if (!queue_.active() || applied_ratio_ != frequency_ratio) {
+    hr = api_minor_version_ >= 8
+             ? objects_.api_2_8.pcm_voice->SetFrequencyRatio(frequency_ratio)
+             : objects_.api_2_7.pcm_voice->SetFrequencyRatio(frequency_ratio);
+    if (SUCCEEDED(hr)) applied_ratio_ = frequency_ratio;
   }
 }
 

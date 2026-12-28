@@ -43,7 +43,7 @@ int main() {
       }
     }
     Span start{base, base};
-    p.Commit(base);
+    p.Commit(start, full);
     p.Invalidate(base, base + 15, UINT64_MAX, false);
     assert(p.Plan(start, 0, 0) == start);
     p.Invalidate(base, base, 0, true);
@@ -70,5 +70,49 @@ int main() {
   assert(p.Plan(one, 0, 0) == one);
   p.Reset();
   assert(p.Plan(one, 0, 0) == one);
+  // A short rotating sector is usable with only one recent visit, but
+  // areas that were never read, GPU owned, valid or not revoked are excluded.
+  p.Begin(true);
+  p.Observe(0, 7);
+  p.Begin(true);
+  p.Invalidate(0, 15, 0x7F, false);
+  p.Observe(4, 4);
+  const Span seven{0, 6};
+  const Span middle{3, 6};
+  assert(p.Plan(one, 0, 0) == seven);
+  assert(p.Plan(one, 4, 0) == middle);
+  assert(p.Plan(one, 0, 4) == middle);
+  assert(p.Plan(one, 0, 36) == one);
+  assert(p.Plan(one, 16, 0) == one);
+  p.Commit(one, seven);
+  // A camera change wasted the entire speculative batch. Back off, even
+  // when the smaller sector has four consecutive candidates again.
+  p.Begin(true);
+  p.Observe(4, 7);
+  p.Begin(true);
+  p.Observe(4, 4);
+  p.Invalidate(0, 15, UINT64_MAX, false);
+  assert(p.Plan(one, 0, 0) == one);
+  for (int i = 0; i < 8; ++i) {
+    p.Observe(4, 7);
+    p.Begin(true);
+    p.Observe(4, 4);
+    p.Invalidate(0, 15, UINT64_MAX, false);
+  }
+  const Span small{4, 7};
+  assert(p.Plan(one, 0, 0) == small);
+  p.Commit(one, small);
+  p.Invalidate(2, 3, UINT64_MAX, false);
+  assert(p.Plan(one, 0, 0) == one);
+  p.Reset();
+  for (unsigned i = 0; i < 8; ++i) {
+    const uint32_t base = (i % 4) << 4;
+    p.Begin(true);
+    p.Observe(base, base);
+    p.Invalidate(base, base + 15, UINT64_MAX, false);
+    const Span head{base, base}, strip{base, base + 6};
+    assert(p.Plan(head, 0, 0) == (i < 4 ? head : strip));
+    p.Observe(base + 1, base + 6);
+  }
   std::puts("PASS geometry windows, residency, exclusions and producer conflicts");
 }

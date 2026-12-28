@@ -93,15 +93,18 @@ Replay Run(const Load& load, uint32_t seed, uint32_t target) {
   };
   while (now < 120000000) {
     if (target) assert(available == queue.depth());
-    const uint64_t late = due && now > due ? now - due : 0;
-    auto plan = queue.Plan(nominal, late);
-    if (!target) assert(plan.pump && plan.delay_us == nominal);
-    assert(plan.delay_us >= nominal * 3 / 10 &&
-           plan.delay_us <= nominal * 12 / 10);
     const uint64_t fire = std::max(now, due > 400 ? due - 400 : 0);
-    due = std::max(due, now) + plan.delay_us;
+    if (!target) due = std::max(due, now) + nominal;
     advance(fire + rng() % load.jitter);
-    if (!plan.pump) {
+    bool pump = true;
+    if (target) {
+      auto base = std::max(now, due);
+      pump = queue.Schedule(nominal, now, due);
+      assert(due >= base + nominal * 3 / 10);
+      assert(due <= base + nominal * 12 / 10);
+      assert(!queue.urgent() || (pump && queue.depth() < 9));
+    }
+    if (!pump) {
       ++out.held;
       continue;
     }
@@ -136,7 +139,9 @@ Replay Run(const Load& load, uint32_t seed, uint32_t target) {
     if (queue.TakeStats(s)) {
       assert(s.frames == 1024 && s.low <= s.high);
       assert(s.avg_x100 >= s.low * 100 && s.avg_x100 <= s.high * 100);
-      assert(!s.errors && s.max_gap_us > 0);
+      assert(!s.errors && s.max_gap_us > 0 && s.elapsed_us > 0);
+      assert(s.decisions >= s.frames && s.unanswered <= s.decisions &&
+             s.rescues <= s.decisions - s.unanswered);
     }
   }
   out.duration_us = now;
@@ -151,6 +156,31 @@ int main() {
   for (int i=-16;i<=1024;++i) {
     assert(!RenderQueue::Target(title+1, i));
     assert(RenderQueue::Target(title, i)==unsigned(i>=6 && i<=24 ? i : 0));
+  }
+  // Simulate asynchronous submission while the worker was waiting. Only
+  // evidence of fresh production can request shorter recovery intervals.
+  RenderQueue direct;
+  direct.Configure(24);
+  uint64_t due = 0;
+  assert(direct.Schedule(5333, 500, due) && due == 5833);
+  for (unsigned i = 0; i < 8; ++i) direct.Submitted(i, 510 + i * 600);
+  for (unsigned i = 0; i < 6; ++i) direct.Completed();
+  assert(direct.Schedule(5333, 5833, due) && due == 7432 && direct.urgent());
+  for (unsigned n = 0; n < 512; ++n) {
+    const auto wake = due + 1000;
+    assert(direct.Schedule(5333, wake, due) && !direct.urgent());
+    assert(due == wake + 5333);
+  }
+  // Resuming cannot accumulate hundreds of overdue requests. Drain the
+  // stream, recover, then check that the emergency priority is released.
+  for (unsigned n = 0; n < 2; ++n) direct.Completed();
+  due += 10000000;
+  for (unsigned n = 0; n < 12; ++n) {
+    direct.Submitted(n, due);
+    const auto wake = due + 150;
+    assert(direct.Schedule(5333, wake, due));
+    assert(direct.urgent() == (n < 8));
+    assert(due > wake);
   }
   RenderQueue behind;
   assert(behind.Plan(5333, 1000).delay_us == 5333);

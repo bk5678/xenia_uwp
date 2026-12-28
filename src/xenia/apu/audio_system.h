@@ -11,6 +11,7 @@
 #define XENIA_APU_AUDIO_SYSTEM_H_
 
 #include <atomic>
+#include <mutex>
 
 #include "xenia/base/mutex.h"
 #include "xenia/base/threading.h"
@@ -94,7 +95,12 @@ class AudioSystem {
     std::mutex lock;
   } clients_[kMaximumClientCount] = {};
 
-  uint32_t render_target_ = 0;
+  // Inner lock for publishing a live driver, scheduling and submitting.
+  // Do not enter guest code, allocate guest memory or tear down a driver
+  // under this lock. Lifecycle calls still use the global critical region.
+  std::mutex render_mutex_;
+  std::atomic<uint32_t> render_target_{0};
+  void RetireClient(size_t index);
   void ConfigureRenderQueue(AudioDriver* driver);
   int FindFreeClient();
 
@@ -103,7 +109,7 @@ class AudioSystem {
   // Event is always there in case we have no clients.
   std::unique_ptr<xe::threading::Event> pending_work_event_;
 
-  bool paused_ = false;
+  std::atomic<bool> paused_{false};
   threading::Fence pause_fence_;
   std::unique_ptr<threading::Event> resume_event_;
 };

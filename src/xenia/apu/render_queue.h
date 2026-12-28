@@ -64,9 +64,34 @@ class RenderQueue {
     return submitted_ - completed_.load(std::memory_order_relaxed);
   }
 
+  // Call on the worker at wake-up, with the client still registered.
+  // If the guest mixes asynchronously it may submit during the timed wait.
+  // Sampling here also avoids spending a deadline on an interrupted wait.
+  bool Schedule(uint64_t nominal_us, uint64_t now_us, uint64_t& due_us) {
+    const uint64_t late = due_us && now_us > due_us ? now_us - due_us : 0;
+    const auto before = observed_;
+    const Request request = Plan(nominal_us, late);
+    // At normal depth keep a small wake-up delay from becoming a permanent
+    // drift in the mix clock. A below-target Plan already accounts for it.
+    // Limit the correction to one half interval, once, with fresh audio.
+    if (late && late < nominal_us && request.delay_us >= nominal_us &&
+        request.pump && observed_ != before && depth() <= target_ + 1) {
+      now_us -= late < nominal_us / 2 ? late : nominal_us / 2;
+    }
+    due_us = (due_us > now_us ? due_us : now_us) + request.delay_us;
+    urgent_ = request.pump && observed_ != before &&
+              started_.load(std::memory_order_relaxed) &&
+              depth() < (urgent_ ? 9u : 5u);
+    return request.pump;
+  }
+
+  bool urgent() const { return urgent_; }
+
   Request Plan(uint64_t nominal_us, uint64_t late_us = 0) {
     if (!active()) return {nominal_us, true};
     nominal_us_ = nominal_us ? nominal_us : 1;
+    ++decisions_;
+    if (late_us > max_late_us_) max_late_us_ = late_us;
     const auto queued = depth();
     if (queued >= target_ + 4) {
       ++held_;
@@ -75,13 +100,22 @@ class RenderQueue {
     // A guest may signal another thread to submit audio. Wait for evidence
     // of a new buffer before speeding up. Never spin on a missing submission.
     if (observed_ == submitted_) {
+      ++unanswered_;
       return {nominal_us, true};
     }
     observed_ = submitted_;
     int percent = 100;
     if (queued < target_) {
       const auto deficit = target_ - queued;
-      percent -= 10 * static_cast<int>(deficit < 4 ? deficit : 4);
+      const uint32_t steps = started_.load(std::memory_order_relaxed) ? 7 : 4;
+      percent -= 10 * static_cast<int>(deficit < steps ? deficit : steps);
+      // Once the voice is playing, a nearly empty queue can run out in one
+      // mixer pass. Advance only after a real submission. This is scheduling
+      // headroom, never a change in the sample clock or frequency ratio.
+      if (queued <= 4 && started_.load(std::memory_order_relaxed)) {
+        percent = 30;
+        ++rescues_;
+      }
     } else if (queued > target_ + 1) {
       percent += 10 * static_cast<int>(queued - target_ - 1);
     }
@@ -92,7 +126,10 @@ class RenderQueue {
     // While under target, forgive at most half of this shortened interval.
     // Never accumulate debt through missing guest submissions or suspend.
     if (percent < 100 && late_us && late_us / nominal_us_ < 2) {
-      const uint64_t credit = late_us < delay / 2 ? late_us : delay / 2;
+      uint64_t cap = delay / 2;
+      const uint64_t floor = nominal_us * 3 / 10;
+      if (cap > delay - floor) cap = delay - floor;
+      const uint64_t credit = late_us < cap ? late_us : cap;
       return {delay > credit ? delay - credit : 1, true};
     }
     return {delay ? delay : 1, true};
@@ -105,7 +142,7 @@ class RenderQueue {
     ++submitted_;
     if (submitted_ == prime_ && !started_.load(std::memory_order_relaxed)) {
       started_.store(true, std::memory_order_relaxed);
-      last_us_ = now_us;
+      report_start_us_ = last_us_ = now_us;
       return true;
     }
     if (submitted_ > prime_ || started_.load(std::memory_order_relaxed)) {
@@ -127,14 +164,20 @@ class RenderQueue {
 
   struct Stats {
     uint32_t frames, low, high, avg_x100, empty, starved, errors, held;
-    uint64_t max_gap_us;
+    uint64_t max_gap_us, elapsed_us, max_late_us;
+    uint32_t decisions, unanswered, rescues;
   };
 
   bool TakeStats(Stats& out) {
     if (samples_ < 1024) return false;
     out = {samples_, low_, high_, sum_ * 100 / samples_, empty_,
            starved_.exchange(0, std::memory_order_relaxed),
-           errors_.exchange(0, std::memory_order_relaxed), held_, gap_us_};
+           errors_.exchange(0, std::memory_order_relaxed), held_, gap_us_,
+           last_us_ >= report_start_us_ ? last_us_ - report_start_us_ : 0,
+           max_late_us_, decisions_, unanswered_, rescues_};
+    report_start_us_ = last_us_;
+    max_late_us_ = 0;
+    decisions_ = unanswered_ = rescues_ = 0;
     samples_ = sum_ = high_ = empty_ = held_ = 0;
     low_ = UINT32_MAX;
     gap_us_ = 0;
@@ -171,6 +214,9 @@ class RenderQueue {
   uint32_t samples_ = 0, sum_ = 0, low_ = UINT32_MAX, high_ = 0;
   uint32_t empty_ = 0, held_ = 0;
   uint64_t gap_us_ = 0, last_us_ = 0;
+  bool urgent_ = false;
+  uint64_t report_start_us_ = 0, max_late_us_ = 0;
+  uint32_t decisions_ = 0, unanswered_ = 0, rescues_ = 0;
   std::atomic<uint32_t> completed_{0}, starved_{0}, errors_{0};
   std::atomic<bool> started_{false};
 };

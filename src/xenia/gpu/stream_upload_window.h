@@ -26,6 +26,7 @@ class StreamUploadWindow {
     uint32_t narrow = 0;
     uint32_t kept = 0;
     uint32_t sweeps = 0;
+    uint32_t halves = 0, conflicts = 0;
   };
 
   void BeginFrame(bool enabled) {
@@ -66,6 +67,23 @@ class StreamUploadWindow {
     } else if (b.split && same && age) {
       b.delay = uint8_t(b.delay / 2);
     }
+    // After four separate visits to one half of this sector, try
+    // keeping the other half live. Do not learn from multiple faults
+    // during a single frame. Back off quickly for a sequential writer.
+    const uint8_t half = uint8_t((requested >> 3) & 7);
+    const bool repeated = recent && half == b.half;
+    if (b.halved && !repeated && age <= 1) {
+      ++counts_.conflicts;
+      b.half_delay = uint16_t(std::min(512u, std::max(32u, 2u * b.half_delay)));
+      b.half_conflict = frame_;
+    }
+    if (!repeated || b.cooling) {
+      b.streak = 1;
+    } else if (age && b.streak < 4) {
+      ++b.streak;
+    }
+    b.half = half;
+    b.halved = false;
     b.seen = true;
     b.lane = uint8_t(lane);
     b.last = frame_;
@@ -78,11 +96,24 @@ class StreamUploadWindow {
 
     const uint64_t wide = (UINT64_MAX << (first & 63)) &
                           (UINT64_MAX >> (63 - (last & 63)));
-    const uint64_t extra = valid & wide & ~(uint64_t(0xFFFF) << (lane * 16));
+    uint32_t limit = 15;
+    const uint64_t live = valid & wide;
+    uint64_t extra = live & ~(uint64_t(0xFFFF) << (lane * 16));
+    if (b.streak >= 4 && age &&
+        frame_ - b.half_conflict >= b.half_delay) {
+      const uint64_t neighbor = live & (uint64_t(0xFF) << ((half ^ 1u) * 8));
+      // A few cheap extra pages are preferable to another fault.
+      if (std::popcount(neighbor) >= 4) {
+        limit = 7;
+        extra |= neighbor;
+        b.halved = true;
+        ++counts_.halves;
+      }
+    }
     // Do not split when there is little to reuse, or only one live page.
     if (!(extra & (extra - 1))) return;
-    first = std::max(first, requested & ~uint32_t(15));
-    last = std::min(last, requested | uint32_t(15));
+    first = std::max(first, requested & ~limit);
+    last = std::min(last, requested | limit);
     b.split = true;
     ++counts_.narrow;
     counts_.kept += uint32_t(std::popcount(extra));
@@ -92,6 +123,10 @@ class StreamUploadWindow {
   struct Block {
     uint32_t last = 0;
     uint32_t conflict = 0;
+    uint32_t half_conflict = 0;
+    uint16_t half_delay = 0;
+    uint8_t streak = 0, half = 0;
+    bool halved = false;
     uint8_t lane = 0;
     uint8_t delay = 0;
     bool seen = false;
