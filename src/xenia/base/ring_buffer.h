@@ -93,6 +93,13 @@ class RingBuffer {
   }
 
   void AdvanceRead(size_t count);
+
+  // For a validated contiguous region that ends strictly before the edge.
+  // The normal reader still owns the physical wrap and full-buffer case.
+  XE_FORCEINLINE void AdvanceReadLinear(ring_size_t bytes) {
+    xenia_assert(bytes < capacity_ - read_offset_ && bytes <= read_count());
+    read_offset_ += bytes;
+  }
   void AdvanceWrite(size_t count);
 
   struct ReadRange {

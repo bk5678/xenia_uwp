@@ -8,6 +8,9 @@
 #ifndef XENIA_GPU_PM4_DRAW_STREAM_H_
 #define XENIA_GPU_PM4_DRAW_STREAM_H_
 
+#include <cstddef>
+#include <type_traits>
+
 #include "xenia/gpu/pm4_register_run.h"
 
 #if XE_ARCH_AMD64
@@ -26,6 +29,12 @@ struct DrawStream {
   uint32_t writes = 0;
   uint32_t draws = 0;
   uint32_t skipped = 0;
+  uint32_t padding = 0;
+  uint32_t forwarded = 0;
+  // Zero is a one-word no-op in the extended path. A nonzero value has
+  // been read but not consumed. Dispatch it before any other command.
+  uint32_t header = 0;
+  bool failed = false;
 
   // The caller has validated the full register bank and the payload.
   // Compare and install short constants with the same byte swaps. Never
@@ -70,71 +79,129 @@ struct DrawStream {
     return Update::kUnsupported;
   }
 
-  template <typename Write, typename Draw, typename Advance>
+  static_assert((0x0BADF00Du & 0x8000u) != 0);  // Never a normal type 0.
+
+  template <typename Write, typename Draw, typename Advance,
+            typename Forward = std::nullptr_t>
   static DrawStream Consume(uint8_t* ptr, uint32_t available, bool bin_visible,
-                            Write write, Draw draw, Advance advance) {
+                            Write write, Draw draw, Advance advance,
+                            Forward forward = nullptr) {
+    constexpr bool extended = !std::is_same_v<Forward, std::nullptr_t>;
     DrawStream out;
     if (reinterpret_cast<uintptr_t>(ptr) & 3u) return out;
-    uint32_t pending = 0;
+    const uint32_t initial = available;
+    uint32_t committed = available;
     for (unsigned i = 0; available >= 8 && i < 256; ++i) {
       const uint32_t packet = RegisterRun::Read(ptr);
       const uint32_t count = ((packet >> 16) & 0x3FFFu) + 1;
       const uint32_t size = (count + 1) * 4;
-      if (size > available || !packet || packet == 0xCDCDCDCDu ||
-          packet == 0x0BADF00Du) {
+      if ((packet >> 30) != 3) {
+        // Type 0 has no opcode, offset word or predicate. Preserve index
+        // bit 0. Keep the common linear write independent of padding.
+        const uint32_t first = packet & 0x7FFFu;
+        if (!(packet & 0xC0008000u) && size <= available &&
+            RegisterRun::Supported(first, count)) {
+          write(first, reinterpret_cast<uint32_t*>(ptr + 4), count);
+          ++out.writes;
+          ptr += size;
+          available -= size;
+          continue;
+        }
+        // Type 2 has no count field. Both cases take the one-word no-op
+        // branch without tracing. Repeat writes and special registers do not.
+        if (extended && (!packet || (packet >> 30) == 2)) {
+          ++out.padding;
+          ptr += 4;
+          available -= 4;
+          continue;
+        }
+        out.header = packet;
         break;
       }
-      const bool type3 = (packet >> 30) == 3;
+      if (size > available || packet == 0xCDCDCDCDu) {
+        out.header = packet;
+        break;
+      }
       const uint32_t opcode = (packet >> 8) & 0x7Fu;
       const bool token = opcode == xenos::PM4_DRAW_INDX;
-      const bool draw_packet =
-          type3 && (token || opcode == xenos::PM4_DRAW_INDX_2);
-      const bool nop = type3 && opcode == xenos::PM4_NOP;
-      // Only type 3 has a bin predicate. Preserve bit 0 of a type 0 index.
-      const uint32_t plain = type3 ? packet & ~1u : packet;
-      if (!draw_packet && !nop && !RegisterRun::Candidate(plain)) break;
-      if (nop || (type3 && (packet & 1u) && !bin_visible)) {
-        // Padding and rejected packets must never read a payload.
+      const bool draw_packet = token || opcode == xenos::PM4_DRAW_INDX_2;
+      const bool nop = opcode == xenos::PM4_NOP;
+      const uint32_t plain = packet & ~1u;
+      const bool hidden = (packet & 1u) && !bin_visible;
+      if (!draw_packet && !nop && !RegisterRun::Candidate(plain)) {
+        if constexpr (extended) {
+          // Forward only exact payloads. Let the original handler
+          // read memory at execution time and consume its own payload.
+          if ((opcode == xenos::PM4_LOAD_ALU_CONSTANT && count == 3) ||
+              (opcode == xenos::PM4_IM_LOAD && count == 2) ||
+              (opcode == xenos::PM4_INVALIDATE_STATE && count == 1)) {
+            if (hidden) {
+              ++out.skipped;
+            } else {
+              advance(committed - available + 4);
+              committed = available - size;
+              ++out.forwarded;
+              if (!forward(opcode, packet, count)) {
+                out.bytes = initial - committed;
+                out.failed = true;
+                return out;
+              }
+            }
+            ptr += size;
+            available -= size;
+            continue;
+          }
+        }
+        out.header = packet;
+        break;
+      }
+      if (nop || hidden) {
         ++out.skipped;
       } else if (draw_packet) {
         const uint32_t header_words = token ? 2u : 1u;
-        if (count < header_words) break;
+        if (count < header_words) {
+          out.header = packet;
+          break;
+        }
         const uint8_t* values = ptr + header_words * 4;
         reg::VGT_DRAW_INITIATOR initiator;
         initiator.value = RegisterRun::Read(values);
         uint32_t base = 0;
         reg::VGT_DMA_SIZE dma{};
         if (initiator.source_select == xenos::SourceSelect::kDMA) {
-          if (count != header_words + 2) break;
+          if (count != header_words + 2) {
+            out.header = packet;
+            break;
+          }
           base = RegisterRun::Read(values + 4);
           dma.value = RegisterRun::Read(values + 8);
         } else if (initiator.source_select != xenos::SourceSelect::kAutoIndex ||
                    count != header_words) {
+          out.header = packet;
           break;
         }
-        advance(pending + size);
-        pending = 0;
+        advance(committed - available + size);
+        committed = available - size;
         ++out.draws;
-        out.bytes += size;
-        if (!draw(initiator, base, dma, token)) return out;
-        ptr += size;
-        available -= size;
-        continue;
+        if (!draw(initiator, base, dma, token)) {
+          out.bytes = initial - committed;
+          return out;
+        }
       } else {
         uint32_t first, words;
         uint8_t* payload;
         if (!RegisterRun::Decode(plain, ptr, count, first, words, payload)) {
+          out.header = packet;
           break;
         }
         write(first, reinterpret_cast<uint32_t*>(payload), words);
         ++out.writes;
       }
-      pending += size;
-      out.bytes += size;
       ptr += size;
       available -= size;
     }
-    if (pending) advance(pending);
+    if (committed != available) advance(committed - available);
+    out.bytes = initial - available;
     return out;
   }
 };

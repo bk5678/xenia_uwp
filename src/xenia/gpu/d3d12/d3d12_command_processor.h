@@ -245,6 +245,9 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool draw_stream_enabled_ = false;
   uint64_t stream_draws_read_ = 0;
   uint64_t stream_skipped_ = 0;
+  uint64_t stream_handoffs_ = 0;
+  uint64_t stream_forwarded_ = 0;
+  uint64_t stream_padding_ = 0;
   /*helper functions for WriteRegistersFromMem*/
   XE_FORCEINLINE
   void WriteShaderConstantsFromMem(uint32_t start_index, uint32_t* base,

@@ -2374,6 +2374,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
     run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
+    stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
     packet_budget_ = {};
     packet_runs_ = false;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
@@ -2544,7 +2545,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "worst_draws={} worst_uploads={} worst_pages={} "
              "joined_draws={} kept_targets={} kept_scales={} mode_batches={} "
              "indirect_ready={} indirect_groups={} indirect_updates={} "
-             "indirect_direct={} indirect_replaced={} indirect_restores={}",
+             "indirect_direct={} indirect_replaced={} indirect_restores={} "
+             "stream_handoffs={} stream_forwarded={} stream_padding={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2604,7 +2606,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              waw_window_.modes.batches, uint32_t(use_indirect_),
              indirect.groups, indirect.updates, indirect.fallbacks,
              uint64_t(indirect.groups) * IndirectTriangles::kDraws,
-             indirect.restores);
+             indirect.restores, stream_handoffs_, stream_forwarded_,
+             stream_padding_);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       joined_draws_ = kept_targets_ = kept_scales_ = 0;
       read_only_reuses_ = 0;
@@ -2613,6 +2616,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
       run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
+      stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
       packet_budget_.ResetCounters();
       native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
@@ -7240,7 +7244,9 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
   // Leave the initial full-ring case and the physical wrap to the regular
   // reader. In particular, a full indirect buffer starts with read_count 0.
   const uint32_t available = reader_.read_count();
-  if (left < 12 || available < 8) return false;
+  if (left < 12 || available < 8) {
+    return ExecutePacketInternal<false>();
+  }
   auto* start = reader_.buffer() + pos;
   const auto batch = DrawStream::Consume(
       start, std::min(left - 4, available), (bin_select_ & bin_mask_) != 0,
@@ -7300,13 +7306,31 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
         }
         return draw_stream_enabled_ && !trace_writer_.is_open();
       },
-      [this](uint32_t bytes) { reader_.AdvanceRead(bytes); });
-  if (!batch.bytes) return false;
+      [this](uint32_t bytes) { reader_.AdvanceReadLinear(bytes); },
+      [this](uint32_t opcode, uint32_t packet, uint32_t count) {
+        if (opcode == xenos::PM4_LOAD_ALU_CONSTANT) {
+          return ExecutePacketType3_LOAD_ALU_CONSTANT(packet, count);
+        }
+        if (opcode == xenos::PM4_IM_LOAD) {
+          return ExecutePacketType3_IM_LOAD(packet, count);
+        }
+        return ExecutePacketType3_INVALIDATE_STATE(packet, count);
+      });
   register_groups_ += batch.writes != 0;
   register_packets_ += batch.writes;
   stream_draws_read_ += batch.draws;
   stream_skipped_ += batch.skipped;
-  return true;
+  stream_padding_ += batch.padding;
+  stream_forwarded_ += batch.forwarded;
+  if (batch.failed) return false;
+  if (batch.header) {
+    // Deliver the inspected header once, after all earlier writes. Its
+    // payload still uses all normal count, wrap, tracing and error checks.
+    ++stream_handoffs_;
+    reader_.AdvanceReadLinear(4);
+    return ExecutePacketInternal<false, true>(batch.header);
+  }
+  return batch.bytes != 0 || ExecutePacketInternal<false>();
 }
 
 bool D3D12CommandProcessor::WriteRegisterRun(uint32_t packet) {

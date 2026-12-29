@@ -8,8 +8,8 @@ virtual uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index)
     XE_RESTRICT PM4_OVERRIDE;
 virtual bool ExecutePacket() PM4_OVERRIDE;
 bool ExecutePacketRange();
-template <bool group_registers>
-bool ExecutePacketInternal();
+template <bool group_registers, bool supplied_header = false>
+bool ExecutePacketInternal(uint32_t packet = 0);
 
 public:
 void ExecutePacket(uint32_t ptr, uint32_t count);

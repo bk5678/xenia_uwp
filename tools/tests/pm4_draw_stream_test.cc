@@ -224,8 +224,136 @@ void CheckConstantUpdates() {
   }
   std::puts("PASS register updates, isolated changes and exact boundaries");
 }
+// Independent event and position expectations for the extended release path.
+void CheckForwarding() {
+  std::mt19937 rng(9283);
+  uint64_t handoffs = 0, forwarded = 0, padded = 0;
+  for (uint32_t trial = 0; trial < 8192; ++trial) {
+    const bool visible = (trial & 1) != 0;
+    Words data, expected, actual;
+    auto push = [&](uint32_t value) { data.push_back(xe::byte_swap(value)); };
+    uint32_t pad = 0, indirect = 0, skipped = 0, draws = 0, writes = 0;
+    for (uint32_t i = 0; i < 64; ++i) {
+      const uint32_t kind = rng() % 7;
+      const bool pred = (rng() & 1) != 0;
+      if (kind == 0) {
+        push(rng() & 1 ? 0u : (0x80000000u | (rng() & 0x3FFFFFFFu)));
+        ++pad;
+      } else if (kind <= 3) {
+        uint32_t op = kind == 1 ? PM4_INVALIDATE_STATE
+                                 : kind == 2 ? PM4_IM_LOAD : PM4_LOAD_ALU_CONSTANT;
+        uint32_t h = Type3(op, kind, pred);
+        push(h);
+        const bool reject = pred && !visible;
+        if (!reject) {
+          ++indirect;
+          expected.insert(expected.end(), {h, uint32_t(data.size())});
+        } else {
+          ++skipped;
+        }
+        for (uint32_t j = 0; j < kind; ++j) {
+          uint32_t value = rng();
+          push(value);
+          if (!reject) expected.push_back(value);
+        }
+      } else if (kind == 4) {
+        uint32_t index = 0x4000u + (rng() % 512);
+        uint32_t value = rng();
+        push(index);
+        push(value);
+        expected.insert(expected.end(), {index, value});
+        ++writes;
+      } else if (kind == 5) {
+        push(Type3(PM4_NOP, 1, pred));
+        push(rng());
+        ++skipped;
+      } else {
+        reg::VGT_DRAW_INITIATOR init{};
+        init.source_select = SourceSelect::kAutoIndex;
+        push(Type3(PM4_DRAW_INDX_2, 1, pred));
+        push(init.value);
+        if (pred && !visible) {
+          ++skipped;
+        } else {
+          expected.insert(expected.end(), {init.value, uint32_t(data.size())});
+          ++draws;
+        }
+      }
+    }
+    const uint32_t end = uint32_t(data.size());
+    // Disallowed packet, malformed count, unhandled state and wrap cases.
+    const uint32_t barriers[] = {
+        Type3(PM4_XE_SWAP, 3, true), Type3(PM4_INDIRECT_BUFFER, 2, false),
+        Type3(PM4_WAIT_REG_MEM, 6, false), Type3(PM4_SET_BIN_MASK, 2, false),
+        Type3(PM4_IM_LOAD, 1, false), Type3(PM4_LOAD_ALU_CONSTANT, 2, false),
+        Type3(PM4_INVALIDATE_STATE, 2, false), 0x000147FFu, 0xCDCDCDCDu,
+        0x0BADF00Du, 0x40000000u, 0x7FFFFFFFu, Type3(PM4_DRAW_INDX, 1, false)};
+    const uint32_t stop = barriers[trial % (sizeof(barriers) / 4)];
+    push(stop);
+    for (unsigned i = 0; i < 8; ++i) push(rng());
+    uint32_t pos = 0;
+    auto batch = DrawStream::Consume(
+        reinterpret_cast<uint8_t*>(data.data()), uint32_t(data.size()) * 4,
+        visible,
+        [&](uint32_t index, uint32_t* values, uint32_t length) {
+          assert(length == 1);
+          actual.insert(actual.end(), {index, xe::byte_swap(*values)});
+        },
+        [&](reg::VGT_DRAW_INITIATOR init, uint32_t, reg::VGT_DMA_SIZE, bool token) {
+          assert(!token);
+          actual.insert(actual.end(), {init.value, pos});
+          return true;
+        },
+        [&](uint32_t n) {
+          assert(n && !(n & 3));
+          pos += n / 4;
+          assert(pos <= end);
+        },
+        [&](uint32_t op, uint32_t h, uint32_t count) {
+          assert(pos && xe::byte_swap(data[pos - 1]) == h);
+          assert(op == ((h >> 8) & 127) && pos + count <= end);
+          actual.insert(actual.end(), {h, pos});
+          for (uint32_t j = 0; j < count; ++j) {
+            actual.push_back(xe::byte_swap(data[pos++]));
+          }
+          return true;
+        });
+    assert(pos == end && batch.bytes == 4 * end && batch.header == stop);
+    assert(!batch.failed && actual == expected && batch.padding == pad &&
+           batch.forwarded == indirect && batch.skipped == skipped &&
+           batch.draws == draws && batch.writes == writes);
+    ++handoffs;
+    forwarded += indirect;
+    padded += pad;
+  }
+  // Callback failure and a callback changing the next header are both legal.
+  for (int fail = 0; fail < 2; ++fail) {
+    Words commands(12, 0);
+    commands[0] = xe::byte_swap(Type3(PM4_IM_LOAD, 2, false));
+    uint32_t stop = Type3(PM4_INDIRECT_BUFFER, 2, false);
+    uint32_t pos = 0;
+    auto batch = DrawStream::Consume(
+        reinterpret_cast<uint8_t*>(commands.data()), 48, true,
+        [](uint32_t, uint32_t*, uint32_t) { assert(false); },
+        [](auto, auto, auto, bool) { assert(false); return false; },
+        [&](uint32_t bytes) { pos += bytes / 4; },
+        [&](uint32_t, uint32_t, uint32_t n) {
+          assert(pos == 1 && n == 2);
+          pos += n;
+          commands[pos] = xe::byte_swap(stop);
+          return !fail;
+        });
+    assert(batch.failed == bool(fail) && batch.forwarded == 1 &&
+           batch.header == (fail ? 0 : stop) && pos == 3 && batch.bytes == 12);
+  }
+  std::printf("PASS stream 524288 packets, %llu handoffs, %llu forwards, %llu padding words\n",
+              static_cast<unsigned long long>(handoffs),
+              static_cast<unsigned long long>(forwarded),
+              static_cast<unsigned long long>(padded));
+}
 }  // namespace
 int main() {
+  CheckForwarding();
   CheckConstantUpdates();
   CheckOrdering();
   CheckBoundaries();

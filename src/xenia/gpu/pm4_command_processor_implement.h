@@ -266,11 +266,11 @@ bool COMMAND_PROCESSOR::ExecutePacketRange() {
 #if defined(XE_D3D12_PACKET_RUNS) && defined(NDEBUG)
   if (draw_stream_enabled_ && !trace_writer_.is_open()) {
     do {
-      if (draw_stream_enabled_ && !trace_writer_.is_open() &&
-          COMMAND_PROCESSOR::ExecuteDrawStream()) {
-        continue;
+      if (draw_stream_enabled_ && !trace_writer_.is_open()) {
+        if (!COMMAND_PROCESSOR::ExecuteDrawStream()) return false;
+      } else if (!COMMAND_PROCESSOR::ExecutePacketInternal<false>()) {
+        return false;
       }
-      if (!COMMAND_PROCESSOR::ExecutePacketInternal<false>()) return false;
     } while (reader_.read_count());
     return true;
   }
@@ -291,14 +291,18 @@ bool COMMAND_PROCESSOR::ExecutePacket() {
   return COMMAND_PROCESSOR::ExecutePacketInternal<false>();
 }
 
-template <bool group_registers>
-bool COMMAND_PROCESSOR::ExecutePacketInternal() {
+template <bool group_registers, bool supplied_header>
+bool COMMAND_PROCESSOR::ExecutePacketInternal(uint32_t packet) {
 #if XE_ENABLE_PM4_DISASM == 1
   if (cvars::disassemble_pm4 && logging::ShouldLog(LogLevel::Debug)) {
     COMMAND_PROCESSOR::DisassembleCurrentPacket();
   }
 #endif
-  const uint32_t packet = reader_.ReadAndSwap<uint32_t>();
+  // The release draw stream may have read this exact header while
+  // looking for the end of a run. It never supplies a payload.
+  if constexpr (!supplied_header) {
+    packet = reader_.ReadAndSwap<uint32_t>();
+  }
   const uint32_t packet_type = packet >> 30;
 
 #if defined(XE_D3D12_PACKET_RUNS) && defined(NDEBUG)
