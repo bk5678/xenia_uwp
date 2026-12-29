@@ -150,13 +150,13 @@ class StreamUploadWindow {
     if (local_ && remaining_ && age && b.visits >= 6 &&
         frame_ - b.last_miss >= b.cooldown &&
         frame_ - b.half_conflict >= b.half_delay) {
-      const uint32_t small = b.visits >= 12 ? 1u : 3u;
-      const uint64_t affected = uint64_t(small == 1 ? 3u : 15u)
-                                << ((requested & 63u) & ~small);
+      const uint32_t span_mask = b.visits >= 12 ? 1u : 3u;
+      const uint64_t affected = uint64_t(span_mask == 1 ? 3u : 15u)
+                                << ((requested & 63u) & ~span_mask);
       const uint64_t earlier = (extra & (extra - 1)) ? extra : 0;
       const uint64_t retained = live & ~(affected | earlier);
       if (retained & (retained - 1)) {
-        limit = small;
+        limit = span_mask;
         b.retained = retained;
         extra |= retained;
         --remaining_;
