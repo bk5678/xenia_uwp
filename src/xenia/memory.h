@@ -304,7 +304,8 @@ class PhysicalHeap : public BaseHeap {
   void EnableAccessCallbacksLocked(const global_unique_lock_type& global_lock,
                                    uint32_t physical_address, uint32_t length,
                                    bool enable_invalidation_notifications,
-                                   bool enable_data_providers);
+                                   bool enable_data_providers,
+                                   bool stream_write = false);
   void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
                              bool enable_invalidation_notifications,
                              bool enable_data_providers);

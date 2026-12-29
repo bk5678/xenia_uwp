@@ -149,8 +149,12 @@ class GeometryUpload {
     // only the previous actual geometry footprint, with a conservative
     // three-visit intersection after speculative pages go unused.
     const uint16_t demand = h.cooldown ? h.stable : h.prior;
+    // A stable sector can have only two or three revoked pages left
+    // after selective write invalidation, even if the geometry uses a
+    // larger range overall. Group that short run only after three actual
+    // split requests. Valid and GPU-owned neighbours still break the run.
     const bool split = !h.cooldown && (h.split_history & 7) == 7 &&
-                       h.stable == h.prior && std::popcount(demand) <= 3;
+                       h.stable == h.prior;
     if (!split && std::popcount(demand) < (h.cooldown ? 8 : 4)) return request;
     const uint64_t mask = (uint64_t(demand) << (a & 48)) &
                           f.revoked & ~(valid | gpu_written);

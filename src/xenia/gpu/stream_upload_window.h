@@ -27,13 +27,22 @@ class StreamUploadWindow {
     uint32_t kept = 0;
     uint32_t sweeps = 0;
     uint32_t halves = 0, conflicts = 0;
+    uint32_t local = 0, local_kept = 0, local_conflicts = 0;
   };
 
-  void BeginFrame(bool enabled) {
-    if (enabled != enabled_) {
+  void BeginFrame(bool enabled, bool local = false) {
+    local = local && enabled;
+    if (enabled != enabled_ || local_ != local) {
       history_.fill({});
       enabled_ = enabled;
+      local_ = local;
+      allowance_ = 4;
+      backoff_ = 0;
+    } else if (local && remaining_ == 0 && !backoff_ && allowance_ < 32) {
+      ++allowance_;
     }
+    remaining_ = backoff_ ? 0u : allowance_;
+    if (backoff_) --backoff_;
     ++frame_;
     if (enabled) ++counts_.frames;
   }
@@ -82,6 +91,31 @@ class StreamUploadWindow {
     } else if (age && b.streak < 4) {
       ++b.streak;
     }
+    // Limit how far a recurring *first* write revokes previously valid
+    // data. The pages left alone retain their watches. If the writer
+    // reaches them, the original callback still runs. Do not count repeated
+    // faults in the same frame as evidence of a stable producer.
+    if (local_) {
+      const uint8_t pair = uint8_t((requested & 63u) >> 1);
+      if (b.retained && age <= 1 &&
+          (b.retained & (uint64_t(1) << (requested & 63)))) {
+        ++counts_.local_conflicts;
+        b.last_miss = frame_;
+        b.cooldown = uint16_t(std::min(512u, std::max(32u, 2u * b.cooldown)));
+        // Stop trying smaller windows on this frame. On two consecutive
+        // faults across producers, give the old policy a longer turn.
+        if (!remaining_) backoff_ = 16;
+        remaining_ = 0;
+        allowance_ = std::max(1u, allowance_ / 2);
+      }
+      b.retained = 0;
+      if (!repeated || b.cooling || pair != b.pair) {
+        b.visits = 1;
+      } else if (age && b.visits < 12) {
+        ++b.visits;
+      }
+      b.pair = pair;
+    }
     b.half = half;
     b.halved = false;
     b.seen = true;
@@ -110,6 +144,26 @@ class StreamUploadWindow {
         ++counts_.halves;
       }
     }
+    // After six independent visits to the same page pair, narrow to
+    // four pages. After twelve, try two. Don't pay for a second trap just
+    // to save one page. Never enlarge the original safe interval.
+    if (local_ && remaining_ && age && b.visits >= 6 &&
+        frame_ - b.last_miss >= b.cooldown &&
+        frame_ - b.half_conflict >= b.half_delay) {
+      const uint32_t small = b.visits >= 12 ? 1u : 3u;
+      const uint64_t affected = uint64_t(small == 1 ? 3u : 15u)
+                                << ((requested & 63u) & ~small);
+      const uint64_t earlier = (extra & (extra - 1)) ? extra : 0;
+      const uint64_t retained = live & ~(affected | earlier);
+      if (retained & (retained - 1)) {
+        limit = small;
+        b.retained = retained;
+        extra |= retained;
+        --remaining_;
+        ++counts_.local;
+        counts_.local_kept += uint32_t(std::popcount(retained));
+      }
+    }
     // Do not split when there is little to reuse, or only one live page.
     if (!(extra & (extra - 1))) return;
     first = std::max(first, requested & ~limit);
@@ -121,6 +175,10 @@ class StreamUploadWindow {
 
  private:
   struct Block {
+    uint64_t retained = 0;
+    uint32_t last_miss = 0;
+    uint16_t cooldown = 0;
+    uint8_t pair = 0, visits = 0;
     uint32_t last = 0;
     uint32_t conflict = 0;
     uint32_t half_conflict = 0;
@@ -138,6 +196,8 @@ class StreamUploadWindow {
   std::array<Block, 2048> history_{};
   Counts counts_;
   uint32_t frame_ = 0;
+  uint32_t allowance_ = 4, remaining_ = 0, backoff_ = 0;
+  bool local_ = false;
   bool enabled_ = false;
 };
 

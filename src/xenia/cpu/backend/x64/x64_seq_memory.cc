@@ -10,9 +10,11 @@
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
 #include "xenia/cpu/backend/x64/x64_op.h"
@@ -1159,28 +1161,47 @@ bool X64Emitter::TryAddressAdd(const hir::Instr* add) {
   return true;
 }
 
-// A guest command packet is often assembled with consecutive offset
-// stores using one unmodified base. Keep the individual stores in source
-// order (including overlapping writes); share only the address calculation.
-// All eligibility and MMIO tests run during translation.
-static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
+// Consecutive field reads and command writes can share the same base.
+// Keep individual memory operations, source locations, GPR updates and
+// any overlapping writes in their original order. Never widen a read.
+static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
                         const word_access::Access& initial, const I64Op& base,
                         bool movbe, const hir::Instr** after) {
   using namespace xe::cpu::hir;
-  if (base.is_constant || !initial.store ||
-      initial.memory->opcode->num != OPCODE_STORE_OFFSET ||
-      !initial.end->next ||
-      initial.end->next->opcode->num != OPCODE_SOURCE_OFFSET) {
+  if (base.is_constant) return false;
+  const bool writes = initial.store;
+  const auto* base_value = initial.memory->src1.value;
+  // A load may put its result in the register holding the base on its
+  // last use. The slow path recomputes each address, so stop there too.
+  auto replaces_base = [base_value](const word_access::Access& a) {
+    return !a.store && a.value->reg.index == base_value->reg.index;
+  };
+  auto commit = [](const word_access::Access& a) -> const Instr* {
+    const auto* s = a.end->next;
+    if (!s || s->opcode->num != OPCODE_STORE_CONTEXT || s->flags ||
+        s->backend_flags || s->block != a.memory->block ||
+        s->src2.value != a.value) {
+      return nullptr;
+    }
+    const size_t slot = s->src1.offset - offsetof(ppc::PPCContext, r);
+    return slot < 32 * 8 && !(slot & 7) ? s : nullptr;
+  };
+  const auto* initial_commit = writes ? nullptr : commit(initial);
+  if (!writes && (!initial_commit || replaces_base(initial) ||
+                  IsPossibleMMIOInstruction(e, initial.memory))) {
     return false;
   }
-  struct Store {
+  const auto* next = (writes ? initial.end : initial_commit)->next;
+  if (!next || next->opcode->num != OPCODE_SOURCE_OFFSET) return false;
+  struct Operation {
     const Instr* location;
     const Instr* load;
+    const Instr* writeback;
     word_access::Access access;
     int32_t displacement;
   };
   struct Run {
-    Store items[16];
+    Operation items[16];
     uint32_t count;
   };
   const auto* location = first->prev;
@@ -1198,9 +1219,8 @@ static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
   int32_t lo = offset(initial), hi = lo;
   if (lo < -32768 || lo > 32767) return false;
   Run run{};
-  run.items[0] = {location, nullptr, initial, lo};
+  run.items[0] = {location, nullptr, initial_commit, initial, lo};
   run.count = 1;
-  const auto* next = initial.end->next;
   while (run.count < 16 && next && next->block == first->block &&
          next->opcode->num == OPCODE_SOURCE_OFFSET &&
          !next->backend_flags && !next->flags && next->next) {
@@ -1209,6 +1229,7 @@ static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
     if (!word_access::Match(next->next, a, X64Emitter::GPR_COUNT)) {
       // A source reused by later instructions keeps its full context
       // read in its assigned GPR, even on the address-wrap fallback.
+      if (!writes) break;
       load = next->next;
       if (load->opcode->num != OPCODE_LOAD_CONTEXT) break;
       const size_t slot = load->src1.offset - offsetof(ppc::PPCContext, r);
@@ -1223,22 +1244,29 @@ static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
         break;
       }
     }
-    if (!a.store || a.memory->opcode->num != OPCODE_STORE_OFFSET ||
-        a.memory->src1.value != initial.memory->src1.value ||
+    if (a.store != writes ||
+        a.memory->opcode->num != initial.memory->opcode->num ||
+        a.memory->src1.value != base_value ||
         a.memory->block != first->block ||
-        (a.width == INT32_TYPE && IsPossibleMMIOInstruction(e, a.memory))) {
+        ((!writes || a.width == INT32_TYPE) &&
+         IsPossibleMMIOInstruction(e, a.memory))) {
       break;
     }
+    const auto* writeback = writes ? nullptr : commit(a);
+    if (!writes && !writeback) break;
     int32_t disp = offset(a);
     if (disp < -32768 || disp > 32767) break;
     lo = std::min(lo, disp);
     hi = std::max(hi, disp);
-    run.items[run.count++] = {next, load, a, disp};
-    next = a.end->next;
+    run.items[run.count++] = {next, load, writeback, a, disp};
+    next = (writes ? a.end : writeback)->next;
+    if (replaces_base(a)) break;
   }
-  if (run.count < 3) return false;
-  auto emit_store = [](X64Emitter& host, const Store& s, int32_t offset,
-                       bool use_movbe) {
+  // The mixed-address fallback also has to carry the GPR stores for
+  // reads. Restrict it to longer sequences to cover that extra code cost.
+  if (run.count < (writes ? 3u : 6u)) return false;
+  auto emit_access = [](X64Emitter& host, const Operation& s, int32_t offset,
+                        bool use_movbe) {
     if (s.load) {
       Xbyak::Reg64 dest;
       host.SetupReg(s.load->dest, dest);
@@ -1246,6 +1274,12 @@ static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
     }
     word_access::Emit(host, s.access, host.GetMembaseReg() + host.rdx + offset,
                       use_movbe);
+    if (s.writeback) {
+      Xbyak::Reg64 result;
+      host.SetupReg(s.access.value, result);
+      host.mov(host.qword[host.GetContextReg() + s.writeback->src1.offset],
+               result);
+    }
   };
   const auto src = base.reg();
   auto& resume = e.NewCachedLabel();
@@ -1261,7 +1295,7 @@ static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
     uint32_t span = uint32_t(hi - lo);
     auto& ready = e.NewCachedLabel();
     auto& mixed = e.NewCachedLabel();
-    auto& high = e.AddToTail([run, src, span, movbe, emit_store, &ready, &mixed, &resume](
+    auto& high = e.AddToTail([run, src, span, movbe, emit_access, &ready, &mixed, &resume](
                                 X64Emitter& t, Xbyak::Label& label) {
       t.L(label);
       t.lea(t.eax, t.ptr[t.rdx - int32_t(span)]);
@@ -1282,7 +1316,7 @@ static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
         t.jb(low, t.T_SHORT);
         Do0x1000Add(t, t.edx);
         t.L(low);
-        emit_store(t, s, 0, movbe);
+        emit_access(t, s, 0, movbe);
       }
       t.jmp(resume, t.T_NEAR);
     });
@@ -1298,10 +1332,18 @@ static bool TryStoreRun(X64Emitter& e, const hir::Instr* first,
   for (uint32_t i = 0; i != run.count; ++i) {
     const auto& s = run.items[i];
     if (i) e.MarkSourceOffset(s.location);
-    emit_store(e, s, s.displacement - hi, movbe);
+    emit_access(e, s, s.displacement - hi, movbe);
   }
   e.L(resume);
   *after = next;
+  if (!writes) {
+    // This counter only runs during translation, never in guest machine code.
+    static std::atomic<uint32_t> reads{0};
+    const auto n = reads.fetch_add(run.count, std::memory_order_relaxed);
+    if (!n || (n >> 12) != ((n + run.count) >> 12)) {
+      XELOGI("PPC: grouped word load sites={}", n + run.count);
+    }
+  }
   return true;
 }
 
@@ -1318,8 +1360,8 @@ bool X64Emitter::TryWordAccess(const hir::Instr* first,
   base.Load(access.memory->src1);
   const auto opcode = access.memory->opcode->num;
   const bool movbe = IsFeatureEnabled(kX64EmitMovbe);
-  if (opcode == OPCODE_STORE_OFFSET &&
-      TryStoreRun(*this, first, access, base, movbe, after)) {
+  if ((opcode == OPCODE_STORE_OFFSET || opcode == OPCODE_LOAD_OFFSET) &&
+      TryOffsetRun(*this, first, access, base, movbe, after)) {
     return true;
   }
   if (opcode == OPCODE_LOAD_OFFSET || opcode == OPCODE_STORE_OFFSET) {

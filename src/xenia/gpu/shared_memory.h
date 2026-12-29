@@ -88,7 +88,9 @@ class SharedMemory {
     if (!enabled && !stream_uploads_) return;
     auto lock = global_critical_region_.Acquire();
     stream_uploads_ = enabled;
-    stream_window_.BeginFrame(enabled);
+    const bool local_writes = geometry && page_size_log2_ == 12 &&
+                              memory_invalidation_callback_handle_;
+    stream_window_.BeginFrame(enabled, local_writes);
     // An aligned group fits entirely in the sparse allocation already made
     // by RequestRange, or in the permanently resident buffer.
     geometry_upload_.Begin(enabled && geometry && page_size_log2_ == 12 &&
@@ -115,6 +117,9 @@ class SharedMemory {
     uint64_t locked_scans = 0;
   };
   // Called only on the GPU command processor thread, like RequestRange.
+  const RangeRequestStats& PeekRangeRequestStats() const {
+    return range_request_stats_;
+  }
   RangeRequestStats ConsumeRangeRequestStats() {
     auto result = range_request_stats_;
     range_request_stats_ = {};

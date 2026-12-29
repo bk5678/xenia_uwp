@@ -20,6 +20,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/threading.h"
+#include "xenia/base/upload_watch.h"
 
 #include "xenia/cpu/mmio_handler.h"
 
@@ -684,11 +685,11 @@ void Memory::ArmPhysicalWriteWatchesLocked(
     const global_unique_lock_type& global_lock, uint32_t address,
     uint32_t length) {
   heaps_.vA0000000.EnableAccessCallbacksLocked(global_lock, address, length,
-                                               true, false);
+                                               true, false, true);
   heaps_.vC0000000.EnableAccessCallbacksLocked(global_lock, address, length,
-                                               true, false);
+                                               true, false, true);
   heaps_.vE0000000.EnableAccessCallbacksLocked(global_lock, address, length,
-                                               true, false);
+                                               true, false, true);
 }
 
 void Memory::EnablePhysicalMemoryAccessCallbacks(
@@ -2028,7 +2029,7 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,
 void PhysicalHeap::EnableAccessCallbacksLocked(
     const global_unique_lock_type& global_lock, uint32_t physical_address,
     uint32_t length, bool enable_invalidation_notifications,
-    bool enable_data_providers) {
+    bool enable_data_providers, bool stream_write) {
   assert_true(global_lock.owns_lock());
   assert_true(global_lock.mutex() == &global_critical_region_.mutex());
   (void)global_lock;
@@ -2060,6 +2061,27 @@ void PhysicalHeap::EnableAccessCallbacksLocked(
       system_page_shift_;
   system_page_last = std::min(system_page_last, system_page_count_ - 1);
   assert_true(system_page_first <= system_page_last);
+
+  if (stream_write && enable_invalidation_notifications &&
+      !enable_data_providers) {
+    auto& flags = system_page_flags_[system_page_first >> 6];
+    if (memory::TryArmUploadWatch(
+            system_page_first, system_page_last, system_page_shift_,
+            page_size_shift_, host_address_offset(),
+            flags.notify_on_invalidation, flags.notify_on_read,
+            [this](uint32_t page) {
+              return SystemPageGuestAccess(page) ==
+                     memory::PageAccess::kReadWrite;
+            },
+            [this](uint32_t first, uint32_t count) {
+              memory::Protect(membase_ + heap_base_ +
+                                  (first << system_page_shift_),
+                              count << system_page_shift_,
+                              memory::PageAccess::kReadOnly);
+            })) {
+      return;
+    }
+  }
 
   // Update callback flags for system pages and make their protection stricter
   // if needed.

@@ -2436,7 +2436,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       waw_cpu_baseline_valid_ = cpu_valid;
       waw_guest_thread_ticks_ = guest_cpu_ticks;
     }
-    if (waw_window_.AddSwap(now)) {
+    const auto& per_swap = shared_memory_->PeekRangeRequestStats();
+    if (waw_window_.AddSwap(now, per_swap.uploads, per_swap.uploaded_pages)) {
+      const auto& budget = waw_window_.budget.report;
       auto& sorted = waw_window_.intervals_ms;
       // Report tail latency and the actual number of missed frame budgets,
       // including isolated stalls invisible in the average and p95.
@@ -2521,7 +2523,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "stream_draw_packets={} stream_skipped={} "
              "register_groups={} register_packets={} short_draw_packets={} "
              "geometry_groups={} geometry_extra={} geometry_refused={} "
-             "write_halves={} write_conflicts={}",
+             "write_halves={} write_conflicts={} "
+             "local_writes={} local_kept={} local_conflicts={} "
+             "over_35_budget={} rolling_35_count={} rolling_35_misses={} "
+             "rolling_35_worst_ms={:.3f} "
+             "measured_draws={} measured_uploads={} measured_pages={} "
+             "late_draws={} late_uploads={} late_pages={} "
+             "worst_draws={} worst_uploads={} worst_pages={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2568,7 +2576,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              register_groups_, register_packets_,
              short_draw_packets_, range_stats.geometry_groups,
              range_stats.geometry_extra, range_stats.geometry_refused,
-             windows.halves, windows.conflicts);
+             windows.halves, windows.conflicts,
+             windows.local, windows.local_kept, windows.local_conflicts,
+             budget.over_target, budget.windows, budget.misses,
+             budget.worst_window_ms,
+             budget.measured.draws, budget.measured.uploads, budget.measured.pages,
+             budget.late.draws, budget.late.uploads, budget.late.pages,
+             budget.worst.draws, budget.worst.uploads, budget.worst.pages);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       resident_draw_count_ = read_only_reuses_ = 0;
       resident_attempts_ = resident_packets_ = 0;

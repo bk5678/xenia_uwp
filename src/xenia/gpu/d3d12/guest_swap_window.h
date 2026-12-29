@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 namespace xe::gpu::d3d12 {
@@ -20,6 +21,69 @@ struct GuestWaitCounter {
         Clock::now() - start).count();
     ++calls;
   }
+};
+
+// Measure from the swap timestamps already collected by the command thread.
+// A rolling window is not restarted at a log boundary. A 35-frame window
+// longer than a second missed the sustained target. The separate 30 FPS
+// deadline still catches a single stall even if the average is high.
+struct GuestFrameBudget {
+  static constexpr size_t kTarget = 35;
+  struct Work {
+    uint64_t draws = 0;
+    uint64_t uploads = 0;
+    uint64_t pages = 0;
+    void Add(const Work& more) {
+      draws += more.draws;
+      uploads += more.uploads;
+      pages += more.pages;
+    }
+  };
+  struct Report {
+    Work measured, late, worst;
+    uint32_t over_target = 0;
+    uint32_t windows = 0;
+    uint32_t misses = 0;
+    double worst_window_ms = 0;
+    double worst_frame_ms = -1;
+  } report;
+
+  void StartNext() {
+    report = {};
+    previous = {};
+  }
+
+  void Capture(double now, double before, Work cumulative) {
+    if (before >= 0.0) {
+      const double ms = now - before;
+      Work delta{cumulative.draws - previous.draws,
+                 cumulative.uploads - previous.uploads,
+                 cumulative.pages - previous.pages};
+      report.measured.Add(delta);
+      if (ms > 1000.0 / kTarget) ++report.over_target;
+      if (ms > 1000.0 / 30.0) report.late.Add(delta);
+      if (ms > report.worst_frame_ms) {
+        report.worst_frame_ms = ms;
+        report.worst = delta;
+      }
+    }
+    previous = cumulative;
+    if (valid == kTarget) {
+      const double elapsed = now - timestamps[cursor];
+      ++report.windows;
+      if (elapsed > 1000.0) ++report.misses;
+      report.worst_window_ms = std::max(report.worst_window_ms, elapsed);
+    } else {
+      ++valid;
+    }
+    timestamps[cursor] = now;
+    if (++cursor == kTarget) cursor = 0;
+  }
+
+ private:
+  std::array<double, kTarget> timestamps{};
+  size_t cursor = 0, valid = 0;
+  Work previous;
 };
 
 // Accessed only by the command processor thread. All inputs are host time.
@@ -39,7 +103,10 @@ struct GuestSwapWindow {
   double swap_work_ms = 0;
   double previous_ms = -1.0;
 
-  bool AddSwap(double now) {
+  GuestFrameBudget budget;
+
+  bool AddSwap(double now, uint64_t uploads = 0, uint64_t pages = 0) {
+    budget.Capture(now, previous_ms, {draws, uploads, pages});
     if (previous_ms >= 0.0) {
       intervals_ms[count++] = now - previous_ms;
     }
@@ -48,6 +115,7 @@ struct GuestSwapWindow {
   }
 
   void StartNext() {
+    budget.StartNext();
     count = 0;
     draws = 0;
     pending_pipeline_draws = 0;

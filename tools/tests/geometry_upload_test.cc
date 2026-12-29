@@ -21,7 +21,41 @@ static void Train(Plan& plan, uint32_t base) {
   plan.Invalidate(base, base + 15, UINT64_MAX, false);
 }
 
+static void CheckRevokedPairs() {
+  Plan p;
+  for (uint32_t base : {0u, 16u, 32u, 48u, 131056u}) {
+    for (unsigned n = 2; n <= 3; ++n) {
+      for (unsigned i = 0; i + n <= 16; ++i) {
+        p.Reset();
+        const uint32_t at = base + i;
+        const Span head{at, at}, expected{at, at + n - 1};
+        const uint64_t missing = ((uint64_t(1) << n) - 1) << (at & 63);
+        for (int frame = 0; frame < 4; ++frame) {
+          p.Begin(true);
+          p.Invalidate(at, at + n - 1, UINT64_MAX, false);
+          p.Observe(at, at);
+          const auto span = p.Plan(head, ~missing, 0);
+          assert(span == (frame < 3 ? head : expected));
+          for (uint32_t k = 0; k < 16; ++k) {
+            p.Observe(base + k, base + k);
+          }
+        }
+        const uint64_t blocker = uint64_t(1) << ((at + 1) & 63);
+        assert(p.Plan(head, ~missing | blocker, 0) == head);
+        assert(p.Plan(head, ~missing, blocker) == head);
+        p.Commit(head, expected);
+        p.Invalidate(at, at + n - 1, UINT64_MAX, false);
+        assert(p.Plan(head, ~missing, 0) == head);
+        p.Invalidate(at, at + n - 1, UINT64_MAX, true);
+        assert(p.Plan(head, ~missing, 0) == head);
+      }
+    }
+  }
+  std::puts("PASS short revoked ranges inside stable geometry sectors");
+}
+
 int main() {
+  CheckRevokedPairs();
   Plan p;
   std::mt19937_64 rng(83);
   for (unsigned tile = 0; tile < 8192; ++tile) {
