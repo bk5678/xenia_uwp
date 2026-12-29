@@ -651,9 +651,6 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t run_hits_ = 0;
   uint64_t depth_run_hits_ = 0;
   uint64_t run_serial_ = 0;
-  uint64_t run_geometry_uploads_ = 0;
-  uint64_t run_texture_updates_ = 0;
-  uint64_t run_refresh_retries_ = 0;
   uint32_t late_carry_ = 0;
   bool joined_primary_ = false;
   uint64_t joined_primaries_ = 0;
@@ -670,12 +667,8 @@ class D3D12CommandProcessor final : public CommandProcessor {
                         D3D12Shader* vs, D3D12Shader* ps);
   bool MatchTriangleRun(const RegisterFile& regs, DirectTriangleIndex& index,
                         D3D12Shader* vs, D3D12Shader* ps);
-  XE_NOINLINE bool RefreshTriangle(
-      const RegisterFile& regs, const DirectTriangleIndex& index,
-      const TriangleRunRanges& ranges, D3D12Shader* vs, D3D12Shader* ps,
-      bool textures, bool geometry);
   bool DrawTriangleRun(const RegisterFile& regs, const DirectTriangleIndex& index,
-                       D3D12Shader* vs, D3D12Shader* ps, bool update_textures);
+                       D3D12Shader* vs, D3D12Shader* ps);
   bool triangle_failed_ = false;
   bool triangle_state_valid_ = false;
   uint32_t fixed_state_change_ = 0;

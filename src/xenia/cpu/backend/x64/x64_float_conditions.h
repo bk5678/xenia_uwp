@@ -61,8 +61,16 @@ bool TryEmit(Emitter& e, const Instr* first, const Instr** tail, Fpu fpu) {
     seq[j] = next;
     next = next->next;
   }
-  const Value* lhs = seq[0]->src1.value;
-  const Value* rhs = seq[1]->src1.value;
+  // The front end can emit the two IsNan arguments in either order.
+  // The LT comparison, unlike the unordered predicate, is directional.
+  const Value* lhs = seq[5]->src1.value;
+  const Value* rhs = seq[5]->src2.value;
+  const Value* probe0 = seq[0]->src1.value;
+  const Value* probe1 = seq[1]->src1.value;
+  if (!((probe0 == lhs && probe1 == rhs) ||
+        (probe0 == rhs && probe1 == lhs))) {
+    return false;
+  }
   auto reg = [](const Value* v) {
     return v && v->type == FLOAT64_TYPE && !v->IsConstant() &&
            uint32_t(v->reg.index) < 12;

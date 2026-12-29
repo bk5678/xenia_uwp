@@ -142,17 +142,6 @@ struct TriangleRunRanges {
   uint32_t lengths[kMax];
   uint32_t count;
 
-  bool CanRefresh(uint32_t capacity_dwords) const {
-    if (count < 2 || count > kMax) return false;
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!lengths[i] || addresses[i] >= capacity_dwords ||
-          lengths[i] > capacity_dwords - addresses[i]) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   bool Collect(const RegisterFile& regs, const uint32_t (&fetches)[3],
                const DirectTriangleIndex& index, bool allow_invalid) {
     // Include the enclosing words for a halfword-aligned 16-bit DMA list.
