@@ -28,6 +28,54 @@ DeferredCommandList::DeferredCommandList(
 void DeferredCommandList::Reset() {
   command_stream_.clear();
   triangle_tail_ = {};
+  pending_.count = 0;
+}
+
+// Called on the producer after the last direct record has been completed.
+// The replay thread may already own a prefix of the same command buffer.
+void DeferredCommandList::OfferIndirectTriangles(
+    ID3D12CommandSignature* signature, size_t published,
+    const IndirectTriangles::Views& current) {
+  if (!pending_.Add(triangle_tail_.begin, triangle_tail_.end, published,
+                    current)) {
+    return;
+  }
+  constexpr size_t header = kCommandHeaderSizeElements * sizeof(uintmax_t);
+  static_assert(sizeof(IndirectArguments) + header <=
+                IndirectTriangles::kDraws * (header + sizeof(uint64_t)));
+  IndirectTriangles::Arguments commands;
+  uint32_t views;
+  const bool valid = pending_.Pack(command_stream_.data(), recorded_bytes(),
+                                   published, header, current, commands, views);
+  const size_t begin = pending_.offsets[0];
+  pending_.count = 0;
+  if (!valid) {
+    ++indirect_stats_.fallbacks;
+    return;
+  }
+
+  // The upload heap stays in GENERIC_READ (includes INDIRECT_ARGUMENT)
+  // and is reclaimed only after this frame's fence, just like the CBVs.
+  ID3D12Resource* buffer = nullptr;
+  size_t offset = 0;
+  uint8_t* mapped = command_processor_.GetConstantBufferPool().Request(
+      command_processor_.GetCurrentFrame(), sizeof(commands), 64, &buffer,
+      &offset, nullptr);
+  if (!mapped || !buffer) {
+    ++indirect_stats_.fallbacks;
+    return;
+  }
+  std::memcpy(mapped, commands.data(), sizeof(commands));
+
+  // No earlier command, published byte or reference in the new command
+  // depends on this suffix. The direct stream remained usable until now.
+  command_stream_.resize(begin);
+  triangle_tail_ = {};
+  IndirectArguments args{signature, buffer, uint64_t(offset), current};
+  std::memcpy(WriteCommand(Command::kIndirectTriangles, sizeof(args)), &args,
+              sizeof(args));
+  ++indirect_stats_.groups;
+  indirect_stats_.updates += views;
 }
 
 void DeferredCommandList::ExecuteRange(
@@ -104,6 +152,12 @@ void DeferredCommandList::ExecuteRange(
                                  args.thread_group_count_y,
                                  args.thread_group_count_z);
         }
+      } break;
+      case Command::kIndirectTriangles: {
+        const auto& args = *reinterpret_cast<const IndirectArguments*>(stream);
+        IndirectTriangles::Replay(command_list, args.signature, args.buffer,
+                                  args.offset, args.last,
+                                  current_pipeline_state != nullptr);
       } break;
       case Command::kBoundTriangle: {
         static_assert(sizeof(uintmax_t) == sizeof(uint64_t));

@@ -93,6 +93,10 @@ jobs:
           bound_triangle_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\repeat_draw_test.cc /Fe:repeat_draw_test.exe || exit /b 1
           repeat_draw_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /I. /Isrc tools\tests\indirect_triangles_test.cc /Fe:indirect_triangles_test.exe || exit /b 1
+          indirect_triangles_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /I. /Isrc tools\tests\indirect_warp_test.cc /Fe:indirect_warp_test.exe d3d12.lib d3dcompiler.lib dxgi.lib || exit /b 1
+          indirect_warp_test.exe || exit /b 1
       - name: Restore incremental CMake and MSVC build cache
         uses: actions/cache@v4
         with:

@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 
+#include "xenia/gpu/d3d12/indirect_command.h"
+
 #include "xenia/gpu/pm4_draw_stream.h"
 
 #include <chrono>
@@ -73,6 +75,9 @@ DEFINE_uint32(waw_stream_uploads, 0,
 DEFINE_uint32(waw_resident_draws, 0,
               "WaW only. Reuse read-only texture state and pack validated "
               "resident indexed draws. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_uint32(waw_indirect_draws, 1,
+              "WaW only. Group compatible bindless triangle draws on D3D12. "
+              "Requires waw_packed_triangles. 0 off, 1 on, 2 compare.", "GPU");
 DEFINE_bool(waw_packed_triangles, false,
             "WaW only. Group eligible constant uploads, bindings and the "
             "indexed draw into one replay record.", "GPU");
@@ -1827,6 +1832,8 @@ void D3D12CommandProcessor::ShutdownContext() {
   // the texture cache.
 
   // Root signatures are used by pipelines, thus freed after the pipelines.
+  ui::d3d12::util::ReleaseAndNull(indirect_triangles_);
+  indirect_attempted_ = use_indirect_ = false;
   ui::d3d12::util::ReleaseAndNull(root_signature_bindless_ds_);
   ui::d3d12::util::ReleaseAndNull(root_signature_bindless_vs_);
   for (auto it : root_signatures_bindful_) {
@@ -2350,6 +2357,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (session != waw_session_ || report != waw_reporting_) {
     waw_session_ = session;
     waw_window_ = {};
+    deferred_command_list_.ConsumeIndirectStats();
     waw_cpu_baseline_valid_ = false;
     waw_guest_thread_ticks_.clear();
     waw_draw_sample_serial_ = 0;
@@ -2484,6 +2492,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       }
       const auto range_stats = shared_memory_->ConsumeRangeRequestStats();
       const auto windows = shared_memory_->ConsumeUploadWindowCounts();
+      const auto indirect = deferred_command_list_.ConsumeIndirectStats();
       XELOGI("WAW_FRAME n={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
              "pending_pipeline_draws={} submission_fence_wait_ms={:.2f} "
@@ -2530,7 +2539,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "measured_draws={} measured_uploads={} measured_pages={} "
              "late_draws={} late_uploads={} late_pages={} "
              "worst_draws={} worst_uploads={} worst_pages={} "
-             "joined_draws={} kept_targets={} kept_scales={} mode_batches={}",
+             "joined_draws={} kept_targets={} kept_scales={} mode_batches={} "
+             "indirect_ready={} indirect_groups={} indirect_updates={} "
+             "indirect_direct={} indirect_replaced={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2587,7 +2598,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              budget.late.draws, budget.late.uploads, budget.late.pages,
              budget.worst.draws, budget.worst.uploads, budget.worst.pages,
              joined_draws_, kept_targets_, kept_scales_,
-             waw_window_.modes.batches);
+             waw_window_.modes.batches, uint32_t(use_indirect_),
+             indirect.groups, indirect.updates, indirect.fallbacks,
+             uint64_t(indirect.groups) * IndirectTriangles::kDraws);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       joined_draws_ = kept_targets_ = kept_scales_ = 0;
       read_only_reuses_ = 0;
@@ -3157,6 +3170,18 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
   ++descriptor_hits_;
   ++bound_triangles_;
   bound_views_ += count;
+  // Never substitute an old address for a dirty, unused pixel binding in
+  // a depth pass. No other roots may change during this sequence.
+  if (use_indirect_ &&
+      current_graphics_root_signature_ == root_signature_bindless_vs_ &&
+      cbuffer_binding_float_pixel_.up_to_date && !pix_capturing_ &&
+      trace_state_ == TraceState::kDisabled && !trace_writer_.is_open()) {
+    deferred_command_list_.OfferIndirectTriangles(
+        indirect_triangles_, replay_published_,
+        {cbuffer_binding_fetch_.address, cbuffer_binding_float_vertex_.address,
+         cbuffer_binding_float_pixel_.address, cbuffer_binding_system_.address,
+         cbuffer_binding_bool_loop_.address});
+  }
   return true;
 }
 
@@ -4643,6 +4668,21 @@ void D3D12CommandProcessor::CheckSubmissionCompletion(
   PumpQueryResolves();
 }
 
+void D3D12CommandProcessor::InitIndirectTriangles(ID3D12Device* device) {
+  indirect_attempted_ = true;
+  if (!root_signature_bindless_vs_) return;
+  static_assert(IndirectTriangles::kSlots[0] == kRootParameter_Bindless_FetchConstants &&
+                IndirectTriangles::kSlots[1] == kRootParameter_Bindless_FloatConstantsVertex &&
+                IndirectTriangles::kSlots[2] == kRootParameter_Bindless_FloatConstantsPixel &&
+                IndirectTriangles::kSlots[3] == kRootParameter_Bindless_SystemConstants &&
+                IndirectTriangles::kSlots[4] == kRootParameter_Bindless_BoolLoopConstants);
+  if (FAILED(CreateTriangleSignature(device, root_signature_bindless_vs_,
+                                     &indirect_triangles_))) {
+    indirect_triangles_ = nullptr;
+    XELOGW("Indirect triangles unavailable, continuing with direct draws");
+  }
+}
+
 bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
@@ -4741,6 +4781,16 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                       (cvars::waw_triangle_runs == 2 && waw_reporting_ &&
                        replay_compare_enabled_));
     packed_triangles_ = triangle_runs_ && cvars::waw_packed_triangles;
+    use_indirect_ = packed_triangles_ && root_signature_bindless_vs_ &&
+                    trace_state_ == TraceState::kDisabled &&
+                    !trace_writer_.is_open() && !pix_capturing_ &&
+                    (cvars::waw_indirect_draws == 1 ||
+                     (cvars::waw_indirect_draws == 2 && waw_reporting_ &&
+                      replay_compare_enabled_));
+    if (use_indirect_) {
+      if (!indirect_attempted_) InitIndirectTriangles(device);
+      use_indirect_ = indirect_triangles_ != nullptr;
+    }
     resident_draws_ =
         packed_triangles_ && (cvars::waw_resident_draws == 1 ||
                               (cvars::waw_resident_draws == 2 &&

@@ -635,6 +635,10 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool triangle_draws_ = false;
   bool triangle_runs_ = false;
   bool packed_triangles_ = false;
+  bool use_indirect_ = false;
+  bool indirect_attempted_ = false;
+  ID3D12CommandSignature* indirect_triangles_ = nullptr;
+  void InitIndirectTriangles(ID3D12Device* device);
   bool resident_draws_ = false;
   uint64_t read_only_reuses_ = 0;
   uint64_t resident_attempts_ = 0;

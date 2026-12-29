@@ -20,6 +20,7 @@
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
 #include "xenia/gpu/d3d12/bound_triangle.h"
+#include "xenia/gpu/d3d12/indirect_triangles.h"
 #include "xenia/ui/d3d12/d3d12_api.h"
 namespace xe {
 namespace gpu {
@@ -165,6 +166,18 @@ class DeferredCommandList {
     args.thread_group_count_y = thread_group_count_y;
     args.thread_group_count_z = thread_group_count_z;
   }
+
+  struct IndirectStats {
+    uint32_t groups = 0, updates = 0, fallbacks = 0;
+  };
+  IndirectStats ConsumeIndirectStats() {
+    const auto result = indirect_stats_;
+    indirect_stats_ = {};
+    return result;
+  }
+  void OfferIndirectTriangles(ID3D12CommandSignature* signature,
+                              size_t published,
+                              const IndirectTriangles::Views& current);
 
   bool ExtendBoundTriangle(uint32_t count, uint32_t start, uint32_t bindings,
                            size_t published) {
@@ -516,6 +529,7 @@ class DeferredCommandList {
     kD3DCopyTextureRegion,
     kD3DDispatch,
     kBoundTriangle,
+    kIndirectTriangles,
     kD3DDrawIndexedInstanced,
     kD3DDrawInstanced,
     kD3DBeginQuery,
@@ -615,6 +629,13 @@ class DeferredCommandList {
     UINT thread_group_count_z;
   };
 
+  struct IndirectArguments {
+    ID3D12CommandSignature* signature;
+    ID3D12Resource* buffer;
+    uint64_t offset;
+    IndirectTriangles::Views last;
+  };
+
   struct D3DDrawIndexedInstancedArguments {
     UINT index_count_per_instance;
     UINT instance_count;
@@ -699,6 +720,8 @@ class DeferredCommandList {
   // std::vector<uintmax_t> command_stream_;
   // Any other command changes the size, invalidating this tail. Reset
   // also forgets it even if the next list happens to have the same size.
+  IndirectStats indirect_stats_;
+  IndirectTriangles::Pending pending_;
   BoundTriangle::Tail triangle_tail_;
   FixedVMemVector<MAX_SIZEOF_COMMANDLIST> command_stream_;
 };
