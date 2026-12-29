@@ -1349,6 +1349,7 @@ bool D3D12CommandProcessor::SetupContext() {
   apply_gamma_root_descriptor_range_source.BaseShaderRegister = 1;
   apply_gamma_root_descriptor_range_source.RegisterSpace = 0;
   apply_gamma_root_descriptor_range_source.OffsetInDescriptorsFromTableStart =
+      0;
   {
     D3D12_ROOT_PARAMETER& apply_gamma_root_parameter_source =
         apply_gamma_root_parameters[UINT(ApplyGammaRootParameter::kSource)];
