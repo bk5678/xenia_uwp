@@ -105,9 +105,11 @@ void Run() {
   ComPtr<ID3D12RootSignature> root;
   CHECK_HR(device->CreateRootSignature(0, blob->GetBufferPointer(),
                                         blob->GetBufferSize(), IID_PPV_ARGS(&root)));
-  ComPtr<ID3D12CommandSignature> signature;
-  CHECK_HR(CreateTriangleSignature(device.Get(), root.Get(),
-                                    signature.GetAddressOf()));
+  ComPtr<ID3D12CommandSignature> signatures[Batch::kMasks];
+  for (UINT mask = 0; mask < Batch::kMasks; ++mask) {
+    CHECK_HR(CreateTriangleSignature(device.Get(), root.Get(), mask,
+                                      signatures[mask].GetAddressOf()));
+  }
   auto vs = Compile("VS", "vs_5_0");
   auto ps = Compile("PS", "ps_5_0");
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
@@ -170,19 +172,39 @@ void Run() {
       std::memcpy(bytes + (8 * j + i) * 256, data, sizeof(data));
     }
   }
-  std::array<Batch::Arguments, kRows> rows{};
+  std::array<std::array<Batch::Views, Batch::kDraws>, kRows> rows{};
+  // Exercise every signature twice, including draw-only and all roots.
   for (UINT r = 0; r < kRows; ++r) {
+    const UINT mask = r & 31;
     Batch::Views views{};
+    std::array<uint64_t, Batch::kDraws * 7> records{};
+    Batch::Pending pending;
+    size_t cursor = 0;
     for (UINT i = 0; i < Batch::kDraws; ++i) {
+      const size_t start = cursor;
+      records[cursor++] = 0;
+      records[cursor++] = 3 | (uint64_t(i * 3) << 32);
+      const UINT writes = i == (r / 32) * 7 ? mask : ((r + 3 * i) & mask);
       for (UINT j = 0; j < 5; ++j) {
-        if (!i || ((r + 3 * i) & (1u << j))) {
+        if (!i || (writes & (1u << j))) {
           views[j] = base + (8 * j + ((r + i) & 7)) * 256;
         }
+        if (writes & (1u << j)) {
+          records[cursor++] = views[j] | Batch::kSlots[j];
+        }
       }
-      rows[r][i] = {views, 3, 1, i * 3, 0, 0, 0};
+      rows[r][i] = views;
+      assert(pending.Add(start * 8, cursor * 8, 0, views, writes) ==
+             (i + 1 == Batch::kDraws));
     }
+    assert(pending.mask == mask);
+    Batch::Arguments payload;
+    UINT updates = 0;
+    assert(pending.Pack(reinterpret_cast<const uint8_t*>(records.data()),
+                        cursor * 8, 0, 8, views, payload, updates));
+    std::memcpy(bytes + kArgs + r * sizeof(payload), payload.data(),
+                Batch::Size(mask));
   }
-  std::memcpy(bytes + kArgs, rows.data(), sizeof(rows));
   upload->Unmap(0, nullptr);
 
   D3D12_COMMAND_QUEUE_DESC q{};
@@ -207,15 +229,19 @@ void Run() {
       D3D12_VIEWPORT vp{0, float(r * 8), float(kWidth), 8, 0, 1};
       cmd->RSSetViewports(1, &vp);
       if (path) {
-        Batch::Replay(cmd.Get(), signature.Get(), upload.Get(),
+        const UINT mask = r & 31;
+        for (UINT j = 0; j < 5; ++j) {
+          cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], rows[r][0][j]);
+        }
+        Batch::Replay(cmd.Get(), signatures[mask].Get(), upload.Get(),
                       kArgs + r * sizeof(Batch::Arguments),
-                      rows[r].back().views, true);
+                      rows[r].back(), mask, true);
       } else {
-        for (const auto& step : rows[r]) {
+        for (UINT i = 0; i < Batch::kDraws; ++i) {
           for (UINT j = 0; j < 5; ++j) {
-            cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], step.views[j]);
+            cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], rows[r][i][j]);
           }
-          cmd->DrawIndexedInstanced(step.count, 1, step.start, 0, 0);
+          cmd->DrawIndexedInstanced(3, 1, i * 3, 0, 0);
         }
       }
       // A ninth direct draw must inherit all five final views.
@@ -264,7 +290,7 @@ void Run() {
     auto* row = batched + (r * 8 + 4) * kPitch;
     for (UINT x = 0; x < 9; ++x) {
       auto* center = row + (32 * x + 16) * 4;
-      const auto& views = rows[r][x < 8 ? x : 7].views;
+      const auto& views = rows[r][x < 8 ? x : 7];
       for (UINT j = 2; j < 5; ++j) {
         UINT value = UINT((views[j] - base) / 256) & 7;
         assert(center[j - 1] == 17 + 23 * value + 3 * j);
@@ -273,7 +299,7 @@ void Run() {
     }
   }
   readback->Unmap(0, &empty);
-  std::puts("PASS indirect D3D12 WARP, 147456 identical pixels, 64 inherited draws");
+  std::puts("PASS indirect D3D12 WARP, 147456 identical pixels, 64 inherited draws, 32 signatures");
 }
 }  // namespace
 int main() { Run(); }

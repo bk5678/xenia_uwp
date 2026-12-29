@@ -14,9 +14,17 @@ namespace {
 using xe::gpu::d3d12::BoundTriangle;
 using Batch = xe::gpu::d3d12::IndirectTriangles;
 
+struct Draw {
+  Batch::Views views;
+  uint32_t count, instances, start;
+  int32_t base;
+  uint32_t id, pad;
+  bool operator==(const Draw&) const = default;
+};
+
 struct Recorded {
   Batch::Views current{};
-  std::vector<Batch::Step> calls;
+  std::vector<Draw> calls;
   uint32_t updates = 0, executions = 0;
   void SetGraphicsRootConstantBufferView(uint32_t root, uint64_t address) {
     ++updates;
@@ -27,13 +35,30 @@ struct Recorded {
                             int32_t base, uint32_t id) {
     calls.push_back({current, n, instances, start, base, id, 0});
   }
-  void ExecuteIndirect(int* sig, uint32_t count, Batch::Arguments* buffer,
+  void ExecuteIndirect(uint32_t* sig, uint32_t count, Batch::Arguments* buffer,
                        uint64_t offset, void* limit, uint64_t limit_offset) {
-    assert(*sig == 7 && count == Batch::kDraws && offset == 512);
+    assert(*sig < 32 && count == Batch::kDraws && offset == 512);
     assert(!limit && !limit_offset);
     ++executions;
-    calls.insert(calls.end(), buffer->begin(), buffer->end());
-    current = {};
+    // Decode from the documented D3D argument layout, independently of Pack.
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(buffer->data());
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t* step = data;
+      for (uint32_t j = 0; j < 5; ++j) {
+        if (!(*sig & (1u << j))) continue;
+        std::memcpy(&current[j], data, 8);
+        data += 8;
+      }
+      uint32_t draw[6];
+      std::memcpy(draw, data, sizeof(draw));
+      assert(draw[1] == 1 && !draw[3] && !draw[4] && !draw[5]);
+      DrawIndexedInstanced(draw[0], draw[1], draw[2], 0, 0);
+      data += sizeof(draw);
+      assert(size_t(data - step) == Batch::Stride(*sig));
+    }
+    for (uint32_t j = 0; j < 5; ++j) {
+      if (*sig & (1u << j)) current[j] = 0;
+    }
   }
 };
 
@@ -43,13 +68,14 @@ void Check() {
   for (int trial = 0; trial < 32768; ++trial) {
     bool ready = (trial & 1) != 0;
     Recorded old, next;
-    int sig = 7;
+    uint32_t sig = (trial >> 1) & 31;
     old.current = next.current = {256, 512, 768, 1024, 1280};
     Batch::Pending pending;
     std::vector<uint64_t> bytes = {912, 823, 17};
     const size_t published = bytes.size() * 8;
     for (uint32_t i = 0; i < Batch::kDraws; ++i) {
-      const uint32_t mask = i ? (random() & 31) : ((trial >> 1) & 31);
+      const uint32_t mask = i == uint32_t(trial / 64) % 8
+                                ? sig : (random() & sig);
       const size_t first = bytes.size();
       bytes.push_back(0xBEEFu);
       const uint32_t count = 1 + random() % 65535;
@@ -63,23 +89,28 @@ void Check() {
       }
       BoundTriangle::Execute(&old, bytes.data() + first + 1,
                              uint32_t(bytes.size() - first - 1), ready);
-      assert(pending.Add(first * 8, bytes.size() * 8, published, old.current) ==
+      auto shadow = old.current;
+      if (!(sig & Batch::kPixel) && (trial & 64)) shadow[2] = 0;
+      assert(pending.Add(first * 8, bytes.size() * 8, published, shadow, mask) ==
              (i + 1 == Batch::kDraws));
     }
     auto saved = bytes;
     auto* data = reinterpret_cast<const uint8_t*>(bytes.data());
     Batch::Arguments commands;
+    commands.fill(UINT64_MAX);
+    assert(pending.mask == sig);
+    assert(Batch::Size(sig) == 192u + 64u * uint32_t(std::popcount(sig)));
     uint32_t updates = 0;
     assert(pending.Pack(data, bytes.size() * 8, published, 8, old.current,
                         commands, updates));
     assert(bytes == saved && updates == old.updates);
-    Batch::Replay(&next, &sig, &commands, 512, old.current, ready);
-    assert(next.current == old.current && next.updates == 5);
-    assert(next.executions == uint32_t(ready));
-    assert(next.calls.size() == old.calls.size());
-    if (ready) {
-      assert(!std::memcmp(old.calls.data(), next.calls.data(), sizeof(commands)));
+    for (size_t j = Batch::Size(sig) / 8; j < commands.size(); ++j) {
+      assert(commands[j] == UINT64_MAX);
     }
+    Batch::Replay(&next, &sig, &commands, 512, old.current, sig, ready);
+    assert(next.current == old.current && next.updates == uint32_t(std::popcount(sig)));
+    assert(next.executions == uint32_t(ready));
+    assert(next.calls == old.calls);
     // The following draw must still use the prior set, including when the
     // previous pipeline wasn't ready. No binding commands follow this group.
     next.DrawIndexedInstanced(9, 1, 212, 0, 0);
@@ -90,12 +121,22 @@ void Check() {
                         updates));
     };
     fail(pending, published + 8, old.current);
-    auto wrong = old.current;
-    wrong[3] += 256;
-    fail(pending, published, wrong);
     auto bad = pending;
-    bad.initial[4] |= 8;
+    bad.mask ^= 1;
     fail(bad, published, old.current);
+    bad.mask = 32;
+    fail(bad, published, old.current);
+    if (sig) {
+      uint32_t bit = uint32_t(std::countr_zero(sig));
+      auto wrong = old.current;
+      wrong[bit] += 256;
+      fail(pending, published, wrong);
+      bad = pending;
+      bad.initial[bit] |= 8;
+      fail(bad, published, old.current);
+      bad.initial[bit] = 0;
+      fail(bad, published, old.current);
+    }
     bad = pending;
     bad.offsets[3] = bytes.size() * 8 + 56;
     fail(bad, published, old.current);
@@ -127,13 +168,15 @@ void Check() {
             end = 0;
           }
         }
-        assert(!seq.Add(end, end + 16, limit, {}));
+        assert(!seq.Add(end, end + 16, limit, {}, 0));
         end += 16;
       }
       assert(seq.count == Batch::kDraws - cut);
     }
   }
-  std::printf("PASS indirect %u groups, exact indexed draws, root restores and prefix guards\n", groups);
+  Batch::Pending invalid;
+  assert(!invalid.Add(0, 16, 0, {}, 32) && !invalid.count);
+  std::printf("PASS indirect %u groups, 32 masks, exact draws, restores and prefix guards\n", groups);
 }
 }  // namespace
 int main() { Check(); }

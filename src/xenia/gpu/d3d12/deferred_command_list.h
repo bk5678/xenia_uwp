@@ -168,16 +168,17 @@ class DeferredCommandList {
   }
 
   struct IndirectStats {
-    uint32_t groups = 0, updates = 0, fallbacks = 0;
+    uint32_t groups = 0, updates = 0, fallbacks = 0, restores = 0;
   };
   IndirectStats ConsumeIndirectStats() {
     const auto result = indirect_stats_;
     indirect_stats_ = {};
     return result;
   }
-  void OfferIndirectTriangles(ID3D12CommandSignature* signature,
-                              size_t published,
-                              const IndirectTriangles::Views& current);
+  void OfferIndirectTriangles(
+      ID3D12CommandSignature* const (&signatures)[IndirectTriangles::kMasks],
+      size_t published, const IndirectTriangles::Views& current,
+      uint32_t changed);
 
   bool ExtendBoundTriangle(uint32_t count, uint32_t start, uint32_t bindings,
                            size_t published) {
@@ -634,6 +635,8 @@ class DeferredCommandList {
     ID3D12Resource* buffer;
     uint64_t offset;
     IndirectTriangles::Views last;
+    uint32_t mask;
+    uint32_t padding;
   };
 
   struct D3DDrawIndexedInstancedArguments {

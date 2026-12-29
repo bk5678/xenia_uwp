@@ -9,6 +9,7 @@
 #define XENIA_GPU_D3D12_INDIRECT_TRIANGLES_H_
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -22,39 +23,44 @@ struct IndirectTriangles {
   static constexpr uint32_t kSlots[] = {0, 1, 2, 5, 6};
   using Views = std::array<uint64_t, 5>;
 
-  // Five 256-byte aligned root CBV addresses, then DRAW_INDEXED, then
-  // padding. The argument stride is identical on the CPU and the device.
-  struct Step {
-    Views views;
-    uint32_t count, instances, start;
-    int32_t base;
-    uint32_t first_instance, padding;
-  };
-  static_assert(sizeof(Step) == 64 && offsetof(Step, count) == 40);
-  using Arguments = std::array<Step, kDraws>;
-  static_assert(sizeof(Arguments) == kDraws * 64);
+  static constexpr uint32_t kMasks = 1u << 5;
+  static constexpr uint32_t kAll = kMasks - 1;
+  static constexpr uint32_t kPixel = 1u << 2;
+
+  // Each command contains just the root addresses modified in this group,
+  // then DRAW_INDEXED and four padding bytes. A whole group is 64-byte
+  // aligned even when no root changes. Unused bytes never reach the GPU.
+  static constexpr uint32_t Stride(uint32_t mask) {
+    return 24 + 8 * uint32_t(std::popcount(mask));
+  }
+  static constexpr uint32_t Size(uint32_t mask) { return kDraws * Stride(mask); }
+  using Arguments = std::array<uint64_t, kDraws * 8>;
 
   struct Pending {
     uint32_t count = 0;
+    uint32_t mask = 0;
     size_t offsets[kDraws + 1]{};
     Views initial{};
 
     // A gap means there was a state change, query, barrier or other command.
     // Published bytes are owned by the replay worker even if it hasn't read
     // them yet. Never read or compact across that boundary.
-    bool Add(size_t begin, size_t end, size_t published, const Views& current) {
+    bool Add(size_t begin, size_t end, size_t published, const Views& current,
+             uint32_t changed) {
       if (count && (count == kDraws || offsets[count] != begin ||
                     published > offsets[0])) {
         count = 0;
       }
-      if (published > begin || begin >= end) {
+      if (published > begin || begin >= end || changed >= kMasks) {
         count = 0;
         return false;
       }
       if (!count) {
         initial = current;
+        mask = 0;
         offsets[0] = begin;
       }
+      mask |= changed;
       offsets[++count] = end;
       return count == kDraws;
     }
@@ -65,12 +71,17 @@ struct IndirectTriangles {
     bool Pack(const uint8_t* stream, size_t bytes, size_t published,
               size_t header, const Views& current, Arguments& out,
               uint32_t& updates) const {
-      if (count != kDraws || offsets[0] < published ||
+      if (count != kDraws || mask >= kMasks || offsets[0] < published ||
           offsets[kDraws] != bytes) return false;
       Views views = initial;
-      for (uint64_t v : views) {
+      // A depth-only draw can leave the pixel constants dirty. If the
+      // group never binds them, no address is required or sent to D3D.
+      for (uint32_t bits = mask; bits; bits &= bits - 1) {
+        uint64_t v = views[std::countr_zero(bits)];
         if (!v || (v & 255)) return false;
       }
+      uint64_t* dest = out.data();
+      uint32_t used = 0;
       updates = 0;
       for (uint32_t i = 0; i < kDraws; ++i) {
         size_t begin = offsets[i], end = offsets[i + 1];
@@ -89,6 +100,7 @@ struct IndirectTriangles {
           if (!address || slot >= views.size() || kSlots[slot] != root) {
             return false;
           }
+          used |= 1u << slot;
           views[slot] = address;
           ++updates;
         }
@@ -97,25 +109,42 @@ struct IndirectTriangles {
         if (!n || n > UINT16_MAX || uint64_t(first) + n > (uint64_t(1) << 28)) {
           return false;
         }
-        out[i] = {views, n, 1u, first, 0, 0u, 0u};
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+          *dest++ = views[std::countr_zero(bits)];
+        }
+        // Little-endian command layout on D3D12 hosts.
+        *dest++ = uint64_t(n) | (uint64_t(1) << 32);
+        *dest++ = first;
+        *dest++ = 0;
       }
-      return views == current;
+      if (used != mask) return false;
+      for (uint32_t bits = mask; bits; bits &= bits - 1) {
+        uint32_t slot = uint32_t(std::countr_zero(bits));
+        if (views[slot] != current[slot]) return false;
+      }
+      return true;
     }
   };
 
   template <typename List, typename Signature, typename Buffer>
   static void Replay(List* list, Signature* signature, Buffer* buffer,
-                     uint64_t offset, const Views& last, bool drawable) {
+                     uint64_t offset, const Views& last, uint32_t mask,
+                     bool drawable) {
     if (drawable) {
       list->ExecuteIndirect(signature, kDraws, buffer, offset, nullptr, 0);
     }
     // ExecuteIndirect resets root views in the signature. The direct
     // stream leaves the last set bound, also when the PSO isn't ready.
-    for (uint32_t i = 0; i < last.size(); ++i) {
+    for (uint32_t bits = mask; bits; bits &= bits - 1) {
+      uint32_t i = uint32_t(std::countr_zero(bits));
       list->SetGraphicsRootConstantBufferView(kSlots[i], last[i]);
     }
   }
 };
+
+static_assert(IndirectTriangles::Size(IndirectTriangles::kAll) ==
+              sizeof(IndirectTriangles::Arguments));
+static_assert(IndirectTriangles::Size(0) == 192);
 
 }  // namespace xe::gpu::d3d12
 #endif  // XENIA_GPU_D3D12_INDIRECT_TRIANGLES_H_

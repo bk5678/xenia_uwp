@@ -1833,8 +1833,10 @@ void D3D12CommandProcessor::ShutdownContext() {
   // the texture cache.
 
   // Root signatures are used by pipelines, thus freed after the pipelines.
-  ui::d3d12::util::ReleaseAndNull(indirect_triangles_);
-  indirect_attempted_ = use_indirect_ = false;
+  for (auto& signature : indirect_triangles_) {
+    ui::d3d12::util::ReleaseAndNull(signature);
+  }
+  indirect_attempted_ = indirect_available_ = use_indirect_ = false;
   ui::d3d12::util::ReleaseAndNull(root_signature_bindless_ds_);
   ui::d3d12::util::ReleaseAndNull(root_signature_bindless_vs_);
   for (auto it : root_signatures_bindful_) {
@@ -2542,7 +2544,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "worst_draws={} worst_uploads={} worst_pages={} "
              "joined_draws={} kept_targets={} kept_scales={} mode_batches={} "
              "indirect_ready={} indirect_groups={} indirect_updates={} "
-             "indirect_direct={} indirect_replaced={}",
+             "indirect_direct={} indirect_replaced={} indirect_restores={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2601,7 +2603,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              joined_draws_, kept_targets_, kept_scales_,
              waw_window_.modes.batches, uint32_t(use_indirect_),
              indirect.groups, indirect.updates, indirect.fallbacks,
-             uint64_t(indirect.groups) * IndirectTriangles::kDraws);
+             uint64_t(indirect.groups) * IndirectTriangles::kDraws,
+             indirect.restores);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       joined_draws_ = kept_targets_ = kept_scales_ = 0;
       read_only_reuses_ = 0;
@@ -3171,17 +3174,24 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
   ++descriptor_hits_;
   ++bound_triangles_;
   bound_views_ += count;
-  // Never substitute an old address for a dirty, unused pixel binding in
-  // a depth pass. No other roots may change during this sequence.
+  // Depth-only draws may leave the pixel constants dirty. Never refer to
+  // the stale address. An indirect group with no pixel updates leaves the
+  // existing binding alone, exactly like the direct command stream.
   if (use_indirect_ &&
       current_graphics_root_signature_ == root_signature_bindless_vs_ &&
-      cbuffer_binding_float_pixel_.up_to_date && !pix_capturing_ &&
-      trace_state_ == TraceState::kDisabled && !trace_writer_.is_open()) {
+      !pix_capturing_ && trace_state_ == TraceState::kDisabled &&
+      !trace_writer_.is_open()) {
+    const uint32_t changed = uint32_t(write_fetch) | (uint32_t(write_vs) << 1) |
+                             (uint32_t(write_ps) << 2) |
+                             (uint32_t(write_system) << 3) |
+                             (uint32_t(write_bool) << 4);
     deferred_command_list_.OfferIndirectTriangles(
         indirect_triangles_, replay_published_,
         {cbuffer_binding_fetch_.address, cbuffer_binding_float_vertex_.address,
-         cbuffer_binding_float_pixel_.address, cbuffer_binding_system_.address,
-         cbuffer_binding_bool_loop_.address});
+         cbuffer_binding_float_pixel_.up_to_date
+             ? cbuffer_binding_float_pixel_.address : 0,
+         cbuffer_binding_system_.address, cbuffer_binding_bool_loop_.address},
+        changed);
   }
   return true;
 }
@@ -4677,9 +4687,17 @@ void D3D12CommandProcessor::InitIndirectTriangles(ID3D12Device* device) {
                 IndirectTriangles::kSlots[2] == kRootParameter_Bindless_FloatConstantsPixel &&
                 IndirectTriangles::kSlots[3] == kRootParameter_Bindless_SystemConstants &&
                 IndirectTriangles::kSlots[4] == kRootParameter_Bindless_BoolLoopConstants);
-  if (FAILED(CreateTriangleSignature(device, root_signature_bindless_vs_,
-                                     &indirect_triangles_))) {
-    indirect_triangles_ = nullptr;
+  // Make signatures once, outside the draw loop. If a variant isn't
+  // supported, groups with that exact mask keep their direct records.
+  for (uint32_t mask = 0; mask < IndirectTriangles::kMasks; ++mask) {
+    ID3D12CommandSignature* signature = nullptr;
+    if (SUCCEEDED(CreateTriangleSignature(device, root_signature_bindless_vs_,
+                                          mask, &signature)) && signature) {
+      indirect_triangles_[mask] = signature;
+      indirect_available_ = true;
+    }
+  }
+  if (!indirect_available_) {
     XELOGW("Indirect triangles unavailable, continuing with direct draws");
   }
 }
@@ -4790,7 +4808,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                       replay_compare_enabled_));
     if (use_indirect_) {
       if (!indirect_attempted_) InitIndirectTriangles(device);
-      use_indirect_ = indirect_triangles_ != nullptr;
+      use_indirect_ = indirect_available_;
     }
     resident_draws_ =
         packed_triangles_ && (cvars::waw_resident_draws == 1 ||
