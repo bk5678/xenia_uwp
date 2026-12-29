@@ -5615,7 +5615,8 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                    : dest_d3d12_rt.descriptor_draw().GetHandle());
 
           command_list.D3DOMSetRenderTargets(1, &handle, false, nullptr);
-          are_current_command_list_render_targets_valid_ = true;
+          // This temporary view isn't the cached set of guest targets.
+          are_current_command_list_render_targets_valid_ = false;
           D3D12_VIEWPORT clear_viewport;
           clear_viewport.TopLeftX = float(clear_rect.left);
           clear_viewport.TopLeftY = float(clear_rect.top);
@@ -5685,8 +5686,8 @@ void D3D12RenderTargetCache::SetCommandListRenderTargets(
          i < sizeof(current_command_list_render_targets_) /
                  sizeof(current_command_list_render_targets_[0]);
          ++i) {
-      if ((const void*)current_command_list_render_targets_[i] !=
-          (const void*)depth_and_color_render_targets[i]) {
+      if (current_command_list_render_targets_[i] !=
+          depth_and_color_render_targets[i]) {
         are_current_command_list_render_targets_valid_ = false;
         break;
       }

@@ -166,12 +166,22 @@ class DeferredCommandList {
     args.thread_group_count_z = thread_group_count_z;
   }
 
+  bool ExtendBoundTriangle(uint32_t count, uint32_t start, uint32_t bindings,
+                           size_t published) {
+    return triangle_tail_.Extend(command_stream_.data(), recorded_bytes(),
+                                 published, kCommandHeaderSizeElements *
+                                                sizeof(uintmax_t),
+                                 count, start, bindings);
+  }
+
   uint64_t* WriteBoundTriangle(uint32_t count, uint32_t start,
                                uint32_t bindings) {
     assert_true(bindings <= BoundTriangle::kMaxBindings);
+    const size_t begin = recorded_bytes();
     auto* record = static_cast<uint64_t*>(WriteCommand(
         Command::kBoundTriangle, (1 + bindings) * sizeof(uint64_t)));
     *record = BoundTriangle::Draw(count, start);
+    triangle_tail_ = {begin, recorded_bytes()};
     return record + 1;
   }
 
@@ -687,6 +697,9 @@ class DeferredCommandList {
 
   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
   // std::vector<uintmax_t> command_stream_;
+  // Any other command changes the size, invalidating this tail. Reset
+  // also forgets it even if the next list happens to have the same size.
+  BoundTriangle::Tail triangle_tail_;
   FixedVMemVector<MAX_SIZEOF_COMMANDLIST> command_stream_;
 };
 

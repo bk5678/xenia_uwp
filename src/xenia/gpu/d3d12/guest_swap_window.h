@@ -86,6 +86,28 @@ struct GuestFrameBudget {
   Work previous;
 };
 
+// The six feature flags are stable within a submission and across all
+// draws up to the next swap. Charge their counts at those boundaries, even
+// when one of the draws returned early or opened a new submission itself.
+struct GuestDrawModes {
+  uint64_t previous = 0, batches = 0;
+  uint64_t compact = 0, fast = 0, stream = 0;
+  uint64_t triangles = 0, resident = 0, priority = 0;
+  void Charge(uint64_t now, bool use_compact, bool use_fast, bool use_stream,
+              bool use_triangles, bool use_resident, bool use_priority) {
+    const uint64_t delta = now - previous;
+    if (!delta) return;
+    previous = now;
+    ++batches;
+    if (use_compact) compact += delta;
+    if (use_fast) fast += delta;
+    if (use_stream) stream += delta;
+    if (use_triangles) triangles += delta;
+    if (use_resident) resident += delta;
+    if (use_priority) priority += delta;
+  }
+};
+
 // Accessed only by the command processor thread. All inputs are host time.
 struct GuestSwapWindow {
   static constexpr size_t kIntervals = 120;
@@ -104,6 +126,7 @@ struct GuestSwapWindow {
   double previous_ms = -1.0;
 
   GuestFrameBudget budget;
+  GuestDrawModes modes;
 
   bool AddSwap(double now, uint64_t uploads = 0, uint64_t pages = 0) {
     budget.Capture(now, previous_ms, {draws, uploads, pages});
@@ -116,6 +139,7 @@ struct GuestSwapWindow {
 
   void StartNext() {
     budget.StartNext();
+    modes = {};
     count = 0;
     draws = 0;
     pending_pipeline_draws = 0;

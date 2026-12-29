@@ -25,7 +25,10 @@ DeferredCommandList::DeferredCommandList(
   command_stream_.reserve(initial_size / sizeof(uintmax_t));
 }
 
-void DeferredCommandList::Reset() { command_stream_.clear(); }
+void DeferredCommandList::Reset() {
+  command_stream_.clear();
+  triangle_tail_ = {};
+}
 
 void DeferredCommandList::ExecuteRange(
     ID3D12GraphicsCommandList* command_list,

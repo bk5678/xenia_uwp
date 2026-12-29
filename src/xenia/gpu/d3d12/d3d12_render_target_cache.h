@@ -24,6 +24,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/gpu/d3d12/d3d12_shared_memory.h"
 #include "xenia/gpu/d3d12/d3d12_texture_cache.h"
+#include "xenia/gpu/d3d12/repeat_draw.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/trace_writer.h"
@@ -67,10 +68,21 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     return are_current_command_list_render_targets_valid_ &&
            CanRepeatFixedTargets(allow_scissor);
   }
-  void ContinueTriangleRun() {
+  bool ContinueTriangleRun() {
     RecordRepeatedTargets();
-    // Resource barriers are independent from ownership.
-    SetCommandListRenderTargets(last_update_accumulated_render_targets());
+    auto* next = last_update_accumulated_render_targets();
+    if (TargetsStillBound(
+            are_current_command_list_render_targets_valid_,
+            current_command_list_render_targets_, next,
+            [](const RenderTarget& target, bool depth) {
+              return static_cast<const D3D12RenderTarget&>(target).InState(
+                  depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+                        : D3D12_RESOURCE_STATE_RENDER_TARGET);
+            })) {
+      return true;
+    }
+    SetCommandListRenderTargets(next);
+    return false;
   }
   bool SameHostTargets() const { return ReusedHostTargets(); }
   bool Update(bool is_rasterization_done,
@@ -288,6 +300,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     const ui::d3d12::D3D12CpuDescriptorPool::Descriptor&
     descriptor_load_separate() const {
       return descriptor_load_separate_;
+    }
+
+    bool InState(D3D12_RESOURCE_STATES required) const {
+      return resource_state_ == required;
     }
 
     D3D12_RESOURCE_STATES SetResourceState(D3D12_RESOURCE_STATES new_state) {
@@ -781,7 +797,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   //   - From color: 1 SRV (color).
   //   - From depth: 1 SRV (stencil).
 
-  const RenderTarget* const*
+  const RenderTarget*
       current_command_list_render_targets_[1 + xenos::kMaxColorRenderTargets];
   bool are_current_command_list_render_targets_valid_ = false;
 

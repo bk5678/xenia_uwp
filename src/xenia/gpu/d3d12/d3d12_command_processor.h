@@ -636,11 +636,13 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool triangle_runs_ = false;
   bool packed_triangles_ = false;
   bool resident_draws_ = false;
-  uint64_t resident_draw_count_ = 0;
   uint64_t read_only_reuses_ = 0;
   uint64_t resident_attempts_ = 0;
   uint64_t resident_packets_ = 0;
   uint64_t bound_triangles_ = 0;
+  uint64_t joined_draws_ = 0;
+  uint64_t kept_targets_ = 0;
+  uint64_t kept_scales_ = 0;
   uint64_t bound_views_ = 0;
   TriangleRunBudget run_budget_{};
   bool previous_pipeline_hit_ = true;
@@ -673,7 +675,6 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool triangle_state_valid_ = false;
   uint32_t fixed_state_change_ = 0;
   TriangleRasterInputs last_triangle_state_{};
-  uint64_t triangle_draw_count_ = 0;
   uint64_t native_indices_ = 0;
   uint64_t static_raster_hits_ = 0;
   uint64_t descriptor_hits_ = 0;
@@ -684,14 +685,16 @@ class D3D12CommandProcessor final : public CommandProcessor {
   double queue_execute_ms_ = 0;
   bool priority_period_ = false;
   uint32_t priority_owner_ = 0;
-  uint64_t stream_draw_count_ = 0;
-  uint64_t priority_draw_count_ = 0;
   uint64_t repeated_constants_ = 0;
   uint64_t repeated_fetches_ = 0;
   double swap_tail_ms_ = 0;
   void SetCommandPriority(bool enable);
+  void ChargeDrawModes() {
+    waw_window_.modes.Charge(
+        waw_window_.draws, compact_draws_, fast_draws_, stream_draws_,
+        triangle_draws_, resident_draws_, priority_owner_ != 0);
+  }
   DrawPipelineMemo ready_triangle_pipeline_;
-  uint64_t fast_draw_count_ = 0;
   uint64_t pipeline_candidates_ = 0;
   uint64_t pipeline_hits_ = 0;
   uint64_t pipeline_checks_ = 0;
@@ -699,7 +702,6 @@ class D3D12CommandProcessor final : public CommandProcessor {
   DXGI_FORMAT shared_index_format_ = DXGI_FORMAT_UNKNOWN;
   uint64_t index_reuses_ = 0;
   uint64_t packed_uploads_ = 0;
-  uint64_t compact_draw_count_ = 0;
   uint64_t replay_parallel_lists_ = 0;
   uint64_t replay_serial_lists_ = 0;
   uint64_t replay_total_bytes_ = 0;

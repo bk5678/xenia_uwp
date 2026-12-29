@@ -639,8 +639,12 @@ bool RenderTargetCache::CanRepeatFixedTargets(bool allow_scissor) const {
 
 void RenderTargetCache::RecordRepeatedTargets() {
   assert_true(CanRepeatFixedTargets(true));
-  for (auto& transfers : last_update_transfers_) transfers.clear();
-  reused_host_targets_ = true;
+  // Update resets reused_host_targets_ before producing any transfers.
+  // Later draws in the same run already have five empty transfer lists.
+  if (!reused_host_targets_) {
+    for (auto& transfers : last_update_transfers_) transfers.clear();
+    reused_host_targets_ = true;
+  }
   ++host_target_hits_;
 }
 

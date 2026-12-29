@@ -1344,7 +1344,6 @@ bool D3D12CommandProcessor::SetupContext() {
   apply_gamma_root_descriptor_range_source.BaseShaderRegister = 1;
   apply_gamma_root_descriptor_range_source.RegisterSpace = 0;
   apply_gamma_root_descriptor_range_source.OffsetInDescriptorsFromTableStart =
-      0;
   {
     D3D12_ROOT_PARAMETER& apply_gamma_root_parameter_source =
         apply_gamma_root_parameters[UINT(ApplyGammaRootParameter::kSource)];
@@ -2356,7 +2355,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_draw_sample_serial_ = 0;
     late_carry_ = 0;
     bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
-    resident_draw_count_ = read_only_reuses_ = 0;
+    joined_draws_ = kept_targets_ = kept_scales_ = 0;
+    read_only_reuses_ = 0;
     resident_attempts_ = resident_packets_ = 0;
     run_budget_ = {};
     joined_primaries_ = 0;
@@ -2367,10 +2367,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     packet_runs_ = false;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
     priority_period_ = false;
-    stream_draw_count_ = priority_draw_count_ = 0;
     repeated_constants_ = repeated_fetches_ = 0;
     swap_tail_ms_ = 0;
-    triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
+    native_indices_ = raster_audits_ = 0;
     static_raster_hits_ = descriptor_hits_ = 0;
     swap_source_ms_ = swap_acquire_ms_ = swap_close_ms_ = queue_execute_ms_ = 0;
     replay_serial_lists_ = replay_parallel_lists_ = 0;
@@ -2384,13 +2383,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_reporting_ = report;
     measure_ring_idle_ = report;
     ring_idle_ms_ = register_wait_ms_ = 0;
-    ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
-    fast_draw_count_ = pipeline_candidates_ = pipeline_hits_ = pipeline_checks_ = 0;
+    ring_idle_count_ = index_reuses_ = packed_uploads_ = 0;
+    pipeline_candidates_ = pipeline_hits_ = pipeline_checks_ = 0;
   }
   packet_budget_.EndFrame(packet_runs_, register_groups_, register_packets_,
                           short_draw_packets_);
   if (!packet_budget_.Allow()) packet_runs_ = false;
   if (report) {
+    ChargeDrawModes();
     const double now = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     // Read CPU accounting only at window boundaries, not on every frame/draw.
@@ -2529,7 +2529,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "rolling_35_worst_ms={:.3f} "
              "measured_draws={} measured_uploads={} measured_pages={} "
              "late_draws={} late_uploads={} late_pages={} "
-             "worst_draws={} worst_uploads={} worst_pages={}",
+             "worst_draws={} worst_uploads={} worst_pages={} "
+             "joined_draws={} kept_targets={} kept_scales={} mode_batches={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
@@ -2549,27 +2550,29 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              Clock::IsAnchored(), Clock::ConsumeTickReadEstimate(),
              replay_parallel_lists_, replay_serial_lists_,
              replay_parallel_bytes_, replay_total_bytes_, replay_finish_ms_,
-             ring_idle_ms_, ring_idle_count_, compact_draw_count_,
-             index_reuses_, packed_uploads_,
+             ring_idle_ms_, ring_idle_count_, waw_window_.modes.compact,
+             index_reuses_ + run_hits_, packed_uploads_,
              render_target_cache_->ConsumeHostTargetHits(),
-             waw_window_.swap_work_ms, register_wait_ms_, fast_draw_count_,
-             pipeline_candidates_, pipeline_hits_, range_stats.page_hits,
+             waw_window_.swap_work_ms, register_wait_ms_, waw_window_.modes.fast,
+             pipeline_candidates_ + run_hits_, pipeline_hits_ + run_hits_,
+             range_stats.page_hits,
              texture_cache_->sampler_memo_hits(),
              texture_cache_->sampler_memo_lookups(), pipeline_checks_,
              uint32_t(pipeline_reuse_failed_),
              uint32_t(texture_cache_->sampler_memo_failed()),
-             stream_draw_count_, priority_draw_count_, range_stats.wide_hits,
+             waw_window_.modes.stream, waw_window_.modes.priority, range_stats.wide_hits,
              range_stats.batch_hits, range_stats.resident_hits,
              range_stats.locked_scans, range_stats.uploads,
              repeated_constants_, repeated_fetches_, swap_tail_ms_,
-             triangle_draw_count_, native_indices_, static_raster_hits_,
+             waw_window_.modes.triangles, native_indices_ + run_hits_,
+             static_raster_hits_ + run_hits_,
              descriptor_hits_, raster_audits_, uint32_t(triangle_failed_),
              swap_source_ms_, swap_acquire_ms_, swap_close_ms_,
              queue_execute_ms_, over_30, over_40ms, over_50ms, longest_streak,
              sorted[118], run_matches_, run_checks_, run_hits_,
              uint32_t(triangle_runs_failed_), joined_primaries_,
              rebound_raster_hits_, bound_triangles_, bound_views_,
-             resident_draw_count_, read_only_reuses_, resident_attempts_,
+             waw_window_.modes.resident, read_only_reuses_, resident_attempts_,
              resident_packets_, range_stats.uploaded_pages, windows.frames,
              windows.faults, windows.narrow, windows.kept, windows.sweeps,
              depth_run_hits_, run_resumes_, stream_draws_read_, stream_skipped_,
@@ -2582,26 +2585,28 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              budget.worst_window_ms,
              budget.measured.draws, budget.measured.uploads, budget.measured.pages,
              budget.late.draws, budget.late.uploads, budget.late.pages,
-             budget.worst.draws, budget.worst.uploads, budget.worst.pages);
+             budget.worst.draws, budget.worst.uploads, budget.worst.pages,
+             joined_draws_, kept_targets_, kept_scales_,
+             waw_window_.modes.batches);
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
-      resident_draw_count_ = read_only_reuses_ = 0;
+      joined_draws_ = kept_targets_ = kept_scales_ = 0;
+      read_only_reuses_ = 0;
       resident_attempts_ = resident_packets_ = 0;
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
       run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
       packet_budget_.ResetCounters();
-      triangle_draw_count_ = native_indices_ = raster_audits_ = 0;
+      native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
       swap_source_ms_ = swap_acquire_ms_ = swap_close_ms_ = queue_execute_ms_ = 0;
-      stream_draw_count_ = priority_draw_count_ = 0;
       repeated_constants_ = repeated_fetches_ = 0;
       swap_tail_ms_ = 0;
       if (replay_compare_enabled_) priority_period_ = !priority_period_;
       texture_cache_->ResetSamplerCounters();
       ring_idle_ms_ = register_wait_ms_ = 0;
-      ring_idle_count_ = index_reuses_ = packed_uploads_ = compact_draw_count_ = 0;
-      fast_draw_count_ = pipeline_candidates_ = pipeline_hits_ = pipeline_checks_ = 0;
+      ring_idle_count_ = index_reuses_ = packed_uploads_ = 0;
+      pipeline_candidates_ = pipeline_hits_ = pipeline_checks_ = 0;
       // Two independent comparisons in one run. When both are enabled
       // exercise serial, overlap, compact, combined, then repeat.
       if (cvars::waw_ordered_replay != 2 || replay_compare_enabled_) {
@@ -3132,6 +3137,16 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
 
   // Use the same binding order as BindRootConstants. No list prefix is
   // published between reserving and finishing this record.
+  // Host targets, ordinary vertex processing, no memory exports or
+  // primitive restart. Both callers require an unchanged direct R16 view.
+  // The recorder also checks adjacency, the command boundary and bindings.
+  if (!count && deferred_command_list_.ExtendBoundTriangle(
+                    index.count, index.start >> 1, count, replay_published_)) {
+    ++descriptor_hits_;
+    ++bound_triangles_;
+    ++joined_draws_;
+    return true;
+  }
   auto* record = deferred_command_list_.WriteBoundTriangle(
       index.count, index.start >> 1, count);
   if (write_fetch) *record++ = cbuffer_binding_fetch_.address | fetch;
@@ -3225,16 +3240,19 @@ bool D3D12CommandProcessor::DrawTriangleRun(
     D3D12Shader* vs, D3D12Shader* ps) {
   // The index and vertex pages have just passed one coherent residency
   // probe. Shader constants and index limits still change independently.
+  // Every run hit is also a native draw, pipeline candidate and hit,
+  // repeated raster and reused index. Add run_hits_ at the three audit
+  // points and the report instead of updating five more counters per draw.
   ++run_hits_;
   previous_pipeline_hit_ = true;
-  ++native_indices_;
-  ++pipeline_candidates_;
-  ++pipeline_hits_;
-  ++static_raster_hits_;
-  ++index_reuses_;
   const uint32_t previous_fixed = fixed_state_change_;
-  render_target_cache_->ContinueTriangleRun();
-  UpdateZPDScale(1);
+  kept_targets_ += render_target_cache_->ContinueTriangleRun();
+  if (NeedsQueryScale(zpd_active_segment_.logical_active,
+                      zpd_active_segment_.scale_area, 1)) {
+    UpdateZPDScale(1);
+  } else {
+    ++kept_scales_;
+  }
   if (UpdateTriangleIndices(regs, index.endian, system_constants_)) {
     cbuffer_binding_system_.up_to_date = false;
   }
@@ -3274,12 +3292,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   bool sample_draw = false;
   if (waw_reporting_) {
     ++waw_window_.draws;
-    if (compact_draws_) ++compact_draw_count_;
-    if (fast_draws_) ++fast_draw_count_;
-    if (stream_draws_) ++stream_draw_count_;
-    if (triangle_draws_) ++triangle_draw_count_;
-    if (resident_draws_) ++resident_draw_count_;
-    if (priority_owner_) ++priority_draw_count_;
     const uint32_t interval = cvars::waw_draw_sample_interval;
     if (interval) {
       sample_draw = (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1;
@@ -3407,7 +3419,7 @@ bool D3D12CommandProcessor::IssueGeneralDraw(
       DirectTriangleIndex::Try(regs, D3D12SharedMemory::kBufferSize, direct);
   if (direct_index) {
     ++native_indices_;
-    if (audit_run || (waw_reporting_ && (native_indices_ & 1023) == 1)) {
+    if (audit_run || (waw_reporting_ && ((native_indices_ + run_hits_) & 1023) == 1)) {
       // The full path owns residency and supplies the actual result here.
       if (!primitive_processor_->Process(primitive_processing_result)) {
         return false;
@@ -3524,7 +3536,7 @@ bool D3D12CommandProcessor::IssueGeneralDraw(
   if (use_previous) ++pipeline_hits_;
   const bool audit_pipeline =
       use_previous && (audit_run ||
-                       (waw_reporting_ && ((pipeline_hits_ & 511) == 1)));
+                       (waw_reporting_ && (((pipeline_hits_ + run_hits_) & 511) == 1)));
   if (use_previous && !audit_pipeline) {
     pipeline_handle = current_guest_pipeline_;
     bound_depth_and_color_render_target_bits =
@@ -3695,7 +3707,7 @@ bool D3D12CommandProcessor::IssueGeneralDraw(
     if (reuse_raster) {
       ++static_raster_hits_;
       check_raster = audit_run ||
-                     (waw_reporting_ && (static_raster_hits_ & 255) == 1);
+                     (waw_reporting_ && ((static_raster_hits_ + run_hits_) & 255) == 1);
       if (!same_texture_inputs) {
         ++rebound_raster_hits_;
         if (UpdateTextureConstants(*texture_cache_, used_texture_mask,
@@ -4697,6 +4709,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // fulfilled).
     assert_zero(replay_published_);
     shared_index_format_ = DXGI_FORMAT_UNKNOWN;
+    // This may be inside the first draw. Its attempt was recorded with
+    // the previous flags, so flush before replacing any of them.
+    if (waw_reporting_) ChargeDrawModes();
     compact_draws_ =
         static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
         (cvars::waw_compact_draws == 1 ||
