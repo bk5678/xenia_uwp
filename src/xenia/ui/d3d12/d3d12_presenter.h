@@ -15,6 +15,7 @@
 #include <memory>
 #include <utility>
 
+#include "xenia/base/frame_deadline.h"
 #include "xenia/base/math.h"
 #include "xenia/ui/d3d12/d3d12_gpu_completion_timeline.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
@@ -77,6 +78,7 @@ class D3D12Presenter final : public Presenter {
     // kGuestOutputFormat, supports UAV. The initial state in the callback is
     // kGuestOutputInternalState, and the callback must also transition it back
     // to kGuestOutputInternalState before finishing.
+    OutputFrameTag timing{};
     ID3D12Resource* resource_uav_capable() const { return resource_.Get(); }
 
    private:
@@ -318,6 +320,9 @@ class D3D12Presenter final : public Presenter {
   std::array<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>,
              kGuestOutputMailboxSize>
       guest_output_resources_;
+  std::array<OutputFrameTag, kGuestOutputMailboxSize> guest_output_timing_{};
+  // Accessed only by the serialized paint path.
+  PresentDeadline present_deadline_;
   // The guest output resources are protected by two completion timelines - the
   // refresher one (for writing to them via the guest_output_resources_
   // references) and the paint one (for presenting it via the

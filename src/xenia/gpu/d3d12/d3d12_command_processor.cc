@@ -2408,8 +2408,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (!packet_budget_.Allow()) packet_runs_ = false;
   if (report) {
     ChargeDrawModes();
-    const double now = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto now = std::chrono::steady_clock::now();
     // Read CPU accounting only at window boundaries, not on every frame/draw.
     uint64_t render_cpu_ticks = 0, process_cpu_ticks = 0;
     std::unordered_map<uint32_t, uint64_t> guest_cpu_ticks;
@@ -2454,7 +2453,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       waw_guest_thread_ticks_ = guest_cpu_ticks;
     }
     const auto& per_swap = shared_memory_->PeekRangeRequestStats();
-    if (waw_window_.AddSwap(now, per_swap.uploads, per_swap.uploaded_pages)) {
+    const bool complete = waw_window_.AddTimedSwap(
+        now, per_swap.uploads, per_swap.uploaded_pages);
+    const auto& deadline = waw_window_.deadline;
+    // Report the first miss immediately, even if this window never fills.
+    // Do not print a separate line on every late swap during a slowdown.
+    if (deadline.first_failure) {
+      XELOGI("WAW_OVER25 frame={} ns={}", deadline.interval,
+             deadline.report.ns[deadline.report.count - 1]);
+    }
+    if (complete) {
       const auto& budget = waw_window_.budget.report;
       auto& sorted = waw_window_.intervals_ms;
       // Report tail latency and the actual number of missed frame budgets,
@@ -2627,6 +2635,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              timing.ns[Phase::kFind], timing.ns[Phase::kSetup],
              timing.ns[Phase::kWatch], timing.ns[Phase::kCopy],
              timing.ns[Phase::kRecord]);
+      const auto& strict = deadline.report;
+      XELOGI("WAW_DEADLINE end={} n={} misses={} invalid={} max_ns={} "
+             "longest={} late_draws={} late_uploads={} late_pages={} ns={}",
+             deadline.interval, strict.count, strict.missed, strict.invalid,
+             strict.peak_ns, strict.longest, strict.late.draws,
+             strict.late.uploads, strict.late.pages, strict.Intervals());
       bound_triangles_ = bound_views_ = rebound_raster_hits_ = 0;
       joined_draws_ = kept_targets_ = kept_scales_ = 0;
       read_only_reuses_ = 0;
@@ -2708,6 +2722,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
        &swap_texture_desc, report, &guest_submitted, source_ready](
           ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         if (report) {
+          static_cast<ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(
+              context).timing = {waw_session_, waw_window_.deadline.interval + 1};
           swap_acquire_ms_ += std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - source_ready).count();
         }

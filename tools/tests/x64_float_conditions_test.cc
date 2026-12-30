@@ -6,6 +6,8 @@
 #endif
 #include "xenia/cpu/backend/x64/x64_float_conditions.h"
 
+#include "xenia/cpu/backend/x64/x64_single_load.h"
+
 #include <array>
 #include <bit>
 #include <cassert>
@@ -194,7 +196,71 @@ static void reject(int kind, bool reverse) {
   assert(tail == v.i && !h.getSize());
 }
 
+// Compare the translated single-precision load against the existing
+// unordered test and bit repair, including all MXCSR status bits.
+static void CheckSingleLoads() {
+  using namespace xe::cpu::backend::x64;
+  using Fn = uint64_t (*)(uint32_t);
+  auto build = [](Host& h, bool optimized) {
+#ifndef _WIN32
+    h.mov(h.ecx, h.edi);
+#endif
+    h.vmovd(h.xmm0, h.ecx);
+    Xbyak::Label resume, cold;
+    if (optimized) {
+      single_load::Expand(h, h.xmm0, cold, resume);
+    } else {
+      h.vucomiss(h.xmm0, h.xmm0);
+      h.jp(cold, h.T_NEAR);
+      h.vcvtss2sd(h.xmm0, h.xmm0);
+      h.L(resume);
+    }
+    h.vmovq(h.rax, h.xmm0);
+    h.ret();
+    h.L(cold);
+    if (optimized) {
+      single_load::ExpandNaN(h, h.xmm0, resume);
+    } else {
+      h.vcvtss2sd(h.xmm0, h.xmm0);
+      h.vmovq(h.rax, h.xmm0);
+      h.btr(h.rax, 51);
+      h.shr(h.ecx, 22);
+      h.and_(h.ecx, 1);
+      h.shl(h.rcx, 51);
+      h.or_(h.rax, h.rcx);
+      h.ret();
+    }
+    h.ready();
+    return h.getCode<Fn>();
+  };
+  Host a, b;
+  const auto older = build(a, false), faster = build(b, true);
+  const auto saved = _mm_getcsr();
+  constexpr uint32_t samples[] = {
+      0u, 1u, 0x007FFFFFu, 0x00800000u, 0x7F7FFFFFu, 0x7F800000u,
+      0x7F800001u, 0x7FBFFFFFu, 0x7FC00000u, 0x7FFFFFFFu};
+  std::mt19937 rng(272);
+  for (uint32_t mode = 0; mode < 16; ++mode) {
+    uint32_t csr = 0x1F80u | ((mode & 3) << 13) |
+                   ((mode & 4) ? 0x40u : 0u) | ((mode & 8) ? 0x8000u : 0u);
+    for (uint32_t j = 0; j < 65536; ++j) {
+      uint32_t n = j < 20 ? (samples[j / 2] | ((j & 1u) << 31))
+                          : uint32_t(rng());
+      if ((j & 15) == 7) n |= 0x7F800000u;
+      _mm_setcsr(csr);
+      uint64_t expected = older(n);
+      auto flags = _mm_getcsr();
+      _mm_setcsr(csr);
+      uint64_t actual = faster(n);
+      assert(expected == actual && flags == _mm_getcsr());
+    }
+  }
+  _mm_setcsr(saved);
+  std::puts("PASS 1048576 scalar loads, all rounding and denormal modes");
+}
+
 int main() {
+  CheckSingleLoads();
   using Fn = void (*)(double, double, uint8_t*);
   constexpr uint64_t special[] = {
       0, 0x8000000000000000ull, 1, 0x8000000000000001ull,

@@ -54,7 +54,59 @@ static void CheckRevokedPairs() {
   std::puts("PASS short revoked ranges inside stable geometry sectors");
 }
 
+static void ChangingTails() {
+  Plan p;
+  std::mt19937_64 rng(412);
+  using U = uint64_t;
+  auto mask = [](uint32_t first, uint32_t last) {
+    return (UINT64_MAX << (first & 63)) & (UINT64_MAX >> (63 - (last & 63)));
+  };
+  unsigned extended = 0;
+  for (uint32_t i = 0; i < 131072; ++i) {
+    const uint32_t a = (i % 8192) * 16;
+    const uint32_t end = a + 15;
+    const uint32_t length = 3 + (i / 8192) % 12;
+    const uint32_t last = a + length - 1;
+    const bool reverse = (i / 8192) & 1;
+    const uint32_t first = reverse ? end - length + 1 : a;
+    const uint32_t bottom = reverse ? end : last;
+    for (uint32_t j : {1u, 2u, 0u}) {
+      p.Begin(true);
+      const uint32_t lo = first - (reverse ? j : 0u);
+      const uint32_t hi = bottom + (reverse ? 0u : j);
+      p.Observe(lo, lo);
+      p.Observe(lo + 1, hi);
+    }
+    const U live = mask(first, bottom);
+    p.Invalidate(a, end, live, false);
+    const uint32_t age = i % 5;
+    for (uint32_t j = 0; j < age; ++j) p.Begin(true);
+    const uint32_t cut = first + uint32_t(rng() % (length - 1));
+    const Span head = reverse ? Span{cut + 1, bottom} : Span{first, cut};
+    p.Observe(head.first, head.last);
+    const Span full{first, bottom};
+    if (age && age < 5u) {
+      const auto actual = p.Plan(head, 0, 0);
+      assert(actual == full);
+      ++extended;
+    }
+    const U bad = rng(), gpu = rng();
+    const auto trial = p.Plan(head, bad, gpu);
+    assert(trial.first >= a && trial.last <= end &&
+           trial.first <= head.first && trial.last >= head.last);
+    if (trial != head) {
+      assert(!(mask(trial.first, trial.last) & (~live | bad | gpu)));
+    }
+    p.Invalidate(first, bottom, live, true);
+    assert(p.Plan(head, 0, 0) == head);
+    assert(p.Plan({a + 14, a + 16}, 0, 0) == (Span{a + 14, a + 16}));
+  }
+  assert(extended == 104857);
+  std::puts("PASS 131072 changing geometry tails, rotating producers and ownership");
+}
+
 int main() {
+  ChangingTails();
   CheckRevokedPairs();
   Plan p;
   std::mt19937_64 rng(83);

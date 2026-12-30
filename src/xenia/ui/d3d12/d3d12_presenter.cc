@@ -454,6 +454,10 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
   D3D12GuestOutputRefreshContext context(
       is_8bpc_out_ref, guest_output_resource_ref.second.Get());
   bool refresher_succeeded = refresher(context);
+  if (refresher_succeeded) {
+    // This slot is still exclusively writable until mailbox publication.
+    guest_output_timing_[mailbox_index] = context.timing;
+  }
   // Even if the refresher has returned false, it still might have submitted
   // some commands referencing the resource. It's better to put an excessive
   // signal and wait slightly longer, for nothing important, while shutting down
@@ -519,6 +523,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
 
   // Draw the guest output.
 
+  OutputFrameTag output_tag{};
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
   Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
@@ -528,6 +533,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
         ConsumeGuestOutput(guest_output_mailbox_index, &guest_output_properties,
                            &guest_output_paint_config));
     if (guest_output_mailbox_index != UINT32_MAX) {
+      output_tag = guest_output_timing_[guest_output_mailbox_index];
       guest_output_resource =
           guest_output_resources_[guest_output_mailbox_index].second;
     }
@@ -1055,6 +1061,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
   }
 
   if (back_buffer_clear_needed) {
+    output_tag = {};
     command_list->ClearRenderTargetView(back_buffer_rtv, kBackBufferClearColor,
                                         0, nullptr);
     back_buffer_clear_needed = false;
@@ -1108,10 +1115,30 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
       0, DXGI_PRESENT_RESTART | (paint_context_.swap_chain_allows_tearing
                                      ? DXGI_PRESENT_ALLOW_TEARING
                                      : 0));
+  const auto presented = output_tag.session ? PresentDeadline::Clock::now()
+                                            : PresentDeadline::Clock::time_point{};
   // Even if presentation has failed, work might have been enqueued anyway
   // internally before the failure according to Jesse Natalie from the DirectX
   // Discord server.
   paint_context_.present_completion_timeline->SignalAndAdvance(direct_queue);
+  // The host Present return is a second CPU-side checkpoint. It does not
+  // measure when pixels are scanned out by the display.
+  if (output_tag.session && present_result == S_OK &&
+      present_deadline_.Add(output_tag, presented)) {
+    const auto& report = present_deadline_.report;
+    if (present_deadline_.first_failure) {
+      XELOGI("WAW_PRESENT_SPIKE frame={} ns={}", present_deadline_.interval,
+             report.ns[report.count - 1]);
+    }
+    if (report.count == PresentDeadline::kIntervals) {
+      XELOGI("WAW_PRESENT end={} n={} misses={} invalid={} max_ns={} "
+             "longest={} skipped={} serial={} ns={}",
+             present_deadline_.interval, report.count, report.missed,
+             report.invalid, report.peak_ns, report.longest, report.skipped,
+             output_tag.sequence, report.Intervals());
+      present_deadline_.StartNext();
+    }
+  }
   switch (present_result) {
     case DXGI_ERROR_DEVICE_REMOVED: {
       // Present() returning DXGI_ERROR_DEVICE_REMOVED only means the device

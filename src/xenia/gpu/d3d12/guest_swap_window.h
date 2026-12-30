@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "xenia/base/frame_deadline.h"
+
 namespace xe::gpu::d3d12 {
 
 struct GuestWaitCounter {
@@ -86,6 +88,38 @@ struct GuestFrameBudget {
   Work previous;
 };
 
+struct LateFrameWork {
+  GuestFrameBudget::Work late;
+};
+struct GuestSwapDeadline : FrameDeadline<LateFrameWork> {
+  using Work = GuestFrameBudget::Work;
+
+  void StartNext() {
+    FrameDeadline<LateFrameWork>::StartNext();
+    previous_work = {};
+  }
+
+  void Add(Clock::time_point now, Work current) {
+    const auto old_count = report.count;
+    const bool late = Observe(now);
+    if (old_count != report.count) {
+      if (current.draws < previous_work.draws ||
+          current.uploads < previous_work.uploads ||
+          current.pages < previous_work.pages) {
+        ++report.invalid;
+      } else if (late) {
+        report.late.Add({current.draws - previous_work.draws,
+                         current.uploads - previous_work.uploads,
+                         current.pages - previous_work.pages});
+      }
+    }
+    previous_work = current;
+  }
+
+ private:
+  Work previous_work{};
+};
+
 // The six feature flags are stable within a submission and across all
 // draws up to the next swap. Charge their counts at those boundaries, even
 // when one of the draws returned early or opened a new submission itself.
@@ -126,7 +160,17 @@ struct GuestSwapWindow {
   double previous_ms = -1.0;
 
   GuestFrameBudget budget;
+  GuestSwapDeadline deadline;
+  static_assert(GuestSwapDeadline::kIntervals == kIntervals);
   GuestDrawModes modes;
+
+  bool AddTimedSwap(GuestSwapDeadline::Clock::time_point now, uint64_t uploads,
+                    uint64_t pages) {
+    deadline.Add(now, {draws, uploads, pages});
+    return AddSwap(std::chrono::duration<double, std::milli>(
+                       now.time_since_epoch()).count(),
+                   uploads, pages);
+  }
 
   bool AddSwap(double now, uint64_t uploads = 0, uint64_t pages = 0) {
     budget.Capture(now, previous_ms, {draws, uploads, pages});
@@ -139,6 +183,7 @@ struct GuestSwapWindow {
 
   void StartNext() {
     budget.StartNext();
+    deadline.StartNext();
     modes = {};
     count = 0;
     draws = 0;

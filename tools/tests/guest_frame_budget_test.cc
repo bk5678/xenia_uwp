@@ -77,7 +77,114 @@ static void Compare(const std::vector<Frame>& v) {
   }
 }
 
+static void ExactDeadlines() {
+  using namespace std::chrono;
+  using Deadline = xe::gpu::d3d12::GuestSwapDeadline;
+  GuestSwapWindow window;
+  uint64_t ticks = 3700000000000000ull;
+  uint64_t up = 10, pages = 22;
+  auto capture = [&]() {
+    return window.AddTimedSwap(Deadline::Clock::time_point(
+                                    nanoseconds(int64_t(ticks))),
+                                up, pages);
+  };
+  window.draws = 99;
+  assert(!capture());
+  assert(!window.deadline.report.count && !window.deadline.first_failure);
+  std::mt19937 gen(73573);
+  uint64_t streak = 0;
+  for (uint32_t block = 0; block < 2000; ++block) {
+    uint32_t missed = 0;
+    uint64_t peak = 0, longest = 0, ld = 0, lu = 0, lp = 0;
+    std::string expected;
+    for (uint32_t j = 0; j < 120; ++j) {
+      uint64_t ns = 25000000;
+      if (block == 1) ns = j == 119 ? 25000001 : 24999999;
+      if (block == 2) ns = j == 0 ? 25000001 : 8000000;
+      if (block == 3 || block == 4) ns = 39000000;
+      if (block > 4) ns = 11000000u + gen() % 51000000u;
+      const uint32_t d = gen() % 16000u, u = gen() % 1234u, p = u * 3;
+      ticks += ns;
+      window.draws += d;
+      up += u;
+      pages += p;
+      assert(capture() == (j == 119));
+      assert(window.deadline.interval == 120 * block + j + 1);
+      const bool failed = ns > 25000000;
+      assert(window.deadline.first_failure == (failed && !missed));
+      if (failed) {
+        ++missed;
+        ld += d;
+        lu += u;
+        lp += p;
+        longest = std::max(longest, ++streak);
+      } else {
+        streak = 0;
+      }
+      peak = std::max(peak, ns);
+      if (j) expected.push_back(',');
+      expected += std::to_string(ns);
+    }
+    const auto& r = window.deadline.report;
+    assert(r.count == 120 && r.missed == missed && !r.invalid);
+    assert(r.peak_ns == peak && r.longest == longest && r.Intervals() == expected);
+    assert(r.late.draws == ld && r.late.uploads == lu && r.late.pages == lp);
+    if (!block) assert(!r.missed);
+    if (block == 1 || block == 2) assert(r.missed == 1);
+    if (block == 2) assert(r.longest == 2);
+    if (block == 4) assert(r.longest == 240);
+    window.StartNext();
+    window.draws = up = pages = 0;
+    assert(!window.deadline.report.count && !window.deadline.report.missed);
+  }
+  assert(!capture() && window.deadline.report.invalid == 1);
+  window = {};
+  assert(!capture() && !window.deadline.interval);
+  ticks += 25000001;
+  assert(!capture() && window.deadline.first_failure);
+  assert(window.deadline.report.missed == 1);
+  std::puts("PASS 240000 exact deadline intervals including 25 ms plus one ns");
+}
+
+static void PresentIntervals() {
+  using namespace std::chrono;
+  using Meter = xe::PresentDeadline;
+  Meter meter;
+  auto now = Meter::Clock::time_point{};
+  assert(!meter.Add({}, now));
+  assert(meter.Add({1, 1}, now));
+  uint64_t seq = 1;
+  for (unsigned block = 0; block < 128; ++block) {
+    uint64_t omitted = 0;
+    for (unsigned j = 0; j < 120; ++j) {
+      now += milliseconds(25);
+      if (j == 0 || j == 119) now += nanoseconds(1);
+      const uint64_t gap = (j % 7) == 0 ? 2u : 0u;
+      assert(!meter.Add({1, seq}, now - nanoseconds(9)));
+      assert(!meter.Add({}, now - nanoseconds(8)));
+      seq += 1 + gap;
+      omitted += gap;
+      assert(meter.Add({1, seq}, now));
+      assert(meter.report.count == j + 1);
+      assert(meter.first_failure == (j == 0));
+    }
+    assert(meter.report.skipped == omitted && !meter.report.invalid);
+    assert(meter.report.missed == 2 && meter.report.peak_ns == 25000001);
+    assert(meter.report.longest == (block ? 2u : 1u));
+    assert(meter.interval == 120ull * (block + 1));
+    meter.StartNext();
+  }
+  assert(!meter.Add({1, seq - 2}, now));
+  assert(meter.report.invalid == 1);
+  assert(meter.Add({2, 4}, now) && !meter.interval);
+  assert(meter.report.skipped == 3 && !meter.report.invalid);
+  assert(meter.Add({2, 5}, now) && meter.report.invalid == 1);
+  std::puts("PASS 15360 host intervals, skipped frames, repaints and resets");
+}
+
 int main() {
+  PresentIntervals();
+  ExactDeadlines();
   std::vector<Frame> v(360, {24000, 12, 2, 9});
   Compare(v);
   v[119] = {33334, 123, 22, 101};
