@@ -217,6 +217,9 @@ class BaseHeap {
   // range.
   xe::memory::PageAccess QueryRangeAccess(uint32_t low_address,
                                           uint32_t high_address);
+  xe::memory::PageAccess QueryRangeAccessLocked(
+      const global_unique_lock_type& global_lock, uint32_t low_address,
+      uint32_t high_address);
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);

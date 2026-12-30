@@ -5,6 +5,103 @@
 #include <cassert>
 #include <cstdio>
 #include <random>
+#include <array>
+#include <cstring>
+#include "xenia/gpu/stream_upload_window.h"
+#include "xenia/gpu/upload_copy.h"
+
+static void CheckRealTransfers() {
+  using Copy = xe::gpu::UploadCopy;
+  alignas(64) static std::array<uint8_t, 18 * 4096> source, target;
+  std::mt19937 rng(7819);
+  for (auto& ch : source) ch = uint8_t(rng());
+  Copy copy;
+  uint32_t mask = 0;
+  const auto* src = source.data() + 4096;
+  auto* dst = target.data() + 4096;
+  auto run = [&](uint32_t bytes, bool eligible, int64_t difference,
+                 int64_t* clock) {
+    bool used_reference = false;
+    int stamps = 0;
+    const auto reference = [&]() {
+      assert(!used_reference);
+      used_reference = true;
+      std::memcpy(dst, src, bytes);
+    };
+    copy.Copy(dst, src, bytes, reference, [&]() -> int64_t {
+      ++stamps;
+      if (stamps == 2) {
+        *clock += 1000 + (used_reference ? 0 : difference);
+      }
+      return *clock;
+    });
+    if (!eligible) assert(!stamps && used_reference);
+    assert(!stamps || stamps == 2);
+    assert(std::memcmp(dst, src, bytes) == 0);
+    assert(dst[-1] == 0xA1 && dst[bytes] == 0xA1);
+  };
+  target.fill(0xA1);
+  int64_t clock = 0;
+  run(8192, false, 0, &clock);
+  copy.Begin(41, true);
+  for (uint32_t bad : {0u, 1u, 4095u, 4097u, 65537u}) {
+    target.fill(0xA1);
+    run(bad, false, 0, &clock);
+  }
+  assert(!Copy::Compatible(dst, src + 1, 4096));
+  assert(!Copy::Compatible(dst + 16, src, 4096));
+  const bool usable = Copy::Compatible(dst, src, 4096);
+  for (uint32_t pages = 1; pages <= Copy::kClasses; ++pages) {
+    const uint32_t length = pages * 4096;
+    target.fill(0xA1);
+    if (usable) {
+      Copy::Linear(dst, src, length);
+      assert(std::memcmp(dst, src, length) == 0);
+      assert(dst[-1] == 0xA1 && dst[length] == 0xA1);
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int i = 0; i < 6000; ++i) {
+        source[4096 + (rng() % length)] ^= 1;
+        run(length, usable, pass ? 300 : -200, &clock);
+      }
+      auto stats = copy.Consume(mask);
+      if (usable) {
+        assert(stats.eligible == 6000 && stats.eligible_pages == 6000 * pages);
+        assert(stats.decisions >= 1);
+        if (pass) assert(!(mask & (1u << (pages - 1))));
+        else assert(mask & (1u << (pages - 1)));
+        assert(stats.sampled[0] && stats.sampled[1]);
+        for (unsigned j = 0; j < 2; ++j) {
+          assert(stats.timed_pages[j] == stats.sampled[j] * pages);
+        }
+      } else {
+        assert(!stats.eligible && !stats.streamed && !mask);
+      }
+    }
+  }
+  copy.Begin(42, true);
+  target.fill(0xA1);
+  for (int i = 0; i < 5000; ++i) run(4096, usable, -20, &clock);
+  copy.Consume(mask);
+  assert(mask == 0);
+  for (int i = 0; i < 6000; ++i) run(4096, usable, -400, &clock);
+  copy.Consume(mask);
+  assert(mask == uint32_t(usable));
+  copy.Begin(43, true);
+  copy.Consume(mask);
+  assert(!mask);
+  copy.Begin(43, false);
+  run(4096, false, 0, &clock);
+  xe::gpu::StreamUploadWindow window;
+  window.BeginFrame(true, true);
+  window.RecordRevocation(0xFF, 0x40, false);
+  window.RecordRevocation(0x33, 0, true);
+  auto counts = window.Consume();
+  assert(counts.exact_pages == 4 && counts.direct_pages == 1 &&
+         counts.adjacent_pages == 7 && window.Consume().adjacent_pages == 0);
+  std::puts("PASS exact page copies, bounds, sampling, fallback and revocations");
+}
+
 
 #include "xenia/gpu/geometry_upload.h"
 
@@ -55,6 +152,7 @@ static void CheckRevokedPairs() {
 }
 
 int main() {
+  CheckRealTransfers();
   CheckRevokedPairs();
   Plan p;
   std::mt19937_64 rng(83);

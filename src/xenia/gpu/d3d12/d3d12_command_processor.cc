@@ -66,6 +66,10 @@ DEFINE_uint32(waw_join_primaries, 0,
 DEFINE_uint32(waw_packet_runs, 0,
               "WaW only. Group contiguous register writes and draws. "
               "0 off, 1 on, 2 compare.", "GPU");
+DEFINE_bool(waw_upload_comparison, false,
+            "WaW only. Reuse held locks, compare real D3D upload times by "
+            "size and keep the established copy on inconclusive results.",
+            "GPU");
 DEFINE_uint32(waw_geometry_uploads, 0,
               "WaW only. Group recurring CPU-invalidated geometry uploads. "
               "Requires waw_stream_uploads. 0 off, 1 on, 2 compare.", "GPU");
@@ -2633,6 +2637,21 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              cadence.adjusted, cadence.locked, cadence.source, cadence.hz,
              cadence.residual, cadence.phase, cadence.target, cadence.period,
              uint32_t(cadence.stopped));
+      uint32_t selected_lengths = 0, locks_saved = 0;
+      const auto copies = shared_memory_->ConsumeUploadComparison(
+          selected_lengths, locks_saved);
+      XELOGI("WAW_COPY end={} eligible={} pages={} linear={} linear_pages={} "
+             "reused_locks={} exact={} direct={} adjacent={} "
+             "reference={} reference_pages={} reference_ns={} "
+             "candidate={} candidate_pages={} candidate_ns={} "
+             "epochs={} wins={} med_old_ns={} med_new_ns={} mask={} skipped={}",
+             deadline.interval, copies.eligible, copies.eligible_pages,
+             copies.streamed, copies.streamed_pages, locks_saved,
+             windows.exact_pages, windows.direct_pages, windows.adjacent_pages,
+             copies.sampled[0], copies.timed_pages[0], copies.ns[0],
+             copies.sampled[1], copies.timed_pages[1], copies.ns[1],
+             copies.decisions, copies.wins, copies.median_old, copies.median_new,
+             selected_lengths, copies.skipped);
       const auto& strict = deadline.report;
       XELOGI("WAW_DEADLINE end={} n={} misses={} invalid={} max_ns={} "
              "longest={} late_draws={} late_uploads={} late_pages={} ns={}",
@@ -4909,6 +4928,13 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     frame_open_ = true;
+    shared_memory_->BeginUploadComparison(
+        graphics_system_->title_session(),
+        cvars::waw_upload_comparison && cvars::waw_stream_uploads == 1 &&
+            static_cast<uint32_t>(graphics_system_->title_session()) ==
+                0x4156081C &&
+            stream_draws_ && trace_state_ == TraceState::kDisabled &&
+            !trace_writer_.is_open() && !cvars::gpu_allow_invalid_upload_range);
     shared_memory_->BeginStreamUploadFrame(
         static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
         stream_draws_ &&

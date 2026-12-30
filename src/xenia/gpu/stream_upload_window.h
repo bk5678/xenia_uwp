@@ -22,6 +22,7 @@ class StreamUploadWindow {
  public:
   struct Counts {
     uint32_t frames = 0;
+    uint32_t exact_pages = 0, direct_pages = 0, adjacent_pages = 0;
     uint32_t faults = 0;
     uint32_t narrow = 0;
     uint32_t kept = 0;
@@ -47,6 +48,16 @@ class StreamUploadWindow {
     if (enabled) ++counts_.frames;
   }
 
+  // Called and consumed under the memory critical region.
+  void RecordRevocation(uint64_t live, uint64_t requested, bool exact) {
+    if (!enabled_) return;
+    if (exact) {
+      counts_.exact_pages += uint32_t(std::popcount(live));
+    } else {
+      counts_.direct_pages += uint32_t(std::popcount(live & requested));
+      counts_.adjacent_pages += uint32_t(std::popcount(live & ~requested));
+    }
+  }
   Counts Consume() {
     Counts result = counts_;
     counts_ = {};

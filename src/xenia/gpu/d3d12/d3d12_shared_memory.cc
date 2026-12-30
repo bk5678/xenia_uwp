@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/d3d12/d3d12_shared_memory.h"
 
+#include <chrono>
 #include <cstring>
 
 #include "xenia/base/assert.h"
@@ -318,6 +319,18 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(
 bool D3D12SharedMemory::UploadRanges(
     const std::pair<uint32_t, uint32_t>* upload_page_ranges,
     uint32_t num_upload_page_ranges) {
+  return UploadRangesImpl(upload_page_ranges, num_upload_page_ranges, nullptr);
+}
+
+bool D3D12SharedMemory::UploadWithLock(
+    const std::pair<uint32_t, uint32_t>* ranges, uint32_t count,
+    const global_unique_lock_type& held) {
+  return UploadRangesImpl(ranges, count, &held);
+}
+
+bool D3D12SharedMemory::UploadRangesImpl(
+    const std::pair<uint32_t, uint32_t>* upload_page_ranges,
+    uint32_t num_upload_page_ranges, const global_unique_lock_type* held) {
   if (!num_upload_page_ranges) {
     return true;
   }
@@ -339,14 +352,19 @@ bool D3D12SharedMemory::UploadRanges(
       const uint32_t range_end_addr =
           upload_range_last_page << page_size_log2();
 
-      const memory::PageAccess start_access =
-          memory().GetPhysicalHeap()->QueryRangeAccess(range_start_addr,
-                                                       range_start_addr);
+      auto* heap = memory().GetPhysicalHeap();
+      auto access = [&](uint32_t address) {
+        if (held) {
+          ++reused_locks_;
+          return heap->QueryRangeAccessLocked(*held, address, address);
+        }
+        return heap->QueryRangeAccess(address, address);
+      };
+      const memory::PageAccess start_access = access(range_start_addr);
       const memory::PageAccess end_access =
           stream_uploads() && range_end_addr == range_start_addr
               ? start_access
-              : memory().GetPhysicalHeap()->QueryRangeAccess(range_end_addr,
-                                                              range_end_addr);
+              : access(range_end_addr);
 
       if (start_access == xe::memory::PageAccess::kNoAccess ||
           end_access == xe::memory::PageAccess::kNoAccess) {
@@ -368,22 +386,26 @@ bool D3D12SharedMemory::UploadRanges(
         XELOGE("Shared memory: Failed to get an upload buffer");
         return false;
       }
-      MakeRangeValid(upload_range_start << page_size_log2(),
-                     uint32_t(upload_buffer_size), false);
-
-      if (upload_buffer_size < (1ULL << 32) && upload_buffer_size > 8192) {
-        memory::vastcpy(
-            upload_buffer_mapping,
-            memory().TranslatePhysical(upload_range_start << page_size_log2()),
-            static_cast<uint32_t>(upload_buffer_size));
-        swcache::WriteFence();
-
-      } else {
-        memcpy(
-            upload_buffer_mapping,
-            memory().TranslatePhysical(upload_range_start << page_size_log2()),
-            upload_buffer_size);
-      }
+      const uint32_t address = upload_range_start << page_size_log2();
+      MakeRangeValid(address, uint32_t(upload_buffer_size), false, held);
+      if (held) ++reused_locks_;
+      uint8_t* source = memory().TranslatePhysical(address);
+      upload_copy_.Copy(
+          upload_buffer_mapping, source, upload_buffer_size,
+          [&]() {
+            if (upload_buffer_size < (1ULL << 32) && upload_buffer_size > 8192) {
+              memory::vastcpy(upload_buffer_mapping, source,
+                              uint32_t(upload_buffer_size));
+              swcache::WriteFence();
+            } else {
+              memcpy(upload_buffer_mapping, source, upload_buffer_size);
+            }
+          },
+          []() {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+          });
       command_list.D3DCopyBufferRegion(
           buffer_, upload_range_start << page_size_log2(), upload_buffer,
           UINT64(upload_buffer_offset), UINT64(upload_buffer_size));

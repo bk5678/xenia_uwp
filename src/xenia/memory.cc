@@ -1715,6 +1715,17 @@ bool BaseHeap::QueryProtect(uint32_t address, uint32_t* out_protect) {
 
 xe::memory::PageAccess BaseHeap::QueryRangeAccess(uint32_t low_address,
                                                   uint32_t high_address) {
+  auto global_lock = global_critical_region_.Acquire();
+  return QueryRangeAccessLocked(global_lock, low_address, high_address);
+}
+
+xe::memory::PageAccess BaseHeap::QueryRangeAccessLocked(
+    const global_unique_lock_type& global_lock, uint32_t low_address,
+    uint32_t high_address) {
+  if (!global_lock.owns_lock() ||
+      global_lock.mutex() != &global_critical_region_.mutex()) {
+    return QueryRangeAccess(low_address, high_address);
+  }
   if (low_address > high_address || low_address < heap_base_ ||
       (high_address - heap_base_) >= heap_size_) {
     return xe::memory::PageAccess::kNoAccess;
@@ -1723,18 +1734,15 @@ xe::memory::PageAccess BaseHeap::QueryRangeAccess(uint32_t low_address,
   uint32_t high_page_number = (high_address - heap_base_) >> page_size_shift_;
   bool all_readable = true;
   bool all_writable = true;
-  {
-    auto global_lock = global_critical_region_.Acquire();
-    for (uint32_t i = low_page_number; i <= high_page_number; ++i) {
-      uint32_t page_protect = page_table_[i].current_protect;
-      if (!(page_protect & kMemoryProtectRead)) {
-        all_readable = false;
-      }
-      // Check if page is writable in any form (Write or WriteCombine)
-      if (!(page_protect & kMemoryProtectWrite) &&
-          !(page_protect & kMemoryProtectWriteCombine)) {
-        all_writable = false;
-      }
+  for (uint32_t i = low_page_number; i <= high_page_number; ++i) {
+    uint32_t page_protect = page_table_[i].current_protect;
+    if (!(page_protect & kMemoryProtectRead)) {
+      all_readable = false;
+    }
+    // Check if page is writable in any form (Write or WriteCombine)
+    if (!(page_protect & kMemoryProtectWrite) &&
+        !(page_protect & kMemoryProtectWriteCombine)) {
+      all_writable = false;
     }
   }
   if (all_readable && all_writable) {

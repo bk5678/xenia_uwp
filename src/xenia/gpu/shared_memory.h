@@ -81,6 +81,7 @@ class SharedMemory {
                     bool lock_through_upload = false, bool geometry = false);
   void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
   bool stream_uploads() const { return stream_uploads_; }
+  void EnableUploadLockReuse(bool enabled) { reuse_upload_lock_ = enabled; }
   void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
@@ -88,6 +89,7 @@ class SharedMemory {
     if (!enabled && !stream_uploads_) return;
     auto lock = global_critical_region_.Acquire();
     stream_uploads_ = enabled;
+    reuse_upload_lock_for_stats_ = enabled && reuse_upload_lock_;
     const bool local_writes = geometry && page_size_log2_ == 12 &&
                               memory_invalidation_callback_handle_;
     stream_window_.BeginFrame(enabled, local_writes);
@@ -190,7 +192,17 @@ class SharedMemory {
                                                 uint32_t length_allocations);
 
   // Mark the memory range as updated and protect it.
-  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu);
+  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu,
+                      const global_unique_lock_type* held = nullptr);
+
+  // No change in lock scope. Only lend a lock the caller would otherwise
+  // hold through this entire upload. The default backend keeps its path.
+  virtual bool UploadWithLock(
+      const std::pair<uint32_t, uint32_t>* ranges, uint32_t count,
+      const global_unique_lock_type& held) {
+    (void)held;
+    return UploadRanges(ranges, count);
+  }
 
   // Uploads a range of host pages - only called if host GPU sparse memory
   // allocation succeeded if needed. While uploading, MakeRangeValid must be
@@ -275,6 +287,8 @@ class SharedMemory {
   // The GPU thread changes the switch under the lock. Guest callbacks
   // read it and access the history only under the same lock.
   bool stream_uploads_ = false;
+  bool reuse_upload_lock_ = false;
+  bool reuse_upload_lock_for_stats_ = false;
   StreamUploadWindow stream_window_;
   GeometryUpload geometry_upload_;
   PageReadEpoch page_epoch_;

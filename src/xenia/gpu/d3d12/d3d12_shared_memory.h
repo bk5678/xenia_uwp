@@ -17,6 +17,7 @@
 
 #include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/trace_writer.h"
+#include "xenia/gpu/upload_copy.h"
 #include "xenia/memory.h"
 #include "xenia/ui/d3d12/d3d12_api.h"
 #include "xenia/ui/d3d12/d3d12_upload_buffer_pool.h"
@@ -44,6 +45,15 @@ class D3D12SharedMemory : public SharedMemory {
 
   void CompletedSubmissionUpdated();
   void BeginSubmission();
+
+  void BeginUploadComparison(uint64_t session, bool enabled) {
+    EnableUploadLockReuse(enabled);
+    upload_copy_.Begin(session, enabled);
+  }
+  UploadCopy::Stats ConsumeUploadComparison(uint32_t& mask, uint32_t& locks) {
+    locks = std::exchange(reused_locks_, 0u);
+    return upload_copy_.Consume(mask);
+  }
 
   // RequestRange may transition the buffer to copy destination - call it before
   // UseForReading or UseForWriting.
@@ -94,6 +104,13 @@ class D3D12SharedMemory : public SharedMemory {
                     uint32_t num_ranges) override;
 
  private:
+  bool UploadWithLock(const std::pair<uint32_t, uint32_t>* ranges,
+                      uint32_t count,
+                      const global_unique_lock_type& held) override;
+  bool UploadRangesImpl(const std::pair<uint32_t, uint32_t>* ranges,
+                        uint32_t count, const global_unique_lock_type* held);
+  UploadCopy upload_copy_;
+  uint32_t reused_locks_ = 0;
   D3D12CommandProcessor& command_processor_;
   TraceWriter& trace_writer_;
 

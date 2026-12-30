@@ -323,7 +323,8 @@ bool SharedMemory::AllocateSparseHostGpuMemoryRange(
 }
 
 void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
-                                  bool written_by_gpu) {
+                                  bool written_by_gpu,
+                                  const global_unique_lock_type* held) {
   if (length == 0 || start >= kBufferSize) {
     return;
   }
@@ -335,7 +336,12 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
   uint32_t valid_block_last = valid_page_last >> 6;
 
   {
-    auto global_lock = global_critical_region_.Acquire();
+    auto own = global_critical_region_.AcquireDeferred();
+    if (!held || !held->owns_lock() ||
+        held->mutex() != &global_critical_region_.mutex()) {
+      own.lock();
+      held = &own;
+    }
 
     PageReadEpoch::Change pages_changing(page_epoch_);
     if (written_by_gpu) {
@@ -361,7 +367,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     if (stream_uploads_ && !written_by_gpu &&
         memory_invalidation_callback_handle_) {
       memory().ArmPhysicalWriteWatchesLocked(
-          global_lock, valid_page_first << page_size_log2_,
+          *held, valid_page_first << page_size_log2_,
           (valid_page_last - valid_page_first + 1) << page_size_log2_);
       return;
     }
@@ -551,6 +557,10 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   ++range_request_stats_.uploads;
   for (uint32_t i = 0; i < current_upload_range; ++i) {
     range_request_stats_.uploaded_pages += uploads[i].second;
+  }
+  if (reuse_upload_lock_ && geometry && lock_through_upload &&
+      global_lock.owns_lock()) {
+    return UploadWithLock(uploads, current_upload_range, global_lock);
   }
   return UploadRanges(uploads, current_upload_range);
 }
@@ -745,7 +755,21 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
     auto& word = system_page_flags_valid_[i];
-    SharedPageValidity::StoreLocked(word, SharedPageValidity::Load(word) & ~invalidate_bits);
+    const uint64_t old = SharedPageValidity::Load(word);
+    if (reuse_upload_lock_for_stats_ && stream_uploads_) {
+      // The range selected by a write fault may be wider than that write.
+      // Count only live CPU data. Extra invalidations are an upper bound
+      // on avoidable work, never a license to omit a watch or an upload.
+      const uint64_t live = old & invalidate_bits &
+                            ~system_page_flags_valid_and_gpu_written_[i];
+      const uint32_t actual_first = physical_address_start >> page_size_log2_;
+      const uint32_t actual_last = physical_address_last >> page_size_log2_;
+      uint64_t actual = UINT64_MAX;
+      if (i == (actual_first >> 6)) actual &= UINT64_MAX << (actual_first & 63);
+      if (i == (actual_last >> 6)) actual &= UINT64_MAX >> (63 - (actual_last & 63));
+      stream_window_.RecordRevocation(live, actual, exact_range);
+    }
+    SharedPageValidity::StoreLocked(word, old & ~invalidate_bits);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
   }
 
