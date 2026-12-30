@@ -44,6 +44,10 @@ DEFINE_int32(waw_audio_queue, 0,
              "WaW XAudio2 only. Adaptive 6-24 frame queue limit. "
              "Zero preserves the original pacing.",
              "APU");
+DEFINE_bool(waw_audio_refill, true,
+            "WaW XAudio2 only. Allow one prompt refill at low depth when "
+            "waw_audio_queue is enabled.",
+            "APU");
 
 namespace xe {
 namespace apu {
@@ -157,7 +161,7 @@ void AudioSystem::WorkerThreadMain() {
       xe::threading::Wait(resume_event_.get(), false);
       continue;
     }
-    const uint64_t now = clock_us();
+    uint64_t now = clock_us();
     size_t client_index = kMaximumClientCount;
     uint64_t earliest_pump_us = std::numeric_limits<uint64_t>::max();
     uint64_t generation = 0;
@@ -186,6 +190,13 @@ void AudioSystem::WorkerThreadMain() {
         auto* driver = clients_[client_index].driver;
         auto* queue = driver ? driver->render_queue() : nullptr;
         reserve_at_submit = queue && queue->active();
+        if (reserve_at_submit && queue->urgent() && cvars::waw_audio_refill) {
+          now = clock_us();
+          auto& due = clients_[client_index].next_pump_us;
+          if (queue->TryRefill(now, kAudioIntervalSlack, due)) {
+            earliest_pump_us = due;
+          }
+        }
         if (!reserve_at_submit) {
           clients_[client_index].next_pump_us =
               (earliest_pump_us > now ? earliest_pump_us : now) + interval_us();

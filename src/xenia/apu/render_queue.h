@@ -68,6 +68,9 @@ class RenderQueue {
   // If the guest mixes asynchronously it may submit during the timed wait.
   // Sampling here also avoids spending a deadline on an interrupted wait.
   bool Schedule(uint64_t nominal_us, uint64_t now_us, uint64_t& due_us) {
+    // A shortened wait must always be followed by a normally paced request.
+    // Re-selecting a client after an interrupted wait cannot rearm it.
+    if (refill_cooldown_) --refill_cooldown_;
     const uint64_t late = due_us && now_us > due_us ? now_us - due_us : 0;
     const auto before = observed_;
     const Request request = Plan(nominal_us, late);
@@ -86,6 +89,23 @@ class RenderQueue {
   }
 
   bool urgent() const { return urgent_; }
+
+  // Called under the render lock on the selected worker client. If an
+  // urgent callback delivered a new packet and there is still very little
+  // audio, avoid one more timed wait. Cap the saved wait at one short
+  // interval. Never borrow time from a future deadline or replay old work.
+  bool TryRefill(uint64_t now_us, uint64_t slack_us, uint64_t& due_us) {
+    if (!urgent_ || refill_cooldown_ || submitted_ - observed_ != 1 ||
+        depth() > 5 || now_us >= due_us || due_us - now_us <= slack_us ||
+        due_us - now_us - slack_us > nominal_us_ * 3 / 10 ||
+        last_us_ > now_us || now_us - last_us_ >= nominal_us_) {
+      return false;
+    }
+    refill_cooldown_ = 2;
+    ++refills_;
+    due_us = now_us;
+    return true;
+  }
 
   Request Plan(uint64_t nominal_us, uint64_t late_us = 0) {
     if (!active()) return {nominal_us, true};
@@ -165,7 +185,7 @@ class RenderQueue {
   struct Stats {
     uint32_t frames, low, high, avg_x100, empty, starved, errors, held;
     uint64_t max_gap_us, elapsed_us, max_late_us;
-    uint32_t decisions, unanswered, rescues;
+    uint32_t decisions, unanswered, rescues, refills;
   };
 
   bool TakeStats(Stats& out) {
@@ -174,10 +194,10 @@ class RenderQueue {
            starved_.exchange(0, std::memory_order_relaxed),
            errors_.exchange(0, std::memory_order_relaxed), held_, gap_us_,
            last_us_ >= report_start_us_ ? last_us_ - report_start_us_ : 0,
-           max_late_us_, decisions_, unanswered_, rescues_};
+           max_late_us_, decisions_, unanswered_, rescues_, refills_};
     report_start_us_ = last_us_;
     max_late_us_ = 0;
-    decisions_ = unanswered_ = rescues_ = 0;
+    decisions_ = unanswered_ = rescues_ = refills_ = 0;
     samples_ = sum_ = high_ = empty_ = held_ = 0;
     low_ = UINT32_MAX;
     gap_us_ = 0;
@@ -215,6 +235,7 @@ class RenderQueue {
   uint32_t empty_ = 0, held_ = 0;
   uint64_t gap_us_ = 0, last_us_ = 0;
   bool urgent_ = false;
+  uint32_t refill_cooldown_ = 0, refills_ = 0;
   uint64_t report_start_us_ = 0, max_late_us_ = 0;
   uint32_t decisions_ = 0, unanswered_ = 0, rescues_ = 0;
   std::atomic<uint32_t> completed_{0}, starved_{0}, errors_{0};

@@ -93,6 +93,7 @@ Replay Run(const Load& load, uint32_t seed, uint32_t target) {
   };
   while (now < 120000000) {
     if (target) assert(available == queue.depth());
+    if (target) queue.TryRefill(now, 400, due);
     const uint64_t fire = std::max(now, due > 400 ? due - 400 : 0);
     if (!target) due = std::max(due, now) + nominal;
     advance(fire + rng() % load.jitter);
@@ -151,7 +152,61 @@ Replay Run(const Load& load, uint32_t seed, uint32_t target) {
   return out;
 }
 
+// Exercise the worker decision with a real previous submission, including
+// re-selection after a wake event, lost responses and a depleted mixer.
+void TestRefill() {
+  constexpr uint64_t tick = 5333, slack = 400;
+  RenderQueue queue;
+  uint64_t due = 1800;
+  assert(!queue.TryRefill(500, slack, due) && due == 1800);
+  queue.Configure(24);
+  for (unsigned i = 0; i < 8; ++i) queue.Submitted(i, 100 + 100 * i);
+  assert(!queue.TryRefill(900, slack, due) && due == 1800);
+  for (unsigned i = 0; i < 6; ++i) queue.Completed();
+  assert(queue.Schedule(tick, 1800, due) && due == 3399 && queue.urgent());
+  assert(!queue.TryRefill(1900, slack, due) && due == 3399);
+  queue.Submitted(2, 2100);
+  auto reject = [&](uint64_t now, uint64_t deadline) {
+    uint64_t selected = deadline;
+    assert(!queue.TryRefill(now, slack, selected) && selected == deadline);
+  };
+  reject(2000, due);                 // clock moved backwards
+  reject(2100, 2100 + tick);         // not a short recovery interval
+  reject(due - slack, due);          // no timed wait
+  reject(due + 1, due);              // late already
+  reject(2100 + tick, 3000 + tick);  // stale after suspension
+  assert(queue.TryRefill(2150, slack, due) && due == 2150);
+  reject(2151, 3399);                // interrupted wait cannot reuse the packet
+  assert(queue.Schedule(tick, 2160, due) && due == 3759);
+  queue.Submitted(3, 2300);
+  reject(2350, due);                 // must pace the next request
+  reject(2360, due);
+  assert(queue.Schedule(tick, 3759, due) && queue.urgent());
+  queue.Submitted(4, 3800);
+  assert(queue.TryRefill(3900, slack, due) && due == 3900);
+  assert(queue.Schedule(tick, 3900, due));
+  queue.Submitted(5, 4100);
+  reject(4200, due);
+  assert(queue.Schedule(tick, due, due) && queue.urgent());
+  queue.Submitted(6, due - 1300);
+  reject(due - 1200, due);           // hysteresis alone cannot authorize work
+  for (unsigned i = 0; i < 6; ++i) queue.Completed();
+  queue.Submitted(1, due - 1100);
+  reject(due - 1000, due);           // multiple submissions
+  RenderQueue::Stats stats;
+  for (int period = 0; period < 2; ++period) {
+    for (unsigned i = 0; i < (period ? 1024u : 1018u); ++i) {
+      queue.Completed();
+      queue.Submitted(1, due + i * tick);
+    }
+    assert(queue.TakeStats(stats) && stats.refills == (period ? 0u : 2u));
+    assert(!queue.TakeStats(stats));
+    due += 1024 * tick;
+  }
+}
+
 int main() {
+  TestRefill();
   constexpr uint32_t title = 0x4156081C;
   for (int i=-16;i<=1024;++i) {
     assert(!RenderQueue::Target(title+1, i));

@@ -276,11 +276,12 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
     if (queue_.TakeStats(stats)) {
       XELOGI("WAW_AUDIO n={} target={} low={} high={} avg_x100={} empty={} "
              "starved={} errors={} held={} max_gap_us={} elapsed_us={} "
-             "max_late_us={} decisions={} unanswered={} rescues={}",
+             "max_late_us={} decisions={} unanswered={} rescues={} "
+             "refills={}",
              stats.frames, queue_.target(), stats.low, stats.high,
              stats.avg_x100, stats.empty, stats.starved, stats.errors,
              stats.held, stats.max_gap_us, stats.elapsed_us, stats.max_late_us,
-             stats.decisions, stats.unanswered, stats.rescues);
+             stats.decisions, stats.unanswered, stats.rescues, stats.refills);
     }
   }
 
