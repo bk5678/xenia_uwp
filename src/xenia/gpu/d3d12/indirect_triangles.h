@@ -103,6 +103,62 @@ struct IndirectTriangles {
     }
   };
 
+  // Preserve the original groups of eight. Taking the first few draws
+  // of a group and then encountering a different signature could otherwise
+  // leave up to seven direct calls in place of one indirect call.
+  struct Partial {
+    struct Draw {
+      Views current;
+      uint32_t changed, count, first;
+    };
+    Views previous{};
+    Draw records[kDraws - 1]{};
+
+    // Only for an adjacent, unpublished command. Keep a CPU copy of at
+    // most seven draws. The GPU upload is write-only, even on rollback.
+    template <typename Stats, typename Restore>
+    bool Append(Span& span, uint32_t mask, uint32_t& draws, Views& last,
+                const Views& current, uint32_t changed, uint32_t n,
+                uint32_t first, Stats& stats, Restore restore) {
+      if (!span.data || mask >= kMasks || draws < kDraws || draws >= kMaxDraws) {
+        return false;
+      }
+      const uint32_t tail = draws % kDraws;
+      if (!tail) {
+        // Never start a partial group that cannot fit in this span.
+        if ((changed & ~mask) || span.used > Span::kBytes - Size(mask)) {
+          return false;
+        }
+        previous = last;
+      }
+      if (!span.Append(mask, draws, last, current, changed, n, first)) {
+        if (tail) {
+          // No intervening publication, barrier or other draw. Rebuild
+          // direct records in their original order so the caller can
+          // offer the new draw and still batch a complete group.
+          const uint32_t bytes = tail * Stride(mask);
+          draws -= tail;
+          last = previous;
+          span.used -= bytes;
+          stats.bytes -= bytes;
+          stats.appended -= tail;
+          for (uint32_t i = 0; i < tail; ++i) {
+            const auto& draw = records[i];
+            const uint32_t updates = uint32_t(std::popcount(draw.changed));
+            stats.updates -= updates;
+            restore(draw, updates);
+          }
+        }
+        return false;
+      }
+      if (tail + 1 < kDraws) records[tail] = {current, changed, n, first};
+      ++stats.appended;
+      stats.updates += uint32_t(std::popcount(changed));
+      stats.bytes += Stride(mask);
+      return true;
+    }
+  };
+
   struct Pending {
     uint32_t count = 0;
     uint32_t mask = 0;

@@ -46,14 +46,19 @@ bool DeferredCommandList::TryAppendIndirect(
   auto& args = *reinterpret_cast<IndirectArguments*>(
       command_stream_.data() + indirect_span_.begin +
       kCommandHeaderSizeElements * sizeof(uintmax_t));
-  if (!indirect_span_.Append(args.mask, args.draws, args.last, current,
-                             changed, n, first)) {
-    return false;
-  }
-  ++indirect_stats_.appended;
-  indirect_stats_.updates += uint32_t(std::popcount(changed));
-  indirect_stats_.bytes += IndirectTriangles::Stride(args.mask);
-  return true;
+  return indirect_partial_.Append(
+      indirect_span_, args.mask, args.draws, args.last, current, changed, n,
+      first, indirect_stats_,
+      [this, published](const IndirectTriangles::Partial::Draw& draw,
+                        uint32_t updates) {
+        auto* record = WriteBoundTriangle(draw.count, draw.first, updates);
+        for (uint32_t bits = draw.changed; bits; bits &= bits - 1) {
+          const uint32_t k = uint32_t(std::countr_zero(bits));
+          *record++ = draw.current[k] | IndirectTriangles::kSlots[k];
+        }
+        pending_.Add(triangle_tail_.begin, triangle_tail_.end, published,
+                     draw.current, draw.changed);
+      });
 }
 
 // Called on the producer after the last direct record has been completed.

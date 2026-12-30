@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "xenia/gpu/d3d12/indirect_command.h"
 
@@ -15,16 +16,24 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Batch = xe::gpu::d3d12::IndirectTriangles;
 using xe::gpu::d3d12::CreateTriangleSignature;
-constexpr UINT kRows = 64;
-constexpr UINT kWidth = 288;
+constexpr UINT kRows = 96;
+constexpr UINT kColumns = Batch::kMaxDraws + 1;
+static_assert(kColumns == 129);  // Matches kShader.
+constexpr UINT kWidth = kColumns * 16;
 constexpr UINT kHeight = kRows * 8;
-constexpr UINT kPitch = 1280;
+constexpr UINT kPitch = (4 * kWidth + 255) & ~255u;
 constexpr UINT kIndex = 0x4000;
 constexpr UINT kArgs = 0x5000;
 constexpr UINT kImageBytes = kHeight * kPitch;
 constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-static_assert(kArgs + kRows * sizeof(Batch::Arguments) <= 65536);
-static_assert(kIndex + 54 <= kArgs);
+constexpr UINT kUploadBytes = kArgs + kRows * Batch::Span::kBytes;
+static_assert(kIndex + 3 * kColumns * sizeof(uint16_t) <= kArgs);
+
+constexpr UINT Draws(UINT row) {
+  if (row < 32) return Batch::kDraws;
+  if (row < 64) return Batch::kDraws + 1 + row % 7;
+  return Batch::kMaxDraws;
+}
 
 void Check(HRESULT hr, int line) {
   if (FAILED(hr)) {
@@ -43,8 +52,8 @@ cbuffer SystemData : register(b5) { float4 d; };
 cbuffer LoopData : register(b6) { float4 e; };
 float4 VS(uint id : SV_VertexID) : SV_Position {
   uint v = id % 3;
-  float x = -1.0 + (float(id / 3) + 0.5) * (2.0 / 9.0);
-  return float4(x + (v == 0 ? -0.09 : v == 1 ? 0.09 : 0.0),
+  float x = -1.0 + (float(id / 3) + 0.5) * (2.0 / 129.0);
+  return float4(x + (v == 0 ? -0.006 : v == 1 ? 0.006 : 0.0),
                 v == 2 ? 0.92 : -0.92, 0.5, 1.0);
 }
 float4 PS() : SV_Target {
@@ -154,7 +163,7 @@ void Run() {
       &properties, D3D12_HEAP_FLAG_NONE, &tex,
       D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&output)));
   device->CreateRenderTargetView(output.Get(), nullptr, rtv);
-  auto upload = Buffer(device.Get(), 65536, D3D12_HEAP_TYPE_UPLOAD,
+  auto upload = Buffer(device.Get(), kUploadBytes, D3D12_HEAP_TYPE_UPLOAD,
                        D3D12_RESOURCE_STATE_GENERIC_READ);
   auto readback = Buffer(device.Get(), 2 * kImageBytes, D3D12_HEAP_TYPE_READBACK,
                          D3D12_RESOURCE_STATE_COPY_DEST);
@@ -163,8 +172,8 @@ void Run() {
   void* dest = nullptr;
   CHECK_HR(upload->Map(0, &empty, &dest));
   auto* bytes = static_cast<uint8_t*>(dest);
-  uint16_t indices[27]{};
-  for (uint16_t i = 0; i < 27; ++i) indices[i] = i;
+  uint16_t indices[kColumns * 3]{};
+  for (uint16_t i = 0; i < kColumns * 3; ++i) indices[i] = i;
   std::memcpy(bytes + kIndex, indices, sizeof(indices));
   for (UINT j = 0; j < 5; ++j) {
     for (UINT i = 0; i < 8; ++i) {
@@ -172,8 +181,8 @@ void Run() {
       std::memcpy(bytes + (8 * j + i) * 256, data, sizeof(data));
     }
   }
-  std::array<std::array<Batch::Views, Batch::kDraws>, kRows> rows{};
-  // Exercise every signature twice, including draw-only and all roots.
+  std::vector<std::array<Batch::Views, Batch::kMaxDraws>> rows(kRows);
+  // Every signature with one full block, a partial extension and 128 draws.
   for (UINT r = 0; r < kRows; ++r) {
     const UINT mask = r & 31;
     Batch::Views views{};
@@ -184,7 +193,7 @@ void Run() {
       const size_t start = cursor;
       records[cursor++] = 0;
       records[cursor++] = 3 | (uint64_t(i * 3) << 32);
-      const UINT writes = i == (r / 32) * 7 ? mask : ((r + 3 * i) & mask);
+      const UINT writes = i == ((r / 32) & 1) * 7 ? mask : ((r + 3 * i) & mask);
       for (UINT j = 0; j < 5; ++j) {
         if (!i || (writes & (1u << j))) {
           views[j] = base + (8 * j + ((r + i) & 7)) * 256;
@@ -202,8 +211,23 @@ void Run() {
     UINT updates = 0;
     assert(pending.Pack(reinterpret_cast<const uint8_t*>(records.data()),
                         cursor * 8, 0, 8, views, payload, updates));
-    std::memcpy(bytes + kArgs + r * sizeof(payload), payload.data(),
-                Batch::Size(mask));
+    Batch::Span page;
+    page.Install(bytes + kArgs + r * Batch::Span::kBytes);
+    std::memcpy(page.data, payload.data(), Batch::Size(mask));
+    page.Commit(0, 8, Batch::Size(mask));
+    auto last = views;
+    uint32_t count = Batch::kDraws;
+    for (UINT i = Batch::kDraws; i < Draws(r); ++i) {
+      const UINT writes = (r + 3 * i) & mask;
+      for (UINT j = 0; j < 5; ++j) {
+        if (writes & (1u << j)) {
+          views[j] = base + (8 * j + ((r + i) & 7)) * 256;
+        }
+      }
+      rows[r][i] = views;
+      assert(page.Append(mask, count, last, views, writes, 3, i * 3));
+    }
+    assert(count == Draws(r) && page.used == count * Batch::Stride(mask));
   }
   upload->Unmap(0, nullptr);
 
@@ -234,18 +258,18 @@ void Run() {
           cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], rows[r][0][j]);
         }
         Batch::Replay(cmd.Get(), signatures[mask].Get(), upload.Get(),
-                      kArgs + r * sizeof(Batch::Arguments),
-                      rows[r].back(), mask, true);
+                      kArgs + r * Batch::Span::kBytes,
+                      rows[r][Draws(r) - 1], mask, true, Draws(r));
       } else {
-        for (UINT i = 0; i < Batch::kDraws; ++i) {
+        for (UINT i = 0; i < Draws(r); ++i) {
           for (UINT j = 0; j < 5; ++j) {
             cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], rows[r][i][j]);
           }
           cmd->DrawIndexedInstanced(3, 1, i * 3, 0, 0);
         }
       }
-      // A ninth direct draw must inherit all five final views.
-      cmd->DrawIndexedInstanced(3, 1, 24, 0, 0);
+      // A final direct draw must inherit all five final views.
+      cmd->DrawIndexedInstanced(3, 1, Draws(r) * 3, 0, 0);
     }
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -288,18 +312,20 @@ void Run() {
   }
   for (UINT r = 0; r < kRows; ++r) {
     auto* row = batched + (r * 8 + 4) * kPitch;
-    for (UINT x = 0; x < 9; ++x) {
-      auto* center = row + (32 * x + 16) * 4;
-      const auto& views = rows[r][x < 8 ? x : 7];
+    for (UINT x = 0; x <= Draws(r); ++x) {
+      auto* center = row + (16 * x + 8) * 4;
+      const auto& views = rows[r][x < Draws(r) ? x : x - 1];
       for (UINT j = 2; j < 5; ++j) {
         UINT value = UINT((views[j] - base) / 256) & 7;
         assert(center[j - 1] == 17 + 23 * value + 3 * j);
       }
-      if (x == 8) assert(!std::memcmp(center, center - 128, 4));
+      if (x == Draws(r)) assert(!std::memcmp(center, center - 64, 4));
     }
   }
   readback->Unmap(0, &empty);
-  std::puts("PASS indirect D3D12 WARP, 147456 identical pixels, 64 inherited draws, 32 signatures");
+  std::printf("PASS indirect D3D12 WARP, %u identical pixels, %u inherited "
+              "draws, 32 signatures, 8 through 15 and 128 draws\n",
+              kWidth * kHeight, kRows);
 }
 }  // namespace
 int main() { Run(); }

@@ -300,5 +300,73 @@ void CheckExtended() {
   assert(page.Append(3, n, last, original, 0, 9, (1u << 28) - 9));
   std::printf("PASS extended indirect %u draws, all masks, boundaries and exact replay\n", total);
 }
+
+void CheckPartial() {
+  struct Stats {
+    uint32_t appended = 0, updates = 0, bytes = 0;
+  };
+  std::array<uint8_t, Batch::Span::kBytes> data;
+  uint32_t tested = 0;
+  for (uint32_t mask = 0; mask < Batch::kMasks; ++mask) {
+    for (uint32_t tail = 1; tail < Batch::kDraws; ++tail) {
+      for (uint32_t blocks = 1; blocks <= 15; ++blocks) {
+        Batch::Span page;
+        page.Install(data.data());
+        page.Commit(0, 8, Batch::Size(mask));
+        Batch::Partial partial;
+        Stats stats;
+        uint32_t count = Batch::kDraws;
+        Batch::Views live{256, 512, 768, 1024, 1280}, last = live;
+        auto unexpected = [](const auto&, uint32_t) { assert(false); };
+        while (count < blocks * Batch::kDraws) {
+          for (uint32_t j = 0; j != 5; ++j) {
+            if (mask & (1u << j)) live[j] += 256;
+          }
+          assert(partial.Append(page, mask, count, last, live, mask, 3,
+                                3 * count, stats, unexpected));
+        }
+        const auto before = stats;
+        const auto previous = last;
+        const uint32_t checkpoint = page.used;
+        std::array<Batch::Partial::Draw, Batch::kDraws> saved{};
+        for (uint32_t i = 0; i < tail; ++i) {
+          const uint32_t changed = mask & (5 * i + 11);
+          for (uint32_t j = 0; j != 5; ++j) {
+            if (changed & (1u << j)) live[j] += 768;
+          }
+          saved[i] = {live, changed, 3 + i * 3, 81 * i};
+          assert(partial.Append(page, mask, count, last, live, changed,
+                                saved[i].count, saved[i].first, stats, unexpected));
+        }
+        // Disturb the scratch upload to prove restoration uses CPU values.
+        std::memset(data.data() + checkpoint, 0xcc, page.used - checkpoint);
+        uint32_t restored = 0;
+        auto check = [&](const Batch::Partial::Draw& draw, uint32_t updates) {
+          assert(restored < tail);
+          const auto& expected = saved[restored++];
+          assert(draw.current == expected.current);
+          assert(draw.first == expected.first && draw.count == expected.count);
+          assert(draw.changed == expected.changed);
+          assert(updates == uint32_t(std::popcount(draw.changed)));
+        };
+        const uint32_t changed = Batch::kAll & ~mask;
+        assert(!partial.Append(page, mask, count, last, live, changed,
+                               changed ? 3 : 0, 920, stats, check));
+        assert(restored == tail && count == blocks * Batch::kDraws);
+        assert(last == previous && page.used == checkpoint);
+        assert(stats.bytes == before.bytes && stats.updates == before.updates &&
+               stats.appended == before.appended);
+        // Leave room for only seven draws. Do not split the next group.
+        page.used = Batch::Span::kBytes - Batch::Size(mask) + 1;
+        assert(!partial.Append(page, mask, count, last, previous, 0,
+                               3, 9, stats, unexpected));
+        assert(count == blocks * Batch::kDraws && last == previous);
+        ++tested;
+      }
+    }
+  }
+  std::printf("PASS %u partial indirect boundaries, exact order and views\n", tested);
+}
+
 }  // namespace
-int main() { Check(); CheckExtended(); }
+int main() { Check(); CheckExtended(); CheckPartial(); }

@@ -172,6 +172,8 @@ class DeferredCommandList {
     uint32_t appended = 0, bytes = 0, spans = 0;
   };
   IndirectStats ConsumeIndirectStats() {
+    // Do not roll back counters after a measurement window closes.
+    indirect_span_.end = 0;
     const auto result = indirect_stats_;
     indirect_stats_ = {};
     return result;
@@ -732,6 +734,7 @@ class DeferredCommandList {
   IndirectStats indirect_stats_;
   IndirectTriangles::Pending pending_;
   IndirectTriangles::Span indirect_span_;
+  IndirectTriangles::Partial indirect_partial_;
   ID3D12Resource* indirect_buffer_ = nullptr;
   size_t indirect_base_ = 0;
   bool extend_indirect_ = false;
