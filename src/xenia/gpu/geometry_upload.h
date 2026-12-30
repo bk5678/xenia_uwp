@@ -58,57 +58,43 @@ class GeometryUpload {
   // Demand in a different sector must not erase the other three histories.
   void Record(uint32_t first, uint32_t last) {
     History& h = history_[first >> 4];
-    const uint16_t requested = SectorMask(first, last);
-    if (h.frame == frame_) {
-      if (!(requested & ~h.current)) return;
-      // Only a second request extending the sector is a split.
-      if (h.current) h.split = true;
-      h.current |= requested;
-      return;
-    }
-    if (frame_ - h.frame <= 4) {
-      // Validate speculative *extra* pages against actual requests. A
-      // partial draw, camera cut or alternating producer can otherwise
-      // cause the same unused data to be uploaded on every appearance.
-      // Stop guessing individual pages beyond a moving endpoint. Prove a
-      // full stretch of repeated demand before speculating on them again.
-      h.visits = uint8_t((h.visits + 1) & 15);
-      const uint16_t unused = h.predicted & ~h.current;
-      if (unused | h.hold | h.probation | h.delay | h.cooldown) {
-        if (h.probation || h.hold) {
-          h.probation &= h.current;
-          if (!h.visits) {
-            h.hold &= ~h.probation;
-            h.probation = h.hold;
-          }
-        }
-        if (unused) h.hold |= unused;
-        if (unused && 2 * std::popcount(unused) > std::popcount(h.predicted)) {
+    if (h.frame != frame_) {
+      if (frame_ - h.frame <= 4) {
+        // Validate speculative *extra* pages against actual requests. A
+        // partial draw, camera cut or alternating producer can otherwise
+        // cause the same unused data to be uploaded on every appearance.
+        if (h.predicted && 2 * std::popcount(uint16_t(h.predicted & h.current)) <
+                               std::popcount(h.predicted)) {
           h.delay = uint8_t(std::min(128u, std::max(8u, 2u * h.delay)));
           h.cooldown = h.delay;
         } else if (h.cooldown) {
-          if (!--h.cooldown) h.hold &= ~h.stable;
+          --h.cooldown;
         } else if (h.predicted) {
           h.delay = uint8_t(h.delay / 2);
         }
+        const bool same = h.current == h.prior;
+        h.split_history = uint8_t((same ? h.split_history << 1 : 0) |
+                                  int(h.split));
+        if (h.prior && !same) {
+          h.variable = 4;
+        } else if (h.variable) {
+          --h.variable;
+        }
+        h.stable = h.pair & h.current;
+        h.pair = h.prior & h.current;
+        h.prior = h.current;
+      } else {
+        h = {};
       }
-      // A producer may append a different number of vertices each frame.
-      // Track split visits independently of changes to the tail. Bits in
-      // stable below still require three real demands for each page.
-      h.split_visits = uint8_t((h.split_visits << 1) | int(h.split));
-      const bool same = h.current == h.prior;
-      h.split_history = uint8_t((same ? h.split_history << 1 : 0) |
-                                int(h.split));
-      h.stable = h.pair & h.current;
-      h.pair = h.prior & h.current;
-      h.prior = h.current;
-    } else {
-      h = {};
+      h.split = false;
+      h.predicted = h.current = 0;
+      h.frame = frame_;
     }
-    h.split = false;
-    h.predicted = 0;
-    h.current = requested;
-    h.frame = frame_;
+    const uint16_t requested = SectorMask(first, last);
+    // A single three-page request is already one upload. Only learn a
+    // short run when separate requests actually extend its footprint.
+    if (h.current && (requested & ~h.current)) h.split = true;
+    h.current |= requested;
   }
 
  public:
@@ -122,15 +108,15 @@ class GeometryUpload {
       return;
     }
     Fault& f = faults_[first >> 6];
-    // Copies are bounded to a sector. A write to another sector cannot
-    // invalidate any part of the batch, even when its length varied. Keep
-    // the whole-word cooldown for actual overlap, including partial writes.
+    // A conflict only affects previously grouped sectors written again
+    // this frame. Retain a conservative whole-word fallback while learning
+    // the layout, including during camera cuts and changing footprints.
     if (f.grouped && f.batch_frame == frame_) {
       const uint32_t first_sector = (first & 63) >> 4;
       const uint32_t last_sector = (last & 63) >> 4;
       const uint8_t touched = uint8_t((0xFu << first_sector) &
                                       (0xFu >> (3 - last_sector)));
-      if (f.grouped & touched) {
+      if (f.uncertain || (f.grouped & touched)) {
         f.cooling = true;
         f.conflict = frame_;
         f.grouped = 0;
@@ -150,14 +136,11 @@ class GeometryUpload {
   Span Plan(Span request, uint64_t valid, uint64_t gpu_written) {
     const uint32_t a = request.first;
     const uint32_t b = request.last;
-    if (!enabled_ || b < a || (a >> 4) != (b >> 4) ||
+    if (!enabled_ || b < a || b - a >= 8 || (a >> 4) != (b >> 4) ||
         (a >> 6) >= kBlocks) return request;
     const History& h = history_[a >> 4];
-    // Only a proven split can extend a request this wide. A single
-    // unsplit range needs no lookup in the fault history.
-    if (b - a >= 8 && (h.split_visits & 7u) != 7u) return request;
     Fault& f = faults_[a >> 6];
-    if (h.frame != frame_ || !h.prior || frame_ - f.frame > 4) return request;
+    if (h.frame != frame_ || frame_ - f.frame > 1 || !h.prior) return request;
     if (f.cooling) {
       if (frame_ - f.conflict < 12) return request;
       f.cooling = false;
@@ -165,60 +148,45 @@ class GeometryUpload {
     // Rotating buffers often have a different tail in every frame. Use
     // only the previous actual geometry footprint, with a conservative
     // three-visit intersection after speculative pages go unused.
-    const uint16_t eligible = uint16_t(~h.hold);
-    const uint16_t demand = (h.cooldown ? h.stable : h.prior) & eligible;
+    const uint16_t demand = h.cooldown ? h.stable : h.prior;
     // A stable sector can have only two or three revoked pages left
     // after selective write invalidation, even if the geometry uses a
     // larger range overall. Group that short run only after three actual
     // split requests. Valid and GPU-owned neighbours still break the run.
     const bool split = !h.cooldown && (h.split_history & 7) == 7 &&
                        h.stable == h.prior;
+    if (!split && std::popcount(demand) < (h.cooldown ? 8 : 4)) return request;
+    const uint64_t mask = (uint64_t(demand) << (a & 48)) &
+                          f.revoked & ~(valid | gpu_written);
     const uint64_t wanted = Mask(a, b);
-    const uint64_t released = f.revoked & ~(valid | gpu_written);
-    if ((released & wanted) != wanted) return request;
-    const uint32_t shift = a & 48u;
-    if (frame_ - f.frame <= 1 && b - a < 8 &&
-        (split || std::popcount(demand) >= (h.cooldown ? 8 : 4))) {
-      const uint64_t mask = (uint64_t(demand) << shift) & released;
-      if ((mask & wanted) == wanted) {
-        const auto span = Contiguous(request, mask);
-        const uint32_t extra = a - span.first + span.last - b;
-        if (extra >= (split ? 1u : (h.cooldown ? 2u : 3u))) return span;
-      }
-    }
-    // Smaller split runs, rotating buffers and changing tails. Only combine
-    // a neighbour when it was read on all three recent split visits and
-    // revoked by the CPU. No bridging of gaps or already valid pages.
-    if (h.cooldown || (h.split_visits & 7u) != 7u || !h.stable) return request;
-    const uint64_t stable = (uint64_t(h.stable & eligible) << shift) & released;
-    if (!(stable & wanted)) return request;
-    return Contiguous(request, stable | wanted);
+    if ((mask & wanted) != wanted) return request;
+    const uint32_t before = std::countl_one(mask << (63 - (a & 63)));
+    const uint32_t after = std::countr_one(mask >> (b & 63));
+    const uint32_t min_width = split ? 2u : (h.cooldown ? 3u : 4u);
+    if (before + after - 1 < min_width) return request;
+    return {a + 1 - before, b + after - 1};
   }
 
   // Only the command thread commits a planned range. Never count demand
   // already seen in this frame as a successful prediction.
   void Commit(Span requested, Span installed) {
     History& h = history_[installed.first >> 4];
-    h.predicted |= SectorMask(installed.first, installed.last) &
-                   ~(SectorMask(requested.first, requested.last) | h.current);
+    if (!h.cooldown) {
+      h.predicted |= SectorMask(installed.first, installed.last) &
+                     ~(SectorMask(requested.first, requested.last) | h.current);
+    }
     Fault& f = faults_[installed.first >> 6];
     if (f.batch_frame != frame_) {
       f.batch_frame = frame_;
       f.grouped = 0;
+      f.uncertain = false;
     }
     f.grouped |= uint8_t(1u << ((installed.first & 63) >> 4));
+    f.uncertain =
+        f.uncertain || h.variable || !h.stable || h.stable != h.prior;
   }
 
  private:
-  // The caller verifies that the mask contains both endpoints and all
-  // required pages. Count from each end separately, including bit 63.
-  static Span Contiguous(Span request, uint64_t mask) {
-    const uint32_t a = request.first;
-    const uint32_t b = request.last;
-    const uint32_t before = std::countl_one(mask << (63 - (a & 63)));
-    const uint32_t after = std::countr_one(mask >> (b & 63));
-    return {a + 1 - before, b + after - 1};
-  }
   static uint64_t Mask(uint32_t first, uint32_t last) {
     return (UINT64_MAX << (first & 63)) & (UINT64_MAX >> (63 - (last & 63)));
   }
@@ -226,18 +194,17 @@ class GeometryUpload {
     return uint16_t((0xFFFFu << (first & 15)) & (0xFFFFu >> (15 - (last & 15))));
   }
   struct History {
-    uint32_t frame = 0;
-    uint16_t current = 0, prior = 0, pair = 0, stable = 0;
-    uint16_t predicted = 0, hold = 0, probation = 0;
+    uint16_t prior = 0, current = 0, pair = 0, stable = 0, predicted = 0;
     uint8_t cooldown = 0, delay = 0, split_history = 0;
-    uint8_t split_visits = 0, visits = 0;
+    uint8_t variable = 0;
     bool split = false;
+    uint32_t frame = 0;
   };
   struct Fault {
     uint64_t revoked = 0;
     uint32_t frame = 0, batch_frame = 0, conflict = 0;
     uint8_t grouped = 0;
-    bool cooling = false;
+    bool uncertain = false, cooling = false;
   };
   std::array<History, kBlocks * 4> history_{};
   std::array<Fault, kBlocks> faults_{};

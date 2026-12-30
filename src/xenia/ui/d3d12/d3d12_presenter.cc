@@ -16,6 +16,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/display_cadence.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/recent_draw_log.h"
@@ -1125,6 +1126,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
   // measure when pixels are scanned out by the display.
   if (output_tag.session && present_result == S_OK &&
       present_deadline_.Add(output_tag, presented)) {
+    display::Feedback().output.Put(output_tag.session, display::Ns(presented));
     const auto& report = present_deadline_.report;
     if (present_deadline_.first_failure) {
       XELOGI("WAW_PRESENT_SPIKE frame={} ns={}", present_deadline_.interval,

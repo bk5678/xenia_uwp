@@ -13,7 +13,6 @@
 #include <cstdint>
 
 #include "third_party/xbyak/xbyak/xbyak.h"
-#include "xenia/cpu/backend/x64/x64_condition_branch.h"
 #include "xenia/cpu/hir/instr.h"
 #include "xenia/cpu/hir/label.h"
 #include "xenia/cpu/ppc/ppc_context.h"
@@ -83,8 +82,10 @@ bool TryEmit(Emitter& e, const Instr* first, const Instr** tail, Fpu fpu) {
   // A typical branch reads one of the four result bits directly. If a
   // single field also feeds the next guest instruction, materialize that
   // same 0 or 1 in its allocated register. Other uses keep normal lowering.
-  const Instr* source = nullptr;
-  const Instr* reader = condition_branch::ReadBranch(next, first, source);
+  const Instr* reader = next;
+  if (reader && reader->opcode->num == OPCODE_SOURCE_OFFSET) {
+    reader = reader->next;
+  }
   const Value* live = nullptr;
   unsigned live_byte = 0;
   auto result = [&](const Instr* def, const Instr* store, const Instr* extra,
@@ -142,10 +143,11 @@ bool TryEmit(Emitter& e, const Instr* first, const Instr** tail, Fpu fpu) {
   e.cmovp(e.eax, e.edx);
   e.mov(e.dword[e.GetContextReg() + offset], e.eax);
   if (live && !reader->flags && !reader->backend_flags &&
+      (reader == next || (!next->flags && !next->backend_flags)) &&
       (reader->opcode->num == OPCODE_BRANCH_TRUE ||
        reader->opcode->num == OPCODE_BRANCH_FALSE) &&
       reader->src1.value == live && reader->src2.label) {
-    if (source) e.MarkSourceOffset(source);
+    if (reader != next) e.MarkSourceOffset(next);
     const auto target = reader->src2.label->GetIdString();
     e.test(e.eax, 1u << (live_byte * 8));
     if (reader->opcode->num == OPCODE_BRANCH_TRUE) {

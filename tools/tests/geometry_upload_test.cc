@@ -6,9 +6,7 @@
 #include <cstdio>
 #include <random>
 
-#include "xenia/gpu/draw_stream.h"
 #include "xenia/gpu/geometry_upload.h"
-#include "xenia/gpu/shared_page_validity.h"
 
 using Plan = xe::gpu::GeometryUpload;
 using Span = Plan::Span;
@@ -56,137 +54,7 @@ static void CheckRevokedPairs() {
   std::puts("PASS short revoked ranges inside stable geometry sectors");
 }
 
-static void ChangingTails() {
-  Plan p;
-  std::mt19937_64 rng(412);
-  using U = uint64_t;
-  auto mask = [](uint32_t first, uint32_t last) {
-    return (UINT64_MAX << (first & 63)) & (UINT64_MAX >> (63 - (last & 63)));
-  };
-  unsigned extended = 0;
-  for (uint32_t i = 0; i < 131072; ++i) {
-    const uint32_t a = (i % 8192) * 16;
-    const uint32_t end = a + 15;
-    const uint32_t length = 3 + (i / 8192) % 12;
-    const uint32_t last = a + length - 1;
-    const bool reverse = (i / 8192) & 1;
-    const uint32_t first = reverse ? end - length + 1 : a;
-    const uint32_t bottom = reverse ? end : last;
-    for (uint32_t j : {1u, 2u, 0u}) {
-      p.Begin(true);
-      const uint32_t lo = first - (reverse ? j : 0u);
-      const uint32_t hi = bottom + (reverse ? 0u : j);
-      p.Observe(lo, lo);
-      p.Observe(lo + 1, hi);
-    }
-    const U live = mask(first, bottom);
-    p.Invalidate(a, end, live, false);
-    const uint32_t age = i % 5;
-    for (uint32_t j = 0; j < age; ++j) p.Begin(true);
-    const uint32_t cut = first + uint32_t(rng() % (length - 1));
-    const Span head = reverse ? Span{cut + 1, bottom} : Span{first, cut};
-    p.Observe(head.first, head.last);
-    const Span full{first, bottom};
-    if (age && age < 5u) {
-      const auto actual = p.Plan(head, 0, 0);
-      assert(actual == full);
-      ++extended;
-    }
-    const U bad = rng(), gpu = rng();
-    const auto trial = p.Plan(head, bad, gpu);
-    assert(trial.first >= a && trial.last <= end &&
-           trial.first <= head.first && trial.last >= head.last);
-    if (trial != head) {
-      assert(!(mask(trial.first, trial.last) & (~live | bad | gpu)));
-    }
-    p.Invalidate(first, bottom, live, true);
-    assert(p.Plan(head, 0, 0) == head);
-    assert(p.Plan({a + 14, a + 16}, 0, 0) == (Span{a + 14, a + 16}));
-  }
-  assert(extended == 104857);
-  std::puts("PASS 131072 changing geometry tails, rotating producers and ownership");
-}
-
-static void CheckVertexSpans() {
-  using namespace xe::gpu;
-  PageReadEpoch pages;
-  VertexSpanCache ranges;
-  const uint64_t stamp = pages.Start();
-  assert(!ranges.Available(stamp));
-  for (uint32_t i = 0; i < VertexSpanCache::kMax; ++i) {
-    ranges.Record(i, 131064 + i, 131071);
-  }
-  ranges.Publish(stamp, VertexSpanCache::kMax, false);
-  assert(ranges.Available(stamp) == VertexSpanCache::kMax);
-  for (uint32_t i = 0; i < VertexSpanCache::kMax; ++i) {
-    assert(ranges.Same(i, 131064 + i, 131071));
-    assert(!ranges.Same(i, 131063 + i, 131071));
-    assert(!ranges.Same(i, 131064 + i, 131070));
-  }
-  {
-    PageReadEpoch::Change outer(pages);
-    assert(!ranges.Available(pages.Start()));
-    PageReadEpoch::Change inner(pages);
-    assert(!pages.Unchanged(stamp));
-  }
-  assert(!ranges.Available(pages.Start()));
-  ranges.Record(0, 0, 0);
-  ranges.Record(1, 1, 2);
-  ranges.Publish(pages.Start(), 2, true);
-  assert(ranges.Available(pages.Start()) == 2);
-  ranges.Discard();
-  assert(!ranges.Available(pages.Start()));
-  for (int i = 0; i < 16; ++i) {
-    assert(ranges.TryReuse());
-    ranges.Publish(pages.Start(), 2, false);
-  }
-  assert(!ranges.TryReuse());
-  ranges.Reset();
-  assert(ranges.TryReuse() && !ranges.Available(pages.Start()));
-
-  // Compare all end positions across partial, full and interior words
-  // with a simple per-page reference. Include both allocation edges.
-  std::mt19937_64 rng(731);
-  alignas(64) uint64_t valid[4] = {};
-  for (uint32_t i = 0; i < 262144; ++i) {
-    for (auto& word : valid) {
-      SharedPageValidity::StoreLocked(
-          word, i % 4 == 0 ? UINT64_MAX : UINT64_MAX ^ (uint64_t(1) << (rng() & 63)));
-    }
-    const uint32_t a = i & 255, b = (i >> 8) & 255;
-    bool expected = a <= b;
-    for (uint32_t p = a; expected && p <= b; ++p) {
-      expected = (valid[p >> 6] & (uint64_t(1) << (p & 63))) != 0;
-    }
-    assert(SharedPageValidity::CoversSpan(valid, a, b) == expected);
-  }
-  std::puts("PASS vertex span epochs, invalidations, streaming and 262144 page intervals");
-}
-
-static void CheckRepeatedDemand() {
-  Plan p;
-  constexpr Span head{48, 48};
-  for (int frame = 0; frame < 512; ++frame) {
-    p.Begin(true);
-    p.Invalidate(48, 63, UINT64_MAX, false);
-    if (frame < 128) {
-      for (int i = 0; i < 30; ++i) p.Observe(48, 63);
-      assert(p.Plan({48, 62}, 0, 0) == (Span{48, 62}));
-      continue;
-    }
-    for (int i = 0; i < 30; ++i) p.Observe(48, 48);
-    const auto trial = p.Plan(head, 0, 0);
-    if (frame >= 132) assert(trial == (Span{48, 63}));
-    if (trial != head) p.Commit(head, trial);
-    p.Observe(49, 63);
-    assert(p.Plan(head, 1ull << 49, 0) == head);
-  }
-}
-
 int main() {
-  CheckVertexSpans();
-  CheckRepeatedDemand();
-  ChangingTails();
   CheckRevokedPairs();
   Plan p;
   std::mt19937_64 rng(83);

@@ -10,6 +10,7 @@
 #include <random>
 #include <vector>
 
+#include "xenia/base/display_cadence.h"
 #include "xenia/gpu/d3d12/guest_swap_window.h"
 
 using xe::gpu::d3d12::GuestFrameBudget;
@@ -182,7 +183,138 @@ static void PresentIntervals() {
   std::puts("PASS 15360 host intervals, skipped frames, repaints and resets");
 }
 
+// Functional clock tests. These check the controller and its failure paths.
+// They never infer game FPS from a fabricated workload.
+static void CheckDisplayCadence() {
+  using namespace xe::display;
+  constexpr int64_t start = 3781049900990000LL;
+  Signals signals;
+  assert(signals.Next(1, start) == kTick);
+  signals.Set(1, start, kTick + 4000);
+  assert(signals.Next(1, start + kTick) == kTick + 4000);
+  assert(signals.Next(2, start + kTick) == kTick);
+  assert(signals.Next(1, start + kStale + 1) == kTick);
+  assert(signals.tick.Get(2) == 0);
+  signals.Set(2, start, kTick + 9000000);
+  assert(signals.Next(2, start) == kTick + kMaxAdjust);
+  signals.Set(2, start, kTick - 30000);
+  assert(signals.Next(2, start) == kTick);
+  assert(signals.Next(0, start) == kTick);
+  PulseFit fit;
+  for (int i = 0; i < 220; ++i) {
+    const int64_t t = start + int64_t(i)*1000000000;
+    fit.Add(t, Wrap(0.87 + 0.06*i));
+    if (i < 12) assert(!fit.Good(t));
+    else {
+      assert(fit.Good(t));
+      assert(std::abs(fit.rate() - 59.94) < 0.0000001);
+      assert(std::abs(Error(fit.At(t) - 0.87 - i*0.06)) < 0.0000001);
+    }
+  }
+  fit.Add(start + 231000000000LL, 0);
+  assert(!fit.Good(start + 231000000000LL));
+
+  PhaseHistory history;
+  double target;
+  for (unsigned i = 0; i < 30; ++i) history.Add({0.1, 27, 4});
+  assert(!history.Choose(false, target));
+  history.Clear();
+  for (unsigned i = 0; i < 12; ++i) {
+    const double phase = i / 12.0;
+    history.Add({phase, 27 - 2*std::cos(kTurn*(phase - .96)),
+                 4 - 1.5*std::cos(kTurn*(phase - .04))});
+  }
+  assert(history.Choose(false, target));
+  assert(std::abs(Error(target)) < 1.0e-6);
+
+  // Multiple initial phases and pulse trains with skipped refreshes. Never
+  // advance the guest ahead of its nominal 60 Hz clock or burst after a gap.
+  unsigned trials = 0;
+  for (const int mode : {0, 1, 2, 3, 4, 5}) {
+    for (int shift = 0; shift < 13; ++shift) {
+      const double hz = mode == 1 ? 60.0 : mode == 2 ? 50.0 :
+                        mode == 3 ? 59.5 : mode == 4 ? 59.92 : 59.94;
+      const double display_period = 1.0e9 / hz;
+      const double desired = shift/13.0;
+      Cadence control;
+      int64_t tick = start;
+      int64_t step = kTick;
+      unsigned locked = 0;
+      bool saw_control = false;
+      int n = 0;
+      for (int block = 0; block < 29; ++block) {
+        Vector observed;
+        for (int i = 0; i < 120; ++i) {
+          tick += 2 * step;
+          const int64_t now = tick + 3500000;
+          const int64_t output = mode == 5 ? 0 :
+              start + int64_t(std::floor((now - start)/display_period) *
+                              display_period + 0.5);
+          step = control.Observe(now, output, tick);
+          assert(step >= kTick && step <= kTick + kMaxAdjust);
+          if (n < 590 || mode == 1 || mode == 2 || mode == 3 || mode == 5) {
+            assert(step == kTick);
+          }
+          if (step != kTick) saw_control = true;
+          observed.Add(Phase(output - tick));
+          ++n;
+        }
+        const double f = std::cos(kTurn * (observed.Angle() - desired));
+        const auto result = control.Finish(360000, 29 - 3*f, 5 - 2*f);
+        if (block > 17) locked += result.locked;
+      }
+      if (mode == 0 || mode == 4) {
+        assert(saw_control && locked > 1100);
+      } else {
+        assert(!saw_control && !locked);
+      }
+      assert(control.Observe(tick + 4000000000LL, 0, 0) == kTick);
+      const auto reset = control.Finish(0, 0, 0);
+      assert(!reset.source && !reset.adjusted && !reset.stopped);
+      ++trials;
+    }
+  }
+  // A quick launch doesn't give the controller a full cycle of menu
+  // readings. A short pulse may seed a trial, but must never override
+  // a flat 60 Hz clock, missing displays or the measured slowdown guard.
+  for (unsigned trial = 0; trial < 3; ++trial) {
+    Cadence control;
+    int64_t step = kTick, tick = start;
+    const double display_period = 1.0e9 / (trial == 1 ? 60 : 59.94);
+    bool adjusted = false, stopped = false;
+    unsigned locked = 0;
+    for (int block = 0; block < 30; ++block) {
+      for (int i = 0; i < 120; ++i) {
+        tick += (block < 2 ? 1 : 2)*step;
+        const int64_t now = tick + 3000000;
+        const int64_t output =
+            start + int64_t(std::floor((now - start)/display_period) *
+                            display_period + 0.5);
+        step = control.Observe(now, output, tick);
+        assert(step >= kTick && step <= kTick + kMaxAdjust);
+        if (block < 6 || trial == 1 || stopped) assert(step == kTick);
+        adjusted |= step != kTick;
+      }
+      const bool menu = block < 2;
+      const double test_ms = trial == 2 && block >= 13 ? 36 : 29;
+      const auto r = control.Finish(menu ? 6000 : 360000,
+                                    menu ? 16.8 : test_ms, 4);
+      locked += r.locked;
+      stopped |= r.stopped;
+      if (stopped) assert(trial == 2 && r.stopped);
+    }
+    assert(adjusted == (trial != 1));
+    assert(stopped == (trial == 2));
+    if (trial == 0) assert(locked > 900);
+    if (trial == 1) assert(!locked);
+    assert(control.Observe(tick + 500000000LL, 0, 0) == kTick);
+  }
+  std::puts("PASS short launch, 60 Hz exclusion and measured slowdown fallback");
+  std::printf("PASS %u display clock trials, missed refreshes, stale sessions and bounded corrections\n", trials);
+}
+
 int main() {
+  CheckDisplayCadence();
   PresentIntervals();
   ExactDeadlines();
   std::vector<Frame> v(360, {24000, 12, 2, 9});

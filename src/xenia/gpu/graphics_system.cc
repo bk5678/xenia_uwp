@@ -13,6 +13,7 @@
 
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/display_cadence.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
@@ -50,6 +51,11 @@ DEFINE_bool(
     "on a first run with no existing cache to preload). Off by default; "
     "has no effect unless store_shaders is also enabled.",
     "GPU.Debug");
+
+DEFINE_bool(waw_display_clock, true,
+            "World at War only, when reporting at 60 Hz on Xbox. "
+            "Track a stable fractional display cadence if measured.",
+            "Video");
 
 DEFINE_bool(waw_frame_report, false,
             "Summarize World at War guest swap intervals and D3D12 waits.",
@@ -195,8 +201,17 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                 const uint64_t hertz = normalized_framerate_limit > 0
                                            ? normalized_framerate_limit
                                            : 60;
-                const auto period = std::chrono::nanoseconds(
+                auto period = std::chrono::nanoseconds(
                     std::max<uint64_t>(1, 1000000000ull / hertz));
+#if XE_PLATFORM_WINRT
+                const uint64_t session = title_session();
+                if (static_cast<uint32_t>(session) == 0x4156081C &&
+                    normalized_framerate_limit == 60 &&
+                    cvars::waw_display_clock && cvars::waw_frame_report) {
+                  period = std::chrono::nanoseconds(display::Feedback().Next(
+                      session, display::Ns(next_unthrottled_vblank)));
+                }
+#endif
                 next_unthrottled_vblank += period;
                 const auto now = std::chrono::steady_clock::now();
                 if (now < next_unthrottled_vblank) {

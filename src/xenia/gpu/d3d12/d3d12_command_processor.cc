@@ -66,9 +66,6 @@ DEFINE_uint32(waw_join_primaries, 0,
 DEFINE_uint32(waw_packet_runs, 0,
               "WaW only. Group contiguous register writes and draws. "
               "0 off, 1 on, 2 compare.", "GPU");
-DEFINE_uint32(waw_upload_watches, 1,
-              "WaW only. Share write protection across recurring uploads. "
-              "Requires waw_geometry_uploads. 0 off, 1 on, 2 compare.", "GPU");
 DEFINE_uint32(waw_geometry_uploads, 0,
               "WaW only. Group recurring CPU-invalidated geometry uploads. "
               "Requires waw_stream_uploads. 0 off, 1 on, 2 compare.", "GPU");
@@ -2363,6 +2360,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (session != waw_session_ || report != waw_reporting_) {
     waw_session_ = session;
     waw_window_ = {};
+    waw_cadence_.Reset();
+    display::Feedback().Set(session, 0, display::kTick);
     deferred_command_list_.ConsumeIndirectStats();
     waw_cpu_baseline_valid_ = false;
     waw_guest_thread_ticks_.clear();
@@ -2392,8 +2391,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     replay_finish_ms_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
     shared_memory_->ConsumeUploadWindowCounts();
-    shared_memory_->ConsumeWatchBatches();
-    shared_memory_->ConsumeUploadTiming();
     Clock::ConsumeTickReadEstimate();
     render_target_cache_->ConsumeHostTargetHits();
     texture_cache_->ResetSamplerCounters();
@@ -2456,6 +2453,11 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     const bool complete = waw_window_.AddTimedSwap(
         now, per_swap.uploads, per_swap.uploaded_pages);
     const auto& deadline = waw_window_.deadline;
+    auto& feedback = display::Feedback();
+    const int64_t now_ns = display::Ns(now);
+    const int64_t cadence_ns = waw_cadence_.Observe(
+        now_ns, feedback.output.Get(session), feedback.tick.Get(session));
+    feedback.Set(session, now_ns, cadence_ns);
     // Report the first miss immediately, even if this window never fills.
     // Do not print a separate line on every late swap during a slowdown.
     if (deadline.first_failure) {
@@ -2621,20 +2623,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              uint64_t(indirect.groups) * IndirectTriangles::kDraws,
              indirect.restores, stream_handoffs_, stream_forwarded_,
              stream_padding_);
-      const auto watches = shared_memory_->ConsumeWatchBatches();
-      const auto timing = shared_memory_->ConsumeUploadTiming();
-      using Phase = UploadTiming<>;
-      XELOGI("WAW_UPLOAD active={} groups={} extra_pages={} covered={} "
-             "conflicts={} geometry={} geometry_pages={} samples={} "
-             "sample_pages={} sample_geometry={} lock_ns={} find_ns={} "
-             "setup_ns={} watch_ns={} copy_ns={} record_ns={}",
-             watches.active_frames, watches.groups, watches.extra_pages,
-             watches.covered, watches.conflicts, timing.geometry,
-             timing.geometry_pages, timing.sampled, timing.sampled_pages,
-             timing.sampled_geometry, timing.ns[Phase::kLock],
-             timing.ns[Phase::kFind], timing.ns[Phase::kSetup],
-             timing.ns[Phase::kWatch], timing.ns[Phase::kCopy],
-             timing.ns[Phase::kRecord]);
+      const auto cadence = waw_cadence_.Finish(
+          waw_window_.draws, total / sorted.size(),
+          queue_execute_ms_ / sorted.size());
+      XELOGI("WAW_PACE end={} samples={} ready={} adjusted={} locked={} "
+             "source={} hz={:.6f} residual={:.5f} phase={:.5f} target={:.5f} "
+             "period={} stopped={}",
+             deadline.interval, cadence.samples, cadence.good,
+             cadence.adjusted, cadence.locked, cadence.source, cadence.hz,
+             cadence.residual, cadence.phase, cadence.target, cadence.period,
+             uint32_t(cadence.stopped));
       const auto& strict = deadline.report;
       XELOGI("WAW_DEADLINE end={} n={} misses={} invalid={} max_ns={} "
              "longest={} late_draws={} late_uploads={} late_pages={} ns={}",
@@ -4921,11 +4919,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
             !cvars::gpu_allow_invalid_upload_range &&
             (cvars::waw_geometry_uploads == 1 ||
              (cvars::waw_geometry_uploads == 2 && waw_reporting_ &&
-              replay_compare_enabled_)),
-        cvars::waw_upload_watches == 1 ||
-            (cvars::waw_upload_watches == 2 && waw_reporting_ &&
-             replay_compare_enabled_),
-        waw_reporting_);
+              replay_compare_enabled_)));
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {

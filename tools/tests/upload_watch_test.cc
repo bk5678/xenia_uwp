@@ -1,7 +1,5 @@
 // Standalone reference comparison for watched upload mappings.
 #include "xenia/base/upload_watch.h"
-#include "xenia/gpu/upload_timing.h"
-#include "xenia/gpu/upload_watch_batch.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -79,116 +77,9 @@ void Check(uint32_t a, uint32_t b, uint32_t host_shift, uint32_t guest_shift,
   if (run) ref.Protect(b - run + 1, run);
   assert(ref == got && !(got.protect & read));
 }
-using Policy = xe::gpu::UploadWatchBatch;
-using Span = Policy::Span;
-
-void TestBatch() {
-  Policy batch;
-  batch.Begin(true);
-  std::mt19937_64 rng(913286);
-  for (unsigned n = 0; n < 150000; ++n) {
-    const uint32_t base = uint32_t(rng() % 8192) * 16;
-    const uint64_t live = rng();
-    const uint32_t a = base + uint32_t(rng() % 16);
-    const uint32_t b = std::min(base + 15, a + uint32_t(rng() % 4));
-    auto mask = [](Span s) {
-      return (UINT64_MAX << (s.first & 63)) & (UINT64_MAX >> (63 - (s.last & 63)));
-    };
-    batch.Invalidate(base, base + 15, 0, true);
-    batch.Begin(true);
-    for (uint32_t p = base; p <= base + 15; ++p) batch.Arm({p, p});
-    batch.Invalidate(base, base + 15, live, false);
-    const Span request{a, b};
-    const auto span = batch.Arm(request);
-    assert(span.first >= base && span.last <= base + 15);
-    assert(span.first <= a && span.last >= b);
-    assert(!(mask(span) & ~mask(request) & ~live));
-    batch.Invalidate(base, base, 0, true);
-    assert(batch.Arm(request) == request);
-  }
-  for (uint32_t base = 0; base < 131072; base += 16) {
-    const Span whole{base, base + 15}, one{base, base};
-    batch.Begin(true);
-    batch.Arm(one);
-    batch.Arm({base + 1, base + 15});
-    batch.Invalidate(base, base + 15, UINT64_MAX, false);
-    assert(batch.Arm(one) == whole);
-    const Span rest{base + 1, base + 15};
-    assert(batch.Arm(rest) == rest);
-    batch.Invalidate(base, base + 15, 0, true);
-  }
-  auto stats = batch.Consume();
-  assert(stats.covered >= 8192 && stats.groups >= 8192);
-  assert(!batch.Consume().groups);
-  batch.Begin(false);
-  const Span one{0, 0}, crossing{15, 16}, invalid{131072, 131072};
-  assert(batch.Arm(one) == one);
-  batch.Begin(true);
-  assert(batch.Arm(crossing) == crossing && batch.Arm(invalid) == invalid);
-  batch.Arm({0, 15});
-  batch.Invalidate(0, 15, UINT64_MAX, false);
-  // A single prior upload provides no evidence of split requests.
-  assert(batch.Arm(one) == one);
-  batch.Arm({1, 15});
-  batch.Invalidate(0, 15, UINT64_MAX, false);
-  assert((batch.Arm(one) == Span{0, 15}));
-  batch.Invalidate(1, 1, UINT64_MAX, false);
-  assert(batch.Consume().conflicts == 1);
-  batch.Begin(true);
-  batch.Arm({1, 15});
-  batch.Invalidate(0, 15, UINT64_MAX, false);
-  assert(batch.Arm(one) == one);
-  batch.Begin(false);
-}
-
-struct CounterClock {
-  using time_point = std::chrono::nanoseconds;
-  static inline unsigned reads = 0;
-  static time_point now() { return time_point(10 * ++reads); }
-};
-
-void TestUploadTiming() {
-  using Timer = xe::gpu::UploadTiming<CounterClock>;
-  Timer timer;
-  timer.Start();
-  timer.Mark(Timer::kFind);
-  timer.Finish(true, true, 4);
-  assert(!CounterClock::reads && !timer.Consume().geometry);
-  timer.Enable(true);
-  for (int n = 0; n < 64000; ++n) {
-    timer.Start();
-    timer.Mark(Timer::kLock);
-    if (n & 1) {
-      timer.Cancel();
-      continue;
-    }
-    timer.Mark(Timer::kFind);
-    for (int split = 0; split < 2; ++split) {
-      timer.Mark(Timer::kSetup);
-      timer.Mark(Timer::kWatch);
-      timer.Mark(Timer::kCopy);
-      timer.Mark(Timer::kRecord);
-    }
-    timer.Finish(!(n & 2), true, 3);
-  }
-  const auto t = timer.Consume();
-  assert(t.geometry == 16000 && t.geometry_pages == 48000);
-  assert(t.sampled > 350 && t.sampled < 650);
-  assert(t.sampled == t.sampled_geometry && t.sampled_pages == 3 * t.sampled);
-  assert(t.ns[Timer::kLock] == 10 * t.sampled);
-  assert(t.ns[Timer::kFind] == 10 * t.sampled);
-  assert(t.ns[Timer::kSetup] == 20 * t.sampled);
-  assert(t.ns[Timer::kWatch] == 20 * t.sampled);
-  assert(t.ns[Timer::kCopy] == 20 * t.sampled);
-  assert(t.ns[Timer::kRecord] == 30 * t.sampled);
-  assert(!timer.Consume().sampled);
-  std::printf("PASS upload watches in 8192 sectors, 150000 masks, 64000 timing trials\n");
-}
 }  // namespace
 
 int main() {
-  TestBatch();
-  TestUploadTiming();
   for (uint32_t a = 0; a < 64; ++a) {
     for (uint32_t b = a; b < 64; ++b) {
       for (uint64_t mask : std::array<uint64_t, 5>{

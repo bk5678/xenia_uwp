@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/display_cadence.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
 #include "xenia/gpu/d3d12/d3d12_primitive_processor.h"
@@ -594,6 +595,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   // submissions. Values updated in the beginning of a frame.
   uint64_t waw_session_ = 0;
   GuestSwapWindow waw_window_;
+  display::Cadence waw_cadence_;
   bool waw_reporting_ = false;
   bool waw_cpu_baseline_valid_ = false;
   uint64_t waw_render_cpu_ticks_ = 0;

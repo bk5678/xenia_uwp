@@ -30,10 +30,6 @@ SharedMemory::SharedMemory(Memory& memory) : memory_(memory) {
 SharedMemory::~SharedMemory() { ShutdownCommon(); }
 
 bool SharedMemory::InitializeCommon() {
-  vertex_spans_.Reset();
-  watch_batch_.Reset();
-  upload_timing_.Enable(false);
-  upload_timing_.Consume();
   geometry_upload_.Reset();
   validated_range_cache_.Clear();
   range_request_stats_ = {};
@@ -146,7 +142,6 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   auto global_lock = global_critical_region_.Acquire();
   PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
-  watch_batch_.Reset();
   geometry_upload_.Reset();
 
   for (unsigned i = 0; i < num_system_page_flags_; ++i) {
@@ -345,7 +340,6 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     PageReadEpoch::Change pages_changing(page_epoch_);
     if (written_by_gpu) {
       geometry_upload_.Invalidate(valid_page_first, valid_page_last, 0, true);
-      watch_batch_.Invalidate(valid_page_first, valid_page_last, 0, true);
     }
     for (uint32_t i = valid_block_first; i <= valid_block_last; ++i) {
       uint64_t valid_bits = UINT64_MAX;
@@ -366,13 +360,9 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     }
     if (stream_uploads_ && !written_by_gpu &&
         memory_invalidation_callback_handle_) {
-      // Only coalesce write protection. The validity bits above, the copy
-      // and D3D command keep the original range. A later request still
-      // checks all aliases even if this operation already protected them.
-      const auto span = watch_batch_.Arm({valid_page_first, valid_page_last});
       memory().ArmPhysicalWriteWatchesLocked(
-          global_lock, span.first << page_size_log2_,
-          (span.last - span.first + 1) << page_size_log2_);
+          global_lock, valid_page_first << page_size_log2_,
+          (valid_page_last - valid_page_first + 1) << page_size_log2_);
       return;
     }
   }
@@ -409,35 +399,26 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   range->next_free = watch_range_first_free_;
   watch_range_first_free_ = range;
 }
-
-template <bool reuse, bool committed_4k>
-XE_FORCEINLINE bool SharedMemory::CheckVertexRanges(
-    const uint32_t* addresses_dwords, const uint32_t* sizes_dwords,
-    uint32_t count, uint64_t stamp) {
-  const uint32_t known = reuse ? vertex_spans_.Available(stamp) : 0;
-  static_assert(!reuse || committed_4k);
-  [[maybe_unused]] bool hit = false;
+// todo: optimize, an enormous amount of cpu time (1.34%) is spent here.
+// Preserve the single-lock semantics of multiple vertex fetches. No
+// allocation, upload or watch changes may be made on a failed probe.
+bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
+                                      const uint32_t* sizes_dwords,
+                                      uint32_t count) {
+  if (!stream_checks_ || count < 2 || count > 8) return false;
+  const uint64_t stamp = page_epoch_.Start();
+  if (stamp & 1) return false;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t offset = addresses_dwords[i];
     const uint32_t size = sizes_dwords[i];
-    // A zero length wraps in 32 bits before widening. The 64-bit
-    // addition rejects it as well as out-of-bounds or overflowing spans.
-    const uint64_t end = uint64_t(offset) + (size - 1u);
-    if (end >= kBufferSize / 4) return false;
-    const uint32_t first =
-        committed_4k ? offset >> 10 : (offset * 4) >> page_size_log2_;
-    const uint32_t last =
-        committed_4k ? uint32_t(end) >> 10
-                     : (uint32_t(end) * 4 + 3) >> page_size_log2_;
-    if constexpr (reuse) {
-      if (i < known && vertex_spans_.Same(i, first, last)) {
-        hit = true;
-        continue;
-      }
-    }
+    if (!size || offset >= kBufferSize / 4 || size > kBufferSize / 4 - offset)
+      return false;
+    const uint32_t start = offset * 4;
+    const uint32_t length = size * 4;
+    const uint32_t first = start >> page_size_log2_;
+    const uint32_t last = (start + length - 1) >> page_size_log2_;
     if (last - first >= 2048) return false;
-    if (!committed_4k &&
-        host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX &&
+    if (host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX &&
         !ResidentInOneWord(host_gpu_memory_sparse_allocated_.data(),
                            first << page_size_log2_ >>
                                host_gpu_memory_sparse_granularity_log2_,
@@ -450,41 +431,8 @@ XE_FORCEINLINE bool SharedMemory::CheckVertexRanges(
     if (!SharedPageValidity::CoversSpan(system_page_flags_valid_, first, last)) {
       return false;
     }
-    if constexpr (reuse) vertex_spans_.Record(i, first, last);
   }
   if (!page_epoch_.Unchanged(stamp)) return false;
-  if constexpr (reuse) vertex_spans_.Publish(stamp, count, hit);
-  return true;
-}
-
-// Preserve a single coherent snapshot for multiple vertex fetches.
-// A failed probe performs no allocation, upload or watch change.
-bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
-                                      const uint32_t* sizes_dwords,
-                                      uint32_t count) {
-  if (!stream_checks_ || count < 2 || count > VertexSpanCache::kMax) {
-    return false;
-  }
-  const uint64_t stamp = page_epoch_.Start();
-  if (stamp & 1) return false;
-  // The allocation kind and system page size are constant over the
-  // whole draw. Sparse buffers still require every allocation check.
-  bool valid;
-  if (host_gpu_memory_sparse_granularity_log2_ == UINT32_MAX &&
-      page_size_log2_ == 12) {
-    valid = vertex_spans_.TryReuse()
-                ? CheckVertexRanges<true, true>(addresses_dwords, sizes_dwords,
-                                               count, stamp)
-                : CheckVertexRanges<false, true>(addresses_dwords, sizes_dwords,
-                                                count, stamp);
-  } else {
-    valid = CheckVertexRanges<false, false>(addresses_dwords, sizes_dwords,
-                                           count, stamp);
-  }
-  if (!valid) {
-    vertex_spans_.Discard();
-    return false;
-  }
   range_request_stats_.requests += count;
   range_request_stats_.cache_hits += count;
   range_request_stats_.batch_hits += count;
@@ -545,7 +493,6 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
     }
   }
   ++range_request_stats_.locked_scans;
-  upload_timing_.Start();
   upload_ranges_.clear();
 
   std::pair<uint32_t, uint32_t>* uploads =
@@ -557,7 +504,6 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   uint32_t range_start = UINT32_MAX;
 
   auto global_lock = global_critical_region_.Acquire();
-  upload_timing_.Mark(UploadTiming<>::kLock);
   {
     TryFindUploadRange(block_first, block_last, page_first, page_last,
                        range_start, current_upload_range, uploads);
@@ -571,7 +517,6 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
         (std::make_pair(range_start, page_last + 1 - range_start));
   }
   if (!current_upload_range) {
-    upload_timing_.Cancel();
     return true;
   }
 
@@ -604,15 +549,10 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   }
   if (!lock_through_upload) global_lock.unlock();
   ++range_request_stats_.uploads;
-  uint32_t pages = 0;
   for (uint32_t i = 0; i < current_upload_range; ++i) {
-    pages += uploads[i].second;
+    range_request_stats_.uploaded_pages += uploads[i].second;
   }
-  range_request_stats_.uploaded_pages += pages;
-  upload_timing_.Mark(UploadTiming<>::kFind);
-  const bool success = UploadRanges(uploads, current_upload_range);
-  upload_timing_.Finish(success, geometry, pages);
-  return success;
+  return UploadRanges(uploads, current_upload_range);
 }
 
 bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
@@ -794,8 +734,6 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
         ~system_page_flags_valid_and_gpu_written_[block_first];
     geometry_upload_.Invalidate(page_first, page_last, former_cpu_pages,
                                 exact_range);
-    watch_batch_.Invalidate(page_first, page_last, former_cpu_pages,
-                            exact_range);
   }
 
   for (uint32_t i = block_first; i <= block_last; ++i) {
@@ -832,7 +770,6 @@ void SharedMemory::PrepareForTraceDownload() {
   PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
   geometry_upload_.Begin(false);
-  watch_batch_.Begin(false);
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
     uint64_t previously_valid_block =

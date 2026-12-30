@@ -339,21 +339,14 @@ bool D3D12SharedMemory::UploadRanges(
       const uint32_t range_end_addr =
           upload_range_last_page << page_size_log2();
 
-      // Query both ends under a single heap lock on short streams. If
-      // there is a hole, preserve the standard endpoint checks below.
-      auto* heap = memory().GetPhysicalHeap();
-      const bool short_stream = stream_uploads() && upload_range_length <= 16;
-      auto start_access = heap->QueryRangeAccess(
-          range_start_addr, short_stream ? range_end_addr : range_start_addr);
-      auto end_access = start_access;
-      if (!short_stream || (start_access == memory::PageAccess::kNoAccess &&
-                            range_start_addr != range_end_addr)) {
-        if (short_stream) {
-          start_access = heap->QueryRangeAccess(range_start_addr,
-                                                range_start_addr);
-        }
-        end_access = heap->QueryRangeAccess(range_end_addr, range_end_addr);
-      }
+      const memory::PageAccess start_access =
+          memory().GetPhysicalHeap()->QueryRangeAccess(range_start_addr,
+                                                       range_start_addr);
+      const memory::PageAccess end_access =
+          stream_uploads() && range_end_addr == range_start_addr
+              ? start_access
+              : memory().GetPhysicalHeap()->QueryRangeAccess(range_end_addr,
+                                                              range_end_addr);
 
       if (start_access == xe::memory::PageAccess::kNoAccess ||
           end_access == xe::memory::PageAccess::kNoAccess) {
@@ -375,10 +368,8 @@ bool D3D12SharedMemory::UploadRanges(
         XELOGE("Shared memory: Failed to get an upload buffer");
         return false;
       }
-      upload_timing_.Mark(UploadTiming<>::kSetup);
       MakeRangeValid(upload_range_start << page_size_log2(),
                      uint32_t(upload_buffer_size), false);
-      upload_timing_.Mark(UploadTiming<>::kWatch);
 
       if (upload_buffer_size < (1ULL << 32) && upload_buffer_size > 8192) {
         memory::vastcpy(
@@ -393,7 +384,6 @@ bool D3D12SharedMemory::UploadRanges(
             memory().TranslatePhysical(upload_range_start << page_size_log2()),
             upload_buffer_size);
       }
-      upload_timing_.Mark(UploadTiming<>::kCopy);
       command_list.D3DCopyBufferRegion(
           buffer_, upload_range_start << page_size_log2(), upload_buffer,
           UINT64(upload_buffer_offset), UINT64(upload_buffer_size));
@@ -401,7 +391,6 @@ bool D3D12SharedMemory::UploadRanges(
           uint32_t(upload_buffer_size >> page_size_log2());
       upload_range_start += upload_buffer_pages;
       upload_range_length -= upload_buffer_pages;
-      upload_timing_.Mark(UploadTiming<>::kRecord);
     }
   }
   return true;

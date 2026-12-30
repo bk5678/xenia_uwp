@@ -20,7 +20,6 @@
 #include "xenia/cpu/backend/x64/x64_op.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
-#include "xenia/cpu/backend/x64/x64_single_load.h"
 #include "xenia/cpu/backend/x64/x64_word_access.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
@@ -1348,128 +1347,8 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
   return true;
 }
 
-// The front end bitcasts a double through a GPR on the way to or from
-// memory. When this is the entire lifetime of both temporaries, transfer
-// their bits directly. This also preserves signaling NaNs and signed zero.
-static bool TryDoubleTransfer(X64Emitter& e, const hir::Instr* first,
-                              const hir::Instr** after) {
-  using namespace xe::cpu::hir;
-  const bool store = first->opcode->num == OPCODE_LOAD_CONTEXT;
-  if ((!store && first->opcode->num != OPCODE_LOAD) || first->backend_flags ||
-      !first->dest || first->dest->type != (store ? FLOAT64_TYPE : INT64_TYPE)) {
-    return false;
-  }
-  const auto* cast = first->next;
-  if (!cast || cast->opcode->num != OPCODE_CAST || cast->flags || !cast->dest ||
-      cast->dest->type != (store ? INT64_TYPE : FLOAT64_TYPE) ||
-      !word_access::OnlyUse(first, cast, cast->src1.value)) {
-    return false;
-  }
-  const auto* last = cast->next;
-  if (!last || last->dest ||
-      last->opcode->num != (store ? OPCODE_STORE : OPCODE_STORE_CONTEXT) ||
-      !word_access::OnlyUse(cast, last, last->src2.value)) {
-    return false;
-  }
-  if (uint32_t(first->dest->reg.index) >=
-          (store ? X64Emitter::XMM_COUNT : X64Emitter::GPR_COUNT) ||
-      uint32_t(cast->dest->reg.index) >=
-          (store ? X64Emitter::GPR_COUNT : X64Emitter::XMM_COUNT)) {
-    return false;
-  }
-  const auto* mem = store ? last : first;
-  const auto* context = store ? first : last;
-  const auto* address = mem->src1.value;
-  const size_t offset = context->src1.offset;
-  if (context->flags || offset - offsetof(ppc::PPCContext, f) >= 32 * 8 ||
-      (offset & 7) || mem->flags != LOAD_STORE_BYTE_SWAP ||
-      !address || address->type != INT64_TYPE || address->IsConstant() ||
-      uint32_t(address->reg.index) >= X64Emitter::GPR_COUNT ||
-      cvars::emit_inline_mmio_checks || IsTracingData() ||
-      IsPossibleMMIOInstruction(e, mem)) {
-    return false;
-  }
-  I64Op base;
-  base.Load(mem->src1);
-  const auto addr = ComputeMemoryAddress(e, base);
-  const auto slot = e.qword[e.GetContextReg() + uint32_t(offset)];
-  const bool movbe = e.IsFeatureEnabled(kX64EmitMovbe);
-  if (store) {
-    e.mov(e.rcx, slot);
-    if (movbe) {
-      e.movbe(e.qword[addr], e.rcx);
-    } else {
-      e.bswap(e.rcx);
-      e.mov(e.qword[addr], e.rcx);
-    }
-  } else {
-    if (movbe) {
-      e.movbe(e.rcx, e.qword[addr]);
-    } else {
-      e.mov(e.rcx, e.qword[addr]);
-      e.bswap(e.rcx);
-    }
-    e.mov(slot, e.rcx);
-  }
-  *after = last->next;
-  return true;
-}
-
-static bool TrySingleLoad(X64Emitter& e, const hir::Instr* first,
-                          const hir::Instr** after) {
-  using namespace xe::cpu::hir;
-  if (first->opcode->num != OPCODE_LOAD || first->backend_flags ||
-      !first->dest || first->dest->type != INT32_TYPE ||
-      first->flags != LOAD_STORE_BYTE_SWAP) return false;
-  const auto* cast = first->next;
-  if (!cast || cast->opcode->num != OPCODE_CAST || cast->flags ||
-      !cast->dest || cast->dest->type != FLOAT32_TYPE ||
-      !word_access::OnlyUse(first, cast, cast->src1.value)) return false;
-  const auto* convert = cast->next;
-  if (!convert || convert->opcode->num != OPCODE_CONVERT ||
-      (convert->flags != 0 && convert->flags != ROUND_DYNAMIC) ||
-      !convert->dest || convert->dest->type != FLOAT64_TYPE ||
-      convert->dest->IsConstant() ||
-      uint32_t(convert->dest->reg.index) >= X64Emitter::XMM_COUNT ||
-      !word_access::OnlyUse(cast, convert, convert->src1.value)) return false;
-  if (uint32_t(first->dest->reg.index) >= X64Emitter::GPR_COUNT ||
-      uint32_t(cast->dest->reg.index) >= X64Emitter::XMM_COUNT) {
-    return false;
-  }
-  auto* addr = first->src1.value;
-  if (!addr || addr->type != INT64_TYPE || addr->IsConstant() ||
-      uint32_t(addr->reg.index) >= X64Emitter::GPR_COUNT ||
-      cvars::emit_inline_mmio_checks || IsTracingData() ||
-      IsPossibleMMIOInstruction(e, first)) return false;
-  I64Op base;
-  base.Load(first->src1);
-  const auto address = ComputeMemoryAddress(e, base);
-  if (e.IsFeatureEnabled(kX64EmitMovbe)) {
-    e.movbe(e.ecx, e.dword[address]);
-  } else {
-    e.mov(e.ecx, e.dword[address]);
-    e.bswap(e.ecx);
-  }
-  Xbyak::Xmm dst;
-  e.SetupReg(convert->dest, dst);
-  e.vmovd(dst, e.ecx);
-  e.ChangeMxcsrMode(MXCSRMode::Fpu);
-  auto& resume = e.NewCachedLabel();
-  auto& nan = e.AddToTail([dst, &resume](X64Emitter& a, Xbyak::Label& label) {
-    a.L(label);
-    single_load::ExpandNaN(a, dst, resume);
-  });
-  single_load::Expand(e, dst, nan, resume);
-  *after = convert->next;
-  return true;
-}
-
 bool X64Emitter::TryWordAccess(const hir::Instr* first,
                                const hir::Instr** after) {
-  if (TryDoubleTransfer(*this, first, after) ||
-      TrySingleLoad(*this, first, after)) {
-    return true;
-  }
   word_access::Access access;
   if (!word_access::Match(first, access, GPR_COUNT) ||
       cvars::emit_inline_mmio_checks || IsTracingData() ||

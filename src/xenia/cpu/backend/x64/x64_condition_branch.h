@@ -55,31 +55,6 @@ inline bool SameInput(const Value* v, const Value* expected) {
                                : v->constant.u64 == expected->constant.u64;
 }
 
-// PPCHIRBuilder emits SOURCE_OFFSET and CONTEXT_BARRIER for kSync
-// instructions, including bcx. After allocation the latter emits no x64
-// code. Keep the guest source map and all CR stores. Only accept this exact
-// pair inside one block without annotations, tracing, spills or extra work.
-inline const Instr* ReadBranch(const Instr* i, const Instr* first,
-                               const Instr*& source) {
-  source = nullptr;
-  if (i && i->opcode->num == OPCODE_SOURCE_OFFSET) {
-    if (i->block != first->block || i->flags || i->backend_flags) return nullptr;
-    source = i;
-    i = i->next;
-    if (i && i->opcode->num == OPCODE_CONTEXT_BARRIER) {
-      if (i->block != first->block || i->flags || i->backend_flags || i->dest) {
-        return nullptr;
-      }
-      i = i->next;
-      if (!i || i->flags || (i->opcode->num != OPCODE_BRANCH_TRUE &&
-                             i->opcode->num != OPCODE_BRANCH_FALSE)) {
-        return nullptr;
-      }
-    }
-  }
-  return i;
-}
-
 inline bool Match(const Instr* first, Group& group) {
   if (!IsCompare(first)) {
     return false;
@@ -115,7 +90,13 @@ inline bool Match(const Instr* first, Group& group) {
       i = i->next;
     }
   }
-  i = ReadBranch(i, first, group.source);
+  if (i && i->opcode->num == OPCODE_SOURCE_OFFSET) {
+    if (i->block != first->block || i->backend_flags) {
+      return false;
+    }
+    group.source = i;
+    i = i->next;
+  }
   if (!i || i->backend_flags || i->block != first->block ||
       (i->opcode->num != OPCODE_BRANCH_TRUE &&
        i->opcode->num != OPCODE_BRANCH_FALSE) ||

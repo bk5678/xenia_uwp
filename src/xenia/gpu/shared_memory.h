@@ -14,8 +14,6 @@
 #include "xenia/gpu/draw_stream.h"
 #include "xenia/gpu/geometry_upload.h"
 #include "xenia/gpu/stream_upload_window.h"
-#include "xenia/gpu/upload_timing.h"
-#include "xenia/gpu/upload_watch_batch.h"
 #include "xenia/gpu/validated_range_cache.h"
 
 namespace xe {
@@ -83,16 +81,10 @@ class SharedMemory {
                     bool lock_through_upload = false, bool geometry = false);
   void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
   bool stream_uploads() const { return stream_uploads_; }
-  void EnableStreamChecks(bool enabled) {
-    if (enabled != stream_checks_) vertex_spans_.Reset();
-    stream_checks_ = enabled;
-  }
+  void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
-  void BeginStreamUploadFrame(bool enabled, bool geometry = false,
-                              bool batch_watches = false, bool measure = false) {
-    vertex_spans_.Reset();
-    upload_timing_.Enable(enabled && measure);
+  void BeginStreamUploadFrame(bool enabled, bool geometry = false) {
     if (!enabled && !stream_uploads_) return;
     auto lock = global_critical_region_.Acquire();
     stream_uploads_ = enabled;
@@ -104,14 +96,6 @@ class SharedMemory {
     geometry_upload_.Begin(enabled && geometry && page_size_log2_ == 12 &&
                            host_gpu_memory_sparse_granularity_log2_ >= 16 &&
                            memory_invalidation_callback_handle_);
-    watch_batch_.Begin(batch_watches && geometry_upload_.enabled());
-  }
-  UploadTiming<>::Stats ConsumeUploadTiming() {
-    return upload_timing_.Consume();
-  }
-  UploadWatchBatch::Counts ConsumeWatchBatches() {
-    auto lock = global_critical_region_.Acquire();
-    return watch_batch_.Consume();
   }
   StreamUploadWindow::Counts ConsumeUploadWindowCounts() {
     auto lock = global_critical_region_.Acquire();
@@ -176,8 +160,6 @@ class SharedMemory {
 
  protected:
   SharedMemory(Memory& memory);
-
-  UploadTiming<> upload_timing_;
   // Call in implementation-specific initialization.
   bool InitializeCommon();
   void InitializeSparseHostGpuMemory(uint32_t granularity_log2);
@@ -295,13 +277,7 @@ class SharedMemory {
   bool stream_uploads_ = false;
   StreamUploadWindow stream_window_;
   GeometryUpload geometry_upload_;
-  UploadWatchBatch watch_batch_;
   PageReadEpoch page_epoch_;
-  VertexSpanCache vertex_spans_;
-  template <bool reuse, bool committed_4k>
-  bool CheckVertexRanges(const uint32_t* addresses_dwords,
-                         const uint32_t* sizes_dwords, uint32_t count,
-                         uint64_t stamp);
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.
   RangeRequestStats range_request_stats_;
