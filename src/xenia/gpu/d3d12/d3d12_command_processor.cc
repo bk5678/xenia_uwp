@@ -82,6 +82,9 @@ DEFINE_uint32(waw_resident_draws, 0,
 DEFINE_uint32(waw_indirect_draws, 1,
               "WaW only. Group compatible bindless triangle draws on D3D12. "
               "Requires waw_packed_triangles. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_bool(waw_extend_indirect, true,
+            "WaW only. Continue adjacent compatible indirect draws within "
+            "the unpublished command list. Requires waw_indirect_draws.", "GPU");
 DEFINE_bool(waw_packed_triangles, false,
             "WaW only. Group eligible constant uploads, bindings and the "
             "indexed draw into one replay record.", "GPU");
@@ -2465,7 +2468,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     // Report the first miss immediately, even if this window never fills.
     // Do not print a separate line on every late swap during a slowdown.
     if (deadline.first_failure) {
-      XELOGI("WAW_OVER25 frame={} ns={}", deadline.interval,
+      XELOGI("WAW_OVER15 frame={} ns={}", deadline.interval,
              deadline.report.ns[deadline.report.count - 1]);
     }
     if (complete) {
@@ -2565,6 +2568,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "joined_draws={} kept_targets={} kept_scales={} mode_batches={} "
              "indirect_ready={} indirect_groups={} indirect_updates={} "
              "indirect_direct={} indirect_replaced={} indirect_restores={} "
+             "indirect_appended={} indirect_bytes={} indirect_spans={} "
              "stream_handoffs={} stream_forwarded={} stream_padding={}",
              sorted.size(), sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
@@ -2624,8 +2628,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              joined_draws_, kept_targets_, kept_scales_,
              waw_window_.modes.batches, uint32_t(use_indirect_),
              indirect.groups, indirect.updates, indirect.fallbacks,
-             uint64_t(indirect.groups) * IndirectTriangles::kDraws,
-             indirect.restores, stream_handoffs_, stream_forwarded_,
+             uint64_t(indirect.groups) * IndirectTriangles::kDraws +
+                 indirect.appended,
+             indirect.restores, indirect.appended, indirect.bytes,
+             indirect.spans, stream_handoffs_, stream_forwarded_,
              stream_padding_);
       const auto cadence = waw_cadence_.Finish(
           waw_window_.draws, total / sorted.size(),
@@ -3220,6 +3226,31 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
     ++joined_draws_;
     return true;
   }
+  ++descriptor_hits_;
+  ++bound_triangles_;
+  bound_views_ += count;
+  // Depth-only draws may leave the pixel constants dirty. Never refer to
+  // the stale address. An indirect group with no pixel updates leaves the
+  // existing binding alone, exactly like the direct command stream.
+  const bool offer = use_indirect_ &&
+      current_graphics_root_signature_ == root_signature_bindless_vs_ &&
+      !pix_capturing_ && trace_state_ == TraceState::kDisabled &&
+      !trace_writer_.is_open();
+  uint32_t changed = 0;
+  IndirectTriangles::Views views;
+  if (offer) {
+    changed = uint32_t(write_fetch) | (uint32_t(write_vs) << 1) |
+              (uint32_t(write_ps) << 2) | (uint32_t(write_system) << 3) |
+              (uint32_t(write_bool) << 4);
+    views = {cbuffer_binding_fetch_.address, cbuffer_binding_float_vertex_.address,
+             cbuffer_binding_float_pixel_.up_to_date
+                 ? cbuffer_binding_float_pixel_.address : 0,
+             cbuffer_binding_system_.address, cbuffer_binding_bool_loop_.address};
+    if (deferred_command_list_.TryAppendIndirect(
+            replay_published_, views, changed, index.count, index.start >> 1)) {
+      return true;
+    }
+  }
   auto* record = deferred_command_list_.WriteBoundTriangle(
       index.count, index.start >> 1, count);
   if (write_fetch) *record++ = cbuffer_binding_fetch_.address | fetch;
@@ -3227,27 +3258,9 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
   if (write_ps) *record++ = cbuffer_binding_float_pixel_.address | pixel;
   if (write_system) *record++ = cbuffer_binding_system_.address | system;
   if (write_bool) *record++ = cbuffer_binding_bool_loop_.address | boolean;
-  ++descriptor_hits_;
-  ++bound_triangles_;
-  bound_views_ += count;
-  // Depth-only draws may leave the pixel constants dirty. Never refer to
-  // the stale address. An indirect group with no pixel updates leaves the
-  // existing binding alone, exactly like the direct command stream.
-  if (use_indirect_ &&
-      current_graphics_root_signature_ == root_signature_bindless_vs_ &&
-      !pix_capturing_ && trace_state_ == TraceState::kDisabled &&
-      !trace_writer_.is_open()) {
-    const uint32_t changed = uint32_t(write_fetch) | (uint32_t(write_vs) << 1) |
-                             (uint32_t(write_ps) << 2) |
-                             (uint32_t(write_system) << 3) |
-                             (uint32_t(write_bool) << 4);
+  if (offer) {
     deferred_command_list_.OfferIndirectTriangles(
-        indirect_triangles_, replay_published_,
-        {cbuffer_binding_fetch_.address, cbuffer_binding_float_vertex_.address,
-         cbuffer_binding_float_pixel_.up_to_date
-             ? cbuffer_binding_float_pixel_.address : 0,
-         cbuffer_binding_system_.address, cbuffer_binding_bool_loop_.address},
-        changed);
+        indirect_triangles_, replay_published_, views, changed);
   }
   return true;
 }
@@ -4866,6 +4879,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
       if (!indirect_attempted_) InitIndirectTriangles(device);
       use_indirect_ = indirect_available_;
     }
+    deferred_command_list_.EnableIndirectExtension(
+        use_indirect_ && cvars::waw_extend_indirect);
     resident_draws_ =
         packed_triangles_ && (cvars::waw_resident_draws == 1 ||
                               (cvars::waw_resident_draws == 2 &&

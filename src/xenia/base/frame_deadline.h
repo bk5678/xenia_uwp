@@ -25,7 +25,7 @@ template <typename Extra>
 struct FrameDeadline {
   using Clock = std::chrono::steady_clock;
   static constexpr size_t kIntervals = 120;
-  static constexpr std::chrono::milliseconds kLimit{25};
+  static constexpr std::chrono::milliseconds kLimit{15};
   static_assert(Clock::is_steady);
   struct Report : Extra {
     std::array<uint64_t, kIntervals> ns{};

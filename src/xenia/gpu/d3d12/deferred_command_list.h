@@ -169,12 +169,18 @@ class DeferredCommandList {
 
   struct IndirectStats {
     uint32_t groups = 0, updates = 0, fallbacks = 0, restores = 0;
+    uint32_t appended = 0, bytes = 0, spans = 0;
   };
   IndirectStats ConsumeIndirectStats() {
     const auto result = indirect_stats_;
     indirect_stats_ = {};
     return result;
   }
+  void EnableIndirectExtension(bool active) {
+    extend_indirect_ = active;
+  }
+  bool TryAppendIndirect(size_t published, const IndirectTriangles::Views& current,
+                         uint32_t changed, uint32_t n, uint32_t first);
   void OfferIndirectTriangles(
       ID3D12CommandSignature* const (&signatures)[IndirectTriangles::kMasks],
       size_t published, const IndirectTriangles::Views& current,
@@ -636,7 +642,7 @@ class DeferredCommandList {
     uint64_t offset;
     IndirectTriangles::Views last;
     uint32_t mask;
-    uint32_t padding;
+    uint32_t draws;
   };
 
   struct D3DDrawIndexedInstancedArguments {
@@ -725,6 +731,10 @@ class DeferredCommandList {
   // also forgets it even if the next list happens to have the same size.
   IndirectStats indirect_stats_;
   IndirectTriangles::Pending pending_;
+  IndirectTriangles::Span indirect_span_;
+  ID3D12Resource* indirect_buffer_ = nullptr;
+  size_t indirect_base_ = 0;
+  bool extend_indirect_ = false;
   BoundTriangle::Tail triangle_tail_;
   FixedVMemVector<MAX_SIZEOF_COMMANDLIST> command_stream_;
 };

@@ -27,8 +27,33 @@ DeferredCommandList::DeferredCommandList(
 
 void DeferredCommandList::Reset() {
   command_stream_.clear();
+  indirect_span_ = {};
+  indirect_buffer_ = nullptr;
+  indirect_base_ = 0;
   triangle_tail_ = {};
   pending_.count = 0;
+}
+
+bool DeferredCommandList::TryAppendIndirect(
+    size_t published, const IndirectTriangles::Views& current,
+    uint32_t changed, uint32_t n, uint32_t first) {
+  if (!extend_indirect_ || pending_.count ||
+      !indirect_span_.Adjacent(recorded_bytes(), published)) {
+    return false;
+  }
+  // The command stream has a fixed base and each entry is uint64_t-aligned.
+  // Its tail was written by OfferIndirectTriangles on this same thread.
+  auto& args = *reinterpret_cast<IndirectArguments*>(
+      command_stream_.data() + indirect_span_.begin +
+      kCommandHeaderSizeElements * sizeof(uintmax_t));
+  if (!indirect_span_.Append(args.mask, args.draws, args.last, current,
+                             changed, n, first)) {
+    return false;
+  }
+  ++indirect_stats_.appended;
+  indirect_stats_.updates += uint32_t(std::popcount(changed));
+  indirect_stats_.bytes += IndirectTriangles::Stride(args.mask);
+  return true;
 }
 
 // Called on the producer after the last direct record has been completed.
@@ -63,9 +88,26 @@ void DeferredCommandList::OfferIndirectTriangles(
   ID3D12Resource* buffer = nullptr;
   size_t offset = 0;
   const uint32_t bytes = IndirectTriangles::Size(mask);
-  uint8_t* mapped = command_processor_.GetConstantBufferPool().Request(
-      command_processor_.GetCurrentFrame(), bytes, 64, &buffer,
-      &offset, nullptr);
+  uint8_t* mapped = nullptr;
+  if (extend_indirect_) {
+    if (!indirect_span_.Fits(bytes)) {
+      auto* storage = command_processor_.GetConstantBufferPool().Request(
+          command_processor_.GetCurrentFrame(), IndirectTriangles::Span::kBytes,
+          64, &indirect_buffer_, &indirect_base_, nullptr);
+      indirect_span_.Install(indirect_buffer_ ? storage : nullptr);
+      if (indirect_span_.data) ++indirect_stats_.spans;
+    }
+    if (indirect_span_.data) {
+      buffer = indirect_buffer_;
+      offset = indirect_base_ + indirect_span_.Aligned();
+      mapped = indirect_span_.data + indirect_span_.Aligned();
+    }
+  }
+  if (!mapped) {
+    mapped = command_processor_.GetConstantBufferPool().Request(
+        command_processor_.GetCurrentFrame(), bytes, 64, &buffer,
+        &offset, nullptr);
+  }
   if (!mapped || !buffer) {
     ++indirect_stats_.fallbacks;
     return;
@@ -76,9 +118,14 @@ void DeferredCommandList::OfferIndirectTriangles(
   // depends on this suffix. The direct stream remained usable until now.
   command_stream_.resize(begin);
   triangle_tail_ = {};
-  IndirectArguments args{signature, buffer, uint64_t(offset), current, mask, 0};
+  IndirectArguments args{signature, buffer, uint64_t(offset), current, mask,
+                         IndirectTriangles::kDraws};
   std::memcpy(WriteCommand(Command::kIndirectTriangles, sizeof(args)), &args,
               sizeof(args));
+  if (extend_indirect_ && indirect_span_.data) {
+    indirect_span_.Commit(begin, recorded_bytes(), bytes);
+  }
+  indirect_stats_.bytes += bytes;
   ++indirect_stats_.groups;
   indirect_stats_.updates += views;
   indirect_stats_.restores += uint32_t(std::popcount(mask));
@@ -163,7 +210,8 @@ void DeferredCommandList::ExecuteRange(
         const auto& args = *reinterpret_cast<const IndirectArguments*>(stream);
         IndirectTriangles::Replay(command_list, args.signature, args.buffer,
                                   args.offset, args.last, args.mask,
-                                  current_pipeline_state != nullptr);
+                                  current_pipeline_state != nullptr,
+                                  args.draws);
       } break;
       case Command::kBoundTriangle: {
         static_assert(sizeof(uintmax_t) == sizeof(uint64_t));

@@ -36,6 +36,73 @@ struct IndirectTriangles {
   static constexpr uint32_t Size(uint32_t mask) { return kDraws * Stride(mask); }
   using Arguments = std::array<uint64_t, kDraws * 8>;
 
+  // The new tail lives entirely in the current command list's upload page.
+  // Reserve one span for multiple signatures. A signature starts at a fresh
+  // cache line, but its arguments must be tightly packed, at its exact stride.
+  static constexpr uint32_t kMaxDraws = 128;
+  struct Span {
+    static constexpr uint32_t kBytes = 8192;
+    uint8_t* data = nullptr;
+    uint32_t used = 0;
+    size_t begin = 0, end = 0;
+
+    uint32_t Aligned() const { return (used + 63u) & ~63u; }
+    bool Fits(uint32_t size) const {
+      return data && used <= kBytes && size <= kBytes - Aligned();
+    }
+    void Install(uint8_t* p) {
+      data = p;
+      used = 0;
+      begin = end = 0;
+    }
+    void Commit(size_t from, size_t to, uint32_t bytes) {
+      begin = from;
+      end = to;
+      used = Aligned() + bytes;
+    }
+    bool Adjacent(size_t cursor, size_t published) const {
+      // Check ownership before looking up the old command in the stream.
+      return data && end == cursor && begin < end && published <= begin;
+    }
+
+    // Only extend the last complete indirect group in the unpublished suffix.
+    // Any state, fence, query, upload barrier, or other command ends the run.
+    // Keep the same signature. Previously bound addresses absent from it
+    // must stay bound, and untouched slots in it must retain their values.
+    bool Append(uint32_t mask, uint32_t& count, Views& last,
+                const Views& current, uint32_t changed, uint32_t n,
+                uint32_t first) {
+      if (!data || mask >= kMasks || (changed & ~mask) ||
+          count < kDraws || count >= kMaxDraws || !n || n > UINT16_MAX ||
+          uint64_t(first) + n > (uint64_t(1) << 28)) {
+        return false;
+      }
+      const uint32_t stride = Stride(mask);
+      if (used > kBytes - stride) return false;
+      uint64_t words[8];
+      uint64_t* p = words;
+      for (uint32_t bits = mask; bits; bits &= bits - 1) {
+        const uint32_t slot = uint32_t(std::countr_zero(bits));
+        const uint64_t address = current[slot];
+        if (!address || (address & 255) ||
+            (!(changed & (1u << slot)) && address != last[slot])) {
+          return false;
+        }
+        *p++ = address;
+      }
+      *p++ = uint64_t(n) | (uint64_t(1) << 32);
+      *p++ = first;
+      *p = 0;
+      // All rejection points precede the first write. Never read back
+      // a mapped GPU upload or touch another command's storage.
+      std::memcpy(data + used, words, stride);
+      used += stride;
+      ++count;
+      last = current;
+      return true;
+    }
+  };
+
   struct Pending {
     uint32_t count = 0;
     uint32_t mask = 0;
@@ -129,9 +196,9 @@ struct IndirectTriangles {
   template <typename List, typename Signature, typename Buffer>
   static void Replay(List* list, Signature* signature, Buffer* buffer,
                      uint64_t offset, const Views& last, uint32_t mask,
-                     bool drawable) {
+                     bool drawable, uint32_t count = kDraws) {
     if (drawable) {
-      list->ExecuteIndirect(signature, kDraws, buffer, offset, nullptr, 0);
+      list->ExecuteIndirect(signature, count, buffer, offset, nullptr, 0);
     }
     // ExecuteIndirect resets root views in the signature. The direct
     // stream leaves the last set bound, also when the PSO isn't ready.

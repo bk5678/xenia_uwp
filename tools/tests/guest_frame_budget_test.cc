@@ -99,9 +99,9 @@ static void ExactDeadlines() {
     uint64_t peak = 0, longest = 0, ld = 0, lu = 0, lp = 0;
     std::string expected;
     for (uint32_t j = 0; j < 120; ++j) {
-      uint64_t ns = 25000000;
-      if (block == 1) ns = j == 119 ? 25000001 : 24999999;
-      if (block == 2) ns = j == 0 ? 25000001 : 8000000;
+      uint64_t ns = 15000000;
+      if (block == 1) ns = j == 119 ? 15000001 : 14999999;
+      if (block == 2) ns = j == 0 ? 15000001 : 8000000;
       if (block == 3 || block == 4) ns = 39000000;
       if (block > 4) ns = 11000000u + gen() % 51000000u;
       const uint32_t d = gen() % 16000u, u = gen() % 1234u, p = u * 3;
@@ -111,7 +111,7 @@ static void ExactDeadlines() {
       pages += p;
       assert(capture() == (j == 119));
       assert(window.deadline.interval == 120 * block + j + 1);
-      const bool failed = ns > 25000000;
+      const bool failed = ns > 15000000;
       assert(window.deadline.first_failure == (failed && !missed));
       if (failed) {
         ++missed;
@@ -141,10 +141,10 @@ static void ExactDeadlines() {
   assert(!capture() && window.deadline.report.invalid == 1);
   window = {};
   assert(!capture() && !window.deadline.interval);
-  ticks += 25000001;
+  ticks += 15000001;
   assert(!capture() && window.deadline.first_failure);
   assert(window.deadline.report.missed == 1);
-  std::puts("PASS 240000 exact deadline intervals including 25 ms plus one ns");
+  std::puts("PASS 240000 exact deadline intervals including 15 ms plus one ns");
 }
 
 static void PresentIntervals() {
@@ -158,7 +158,7 @@ static void PresentIntervals() {
   for (unsigned block = 0; block < 128; ++block) {
     uint64_t omitted = 0;
     for (unsigned j = 0; j < 120; ++j) {
-      now += milliseconds(25);
+      now += milliseconds(15);
       if (j == 0 || j == 119) now += nanoseconds(1);
       const uint64_t gap = (j % 7) == 0 ? 2u : 0u;
       assert(!meter.Add({1, seq}, now - nanoseconds(9)));
@@ -170,7 +170,7 @@ static void PresentIntervals() {
       assert(meter.first_failure == (j == 0));
     }
     assert(meter.report.skipped == omitted && !meter.report.invalid);
-    assert(meter.report.missed == 2 && meter.report.peak_ns == 25000001);
+    assert(meter.report.missed == 2 && meter.report.peak_ns == 15000001);
     assert(meter.report.longest == (block ? 2u : 1u));
     assert(meter.interval == 120ull * (block + 1));
     meter.StartNext();

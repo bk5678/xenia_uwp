@@ -35,13 +35,20 @@ struct Recorded {
                             int32_t base, uint32_t id) {
     calls.push_back({current, n, instances, start, base, id, 0});
   }
-  void ExecuteIndirect(uint32_t* sig, uint32_t count, Batch::Arguments* buffer,
+  template <typename Buffer>
+  void ExecuteIndirect(uint32_t* sig, uint32_t count, Buffer* buffer,
                        uint64_t offset, void* limit, uint64_t limit_offset) {
-    assert(*sig < 32 && count == Batch::kDraws && offset == 512);
+    assert(*sig < 32 && count >= Batch::kDraws && count <= Batch::kMaxDraws);
     assert(!limit && !limit_offset);
     ++executions;
     // Decode from the documented D3D argument layout, independently of Pack.
     const uint8_t* data = reinterpret_cast<const uint8_t*>(buffer->data());
+    if (sizeof(Buffer) == sizeof(Batch::Arguments)) {
+      assert(count == Batch::kDraws && offset == 512);
+    } else {
+      assert(offset + count * Batch::Stride(*sig) <= buffer->size());
+      data += offset;
+    }
     for (uint32_t i = 0; i < count; ++i) {
       const uint8_t* step = data;
       for (uint32_t j = 0; j < 5; ++j) {
@@ -178,5 +185,120 @@ void Check() {
   assert(!invalid.Add(0, 16, 0, {}, 32) && !invalid.count);
   std::printf("PASS indirect %u groups, 32 masks, exact draws, restores and prefix guards\n", groups);
 }
+
+void CheckExtended() {
+  using Span = Batch::Span;
+  std::mt19937 rng(634779);
+  uint32_t total = 0;
+  std::array<uint8_t, Span::kBytes + 64> buffer;
+  for (uint32_t trial = 0; trial < 4096; ++trial) {
+    const bool ready = (trial & 32u) != 0;
+    uint32_t mask = trial % 32;
+    Span page;
+    assert(!page.Fits(1) && !page.Adjacent(0, 0));
+    buffer.fill(0x5A);
+    page.Install(buffer.data());
+    const uint32_t gap = (trial < 64) ? 0 : (rng() % 7000);
+    page.used = gap;
+    const uint32_t offset = page.Aligned();
+    assert(offset % 64 == 0 && offset >= gap);
+    Recorded ref, replay;
+    for (uint32_t i = 0; i < 5; ++i) ref.current[i] = (i + 1u) << 12;
+    replay.current = ref.current;
+    Batch::Pending pending;
+    std::array<uint8_t, 512> stream{};
+    size_t position = 0;
+    uint32_t draws = 0;
+    auto last = ref.current;
+    const uint32_t stride = Batch::Stride(mask);
+    for (uint32_t j = 0; j < Batch::kMaxDraws; ++j) {
+      uint32_t changed = j ? mask & rng() : mask;
+      uint32_t n = (rng() % 65535) + 1;
+      uint32_t first = (rng() % 0x0FFF0000u);
+      auto current = ref.current;
+      for (uint32_t i = 0; i < 5; ++i) {
+        if (changed & (1u << i)) current[i] = uint64_t(rng() | 1u) << 8;
+      }
+      if (j < Batch::kDraws) {
+        const size_t begin = position;
+        const uint64_t draw = BoundTriangle::Draw(n, first);
+        position += 8;
+        std::memcpy(stream.data() + position, &draw, 8);
+        position += 8;
+        for (uint32_t i = 0; i < 5; ++i) {
+          if (!(changed & (1u << i))) continue;
+          uint64_t word = current[i] | Batch::kSlots[i];
+          std::memcpy(stream.data() + position, &word, 8);
+          position += 8;
+        }
+        if (pending.Add(begin, position, 0, current, changed)) {
+          assert(j + 1 == Batch::kDraws && mask == pending.mask);
+          Batch::Arguments words;
+          uint32_t updates = 0;
+          assert(pending.Pack(stream.data(), position, 0, 8, current, words, updates));
+          assert(page.Fits(Batch::Size(mask)));
+          std::memcpy(buffer.data() + offset, words.data(), Batch::Size(mask));
+          page.Commit(40, 120, Batch::Size(mask));
+          assert(page.Adjacent(120, 40));
+          assert(!page.Adjacent(120, 41) && !page.Adjacent(128, 0));
+          last = current;
+          draws = Batch::kDraws;
+        }
+      } else {
+        bool added = page.Append(mask, draws, last, current, changed, n, first);
+        if (offset + (j + 1) * stride > Span::kBytes) {
+          assert(!added);
+          break;
+        }
+        assert(added && draws == j + 1 && last == current);
+      }
+      if (ready) ref.calls.push_back({current, n, 1, first, 0, 0, 0});
+      ref.current = current;
+    }
+    assert(page.used == offset + stride * draws);
+    const auto snapshot = buffer;
+    const auto saved = last;
+    const uint32_t count = draws;
+    assert(!page.Append(mask, draws, last, last, 0, 15, 0));
+    assert(snapshot == buffer && saved == last && count == draws);
+    for (uint32_t i = 0; i < offset; ++i) assert(buffer[i] == 0x5A);
+    for (size_t i = page.used; i < buffer.size(); ++i) assert(buffer[i] == 0x5A);
+    Batch::Replay(&replay, &mask, &buffer, offset, last, mask, ready, draws);
+    assert(replay.calls == ref.calls && replay.current == ref.current);
+    assert(replay.executions == unsigned(ready));
+    assert(replay.updates == uint32_t(std::popcount(mask)));
+    total += draws;
+    page.Install(nullptr);
+    assert(!page.Adjacent(120, 0) && !page.Fits(1));
+  }
+  // Leave the prior command and all mapped bytes unchanged on any miss.
+  Span page;
+  page.Install(buffer.data());
+  page.Commit(0, 80, Batch::Size(3));
+  uint32_t n = 8;
+  const auto snapshot = buffer;
+  Batch::Views last{256, 512, 768, 1024, 1280};
+  const auto original = last;
+  auto skip = [&](uint32_t mask, uint32_t changed, Batch::Views v, uint32_t c,
+                  uint32_t first) {
+    assert(!page.Append(mask, n, last, v, changed, c, first));
+    assert(n == 8 && buffer == snapshot && page.used == Batch::Size(3));
+    assert(last == original);
+  };
+  skip(32, 1, last, 9, 3);
+  skip(3, 4, last, 9, 3);
+  skip(3, 1, last, 0, 3);
+  skip(3, 1, last, 65536, 3);
+  skip(3, 1, last, 9, (1u << 28) - 8);
+  auto bad = last;
+  bad[0] = 0;
+  skip(3, 1, bad, 9, 3);
+  bad[0] = 257;
+  skip(3, 1, bad, 9, 3);
+  bad[0] = 512;
+  skip(3, 2, bad, 9, 3);
+  assert(page.Append(3, n, last, original, 0, 9, (1u << 28) - 9));
+  std::printf("PASS extended indirect %u draws, all masks, boundaries and exact replay\n", total);
+}
 }  // namespace
-int main() { Check(); }
+int main() { Check(); CheckExtended(); }
