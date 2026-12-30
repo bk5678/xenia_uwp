@@ -30,6 +30,9 @@ SharedMemory::SharedMemory(Memory& memory) : memory_(memory) {
 SharedMemory::~SharedMemory() { ShutdownCommon(); }
 
 bool SharedMemory::InitializeCommon() {
+  watch_batch_.Reset();
+  upload_timing_.Enable(false);
+  upload_timing_.Consume();
   geometry_upload_.Reset();
   validated_range_cache_.Clear();
   range_request_stats_ = {};
@@ -142,6 +145,7 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   auto global_lock = global_critical_region_.Acquire();
   PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
+  watch_batch_.Reset();
   geometry_upload_.Reset();
 
   for (unsigned i = 0; i < num_system_page_flags_; ++i) {
@@ -340,6 +344,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     PageReadEpoch::Change pages_changing(page_epoch_);
     if (written_by_gpu) {
       geometry_upload_.Invalidate(valid_page_first, valid_page_last, 0, true);
+      watch_batch_.Invalidate(valid_page_first, valid_page_last, 0, true);
     }
     for (uint32_t i = valid_block_first; i <= valid_block_last; ++i) {
       uint64_t valid_bits = UINT64_MAX;
@@ -360,9 +365,13 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     }
     if (stream_uploads_ && !written_by_gpu &&
         memory_invalidation_callback_handle_) {
+      // Only coalesce write protection. The validity bits above, the copy
+      // and D3D command keep the original range. A later request still
+      // checks all aliases even if this operation already protected them.
+      const auto span = watch_batch_.Arm({valid_page_first, valid_page_last});
       memory().ArmPhysicalWriteWatchesLocked(
-          global_lock, valid_page_first << page_size_log2_,
-          (valid_page_last - valid_page_first + 1) << page_size_log2_);
+          global_lock, span.first << page_size_log2_,
+          (span.last - span.first + 1) << page_size_log2_);
       return;
     }
   }
@@ -493,6 +502,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
     }
   }
   ++range_request_stats_.locked_scans;
+  upload_timing_.Start();
   upload_ranges_.clear();
 
   std::pair<uint32_t, uint32_t>* uploads =
@@ -504,6 +514,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   uint32_t range_start = UINT32_MAX;
 
   auto global_lock = global_critical_region_.Acquire();
+  upload_timing_.Mark(UploadTiming<>::kLock);
   {
     TryFindUploadRange(block_first, block_last, page_first, page_last,
                        range_start, current_upload_range, uploads);
@@ -517,6 +528,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
         (std::make_pair(range_start, page_last + 1 - range_start));
   }
   if (!current_upload_range) {
+    upload_timing_.Cancel();
     return true;
   }
 
@@ -549,10 +561,15 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   }
   if (!lock_through_upload) global_lock.unlock();
   ++range_request_stats_.uploads;
+  uint32_t pages = 0;
   for (uint32_t i = 0; i < current_upload_range; ++i) {
-    range_request_stats_.uploaded_pages += uploads[i].second;
+    pages += uploads[i].second;
   }
-  return UploadRanges(uploads, current_upload_range);
+  range_request_stats_.uploaded_pages += pages;
+  upload_timing_.Mark(UploadTiming<>::kFind);
+  const bool success = UploadRanges(uploads, current_upload_range);
+  upload_timing_.Finish(success, geometry, pages);
+  return success;
 }
 
 bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
@@ -734,6 +751,8 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
         ~system_page_flags_valid_and_gpu_written_[block_first];
     geometry_upload_.Invalidate(page_first, page_last, former_cpu_pages,
                                 exact_range);
+    watch_batch_.Invalidate(page_first, page_last, former_cpu_pages,
+                            exact_range);
   }
 
   for (uint32_t i = block_first; i <= block_last; ++i) {
@@ -770,6 +789,7 @@ void SharedMemory::PrepareForTraceDownload() {
   PageReadEpoch::Change pages_changing(page_epoch_);
   validated_range_cache_.Clear();
   geometry_upload_.Begin(false);
+  watch_batch_.Begin(false);
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
     uint64_t previously_valid_block =

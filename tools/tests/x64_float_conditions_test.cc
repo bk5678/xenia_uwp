@@ -33,14 +33,18 @@ struct Host : Xbyak::CodeGenerator {
     return rdi;
 #endif
   }
-  void MarkSourceOffset(const Instr*) { assert(false); }
+  unsigned mapped = 0;
+  void MarkSourceOffset(const Instr* i) {
+    assert(i->src1.offset == 0x1010);
+    ++mapped;
+  }
 };
 
 // HIR after register allocation. The probes are commutative, but the three
 // comparisons are ordered. Do not derive their operands from the first probe.
 struct Field {
-  Instr i[15]{};
-  OpcodeInfo info[15]{};
+  Instr i[17]{};
+  OpcodeInfo info[17]{};
   Value x{}, y{}, z{}, one{}, out[15]{};
   Value::Use links[24]{};
   unsigned used = 0;
@@ -96,6 +100,76 @@ struct Field {
     }
   }
 };
+
+// kSync branches have both a source marker and a context barrier.
+// Execute the emitted branch and verify that the complete CR is still saved.
+static unsigned branch_cases(const uint64_t* special) {
+  unsigned cases = 0;
+  using Fn = int (*)(double, double, uint8_t*);
+  for (int test = 0; test < 4; ++test) {
+    for (unsigned field = 0; field < 8; ++field) {
+      for (bool inv : {false, true}) {
+        for (int bad = 0; bad < 6; ++bad) {
+          Field v(field, field & 1, field & 2);
+          v.info[14].num = OPCODE_SOURCE_OFFSET;
+          v.info[15].num = OPCODE_CONTEXT_BARRIER;
+          v.info[16].num = inv ? OPCODE_BRANCH_FALSE : OPCODE_BRANCH_TRUE;
+          for (int j = 15; j <= 16; ++j) {
+            v.i[j].opcode = &v.info[j];
+            v.i[j - 1].next = &v.i[j];
+            v.i[j].prev = &v.i[j - 1];
+          }
+          v.i[14].src1.offset = 0x1010;
+          Label label{};
+          label.id = 17;
+          v.i[16].src2.label = &label;
+          int result = test == 3 ? 2 : 6 + 3 * test;
+          v.out[result].reg.index = 0;
+          v.use(result, &v.i[16], v.i[16].src1.value);
+          if (bad == 1) v.i[15].backend_flags = 1;
+          if (bad == 2) v.i[15].block = reinterpret_cast<Block*>(uintptr_t(8));
+          if (bad == 3) v.info[15].num = OPCODE_ADD;
+          if (bad == 4) v.i[14].flags = 1;
+          if (bad == 5) v.i[16].block = reinterpret_cast<Block*>(uintptr_t(8));
+          Host h;
+          const Instr* tail = v.i;
+          unsigned entered = 0;
+          const bool ok = fc::TryEmit(h, v.i, &tail, [&] { ++entered; });
+          if (bad) {
+            assert(!ok && !entered && !h.mapped && !h.getSize() && tail == v.i);
+            continue;
+          }
+          assert(ok && !tail && entered == 1 && h.mapped == 1);
+          h.xor_(h.eax, h.eax);
+          h.ret();
+          h.L("17");
+          h.mov(h.eax, 1);
+          h.ret();
+          h.ready();
+          auto fn = h.getCode<Fn>();
+          std::mt19937_64 rng(7597 + field);
+          for (unsigned k = 0; k < 4096; ++k) {
+            double a = std::bit_cast<double>(k < 144 ? special[k % 12] : rng());
+            double b = std::bit_cast<double>(k < 144 ? special[k / 12] : rng());
+            if (k >= 144 && k % 7 == 0) b = a;
+            std::array<uint8_t, kCR + 40> got, want;
+            got.fill(0x5a);
+            want = got;
+            int bit = (std::isnan(a) || std::isnan(b)) ? 3
+                      : a < b ? 0 : a > b ? 1 : 2;
+            auto p = want.data() + kCR + field * 4;
+            std::memset(p, 0, 4);
+            p[bit] = 1;
+            assert(fn(a, b, got.data()) == ((bit == test) != inv));
+            assert(got == want);
+            ++cases;
+          }
+        }
+      }
+    }
+  }
+  return cases;
+}
 
 static void reject(int kind, bool reverse) {
   Field v(3, reverse, false);
@@ -164,7 +238,10 @@ int main() {
       }
     }
   }
+  unsigned branches = branch_cases(special);
   _mm_setcsr(original);
+  std::printf("PASS %u FP branches with kSync markers, 320 rejections\n",
+              branches);
   std::printf("PASS %u FP comparisons in both probe orders, 24 rejected patterns\n",
               cases);
 }

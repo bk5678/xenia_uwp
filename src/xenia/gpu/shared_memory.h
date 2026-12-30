@@ -14,6 +14,8 @@
 #include "xenia/gpu/draw_stream.h"
 #include "xenia/gpu/geometry_upload.h"
 #include "xenia/gpu/stream_upload_window.h"
+#include "xenia/gpu/upload_timing.h"
+#include "xenia/gpu/upload_watch_batch.h"
 #include "xenia/gpu/validated_range_cache.h"
 
 namespace xe {
@@ -84,7 +86,9 @@ class SharedMemory {
   void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
-  void BeginStreamUploadFrame(bool enabled, bool geometry = false) {
+  void BeginStreamUploadFrame(bool enabled, bool geometry = false,
+                              bool batch_watches = false, bool measure = false) {
+    upload_timing_.Enable(enabled && measure);
     if (!enabled && !stream_uploads_) return;
     auto lock = global_critical_region_.Acquire();
     stream_uploads_ = enabled;
@@ -96,6 +100,14 @@ class SharedMemory {
     geometry_upload_.Begin(enabled && geometry && page_size_log2_ == 12 &&
                            host_gpu_memory_sparse_granularity_log2_ >= 16 &&
                            memory_invalidation_callback_handle_);
+    watch_batch_.Begin(batch_watches && geometry_upload_.enabled());
+  }
+  UploadTiming<>::Stats ConsumeUploadTiming() {
+    return upload_timing_.Consume();
+  }
+  UploadWatchBatch::Counts ConsumeWatchBatches() {
+    auto lock = global_critical_region_.Acquire();
+    return watch_batch_.Consume();
   }
   StreamUploadWindow::Counts ConsumeUploadWindowCounts() {
     auto lock = global_critical_region_.Acquire();
@@ -160,6 +172,8 @@ class SharedMemory {
 
  protected:
   SharedMemory(Memory& memory);
+
+  UploadTiming<> upload_timing_;
   // Call in implementation-specific initialization.
   bool InitializeCommon();
   void InitializeSparseHostGpuMemory(uint32_t granularity_log2);
@@ -277,6 +291,7 @@ class SharedMemory {
   bool stream_uploads_ = false;
   StreamUploadWindow stream_window_;
   GeometryUpload geometry_upload_;
+  UploadWatchBatch watch_batch_;
   PageReadEpoch page_epoch_;
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.

@@ -61,7 +61,7 @@ struct Case {
     }
     outs[j].use_head = u;
   }
-  void init(int w, int test, bool inv, int immediate, int scheme, bool src) {
+  void init(int w, int test, bool inv, int immediate, int scheme, int src) {
     in[0].type = in[1].type = w == 32 ? INT32_TYPE : INT64_TYPE;
 #ifdef _WIN32
     in[0].reg.index = Xbyak::Operand::RCX;
@@ -108,6 +108,7 @@ struct Case {
     }
     if (src) {
       put(OPCODE_SOURCE_OFFSET)->src1.offset = 0x4242;
+      if (src == 2) put(OPCODE_CONTEXT_BARRIER);
     }
     auto* b = put(inv ? OPCODE_BRANCH_FALSE : OPCODE_BRANCH_TRUE);
     b->src1.value = &outs[which];
@@ -150,9 +151,9 @@ static bool oracle(Opcode op, int w, uint64_t a, uint64_t b) {
 using Fn = int (*)(uint64_t, uint64_t, uint8_t*);
 static int reject() {
   int done = 0;
-  for (int k = 0; k < 21; k++) {
+  for (int k = 0; k < 28; k++) {
     Case c;
-    c.init(64, 2, false, 0, 3, true);
+    c.init(64, 2, false, 0, 3, k >= 21 ? 2 : 1);
     auto& i = c.ins;
     switch (k) {
       case 0:
@@ -219,6 +220,27 @@ static int reject() {
       case 20:
         i[7].src2.label = nullptr;
         break;
+      case 21:
+        i[7].backend_flags = 1;
+        break;
+      case 22:
+        i[7].flags = 1;
+        break;
+      case 23:
+        i[7].block = reinterpret_cast<Block*>(uintptr_t(32));
+        break;
+      case 24:
+        c.info[7].num = OPCODE_ADD;
+        break;
+      case 25:
+        i[7].dest = &c.outs[3];
+        break;
+      case 26:
+        c.info[8].num = OPCODE_CALL_TRUE;
+        break;
+      case 27:
+        i[6].flags = 1;
+        break;
     }
     X e;
     const Instr* after = &c.ins[0];
@@ -257,13 +279,13 @@ int main() {
       for (int invert = 0; invert < 2; invert++) {
         for (int imm = 0; imm < 10; imm++) {
           for (int scheme = 0; scheme < 9; scheme++) {
-            for (int src = 0; src < 2; src++) {
+            for (int src = 0; src < 3; src++) {
               Case c;
               c.init(w, t, invert, imm, scheme, src);
               X e;
               const Instr* after = c.ins;
               assert(cb::TryEmit(e, c.ins, &after));
-              assert(after == nullptr && e.mapped == unsigned(src));
+              assert(after == nullptr && e.mapped == unsigned(src != 0));
               e.xor_(e.eax, e.eax);
               e.ret();
               e.L("18");
