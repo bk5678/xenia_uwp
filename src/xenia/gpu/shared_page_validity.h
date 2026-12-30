@@ -34,11 +34,17 @@ struct SharedPageValidity {
     uint32_t begin = first >> 6;
     uint32_t end = last >> 6;
     const uint64_t left = Load(blocks[begin]);
-    if (begin == end && left == UINT64_MAX) return true;
-    const uint64_t start_mask = UINT64_MAX << (first & 63);
-    const uint64_t end_mask = UINT64_MAX >> (63 - (last & 63));
-    if (begin == end) return !(~left & start_mask & end_mask);
-    if ((~left & start_mask) || (~Load(blocks[end]) & end_mask)) return false;
+    if (begin == end) {
+      if (left == UINT64_MAX) return true;
+      return !(~left & (UINT64_MAX << (first & 63)) &
+               (UINT64_MAX >> (63 - (last & 63))));
+    }
+    const uint64_t right = Load(blocks[end]);
+    if ((left & right) != UINT64_MAX &&
+        ((~left & (UINT64_MAX << (first & 63))) ||
+         (~right & (UINT64_MAX >> (63 - (last & 63)))))) {
+      return false;
+    }
     while (++begin < end) {
       if (Load(blocks[begin]) != UINT64_MAX) return false;
     }

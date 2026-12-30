@@ -49,6 +49,45 @@ class PageReadEpoch {
   uint32_t writer_depth_ = 0;
 };
 
+// Draw thread only. The epoch covers every change to page validity,
+// including nested callbacks. A hit also requires an exact page interval
+// already observed this frame. Sparse buffers use the ordinary loop.
+class VertexSpanCache {
+ public:
+  static constexpr uint32_t kMax = 8;
+  void Reset() { count_ = misses_ = 0; }
+  // Discard any partially recorded ranges after a failed probe. A
+  // streaming workload gets the direct loop until the next frame.
+  void Discard() { count_ = 0; }
+  bool TryReuse() const { return misses_ < 16; }
+  uint32_t Available(uint64_t stamp) const {
+    return stamp == epoch_ ? count_ : 0;
+  }
+  bool Same(uint32_t i, uint32_t first, uint32_t last) const {
+    return keys_[i] == Key(first, last);
+  }
+  void Record(uint32_t i, uint32_t first, uint32_t last) {
+    keys_[i] = Key(first, last);
+  }
+  void Publish(uint64_t stamp, uint32_t count, bool hit) {
+    if (hit) {
+      misses_ = 0;
+    } else {
+      ++misses_;
+    }
+    epoch_ = stamp;
+    count_ = count;
+  }
+
+ private:
+  static uint64_t Key(uint32_t first, uint32_t last) {
+    return (uint64_t(first) << 32) | last;
+  }
+  uint64_t keys_[kMax] = {};
+  uint64_t epoch_ = 0;
+  uint32_t count_ = 0, misses_ = 0;
+};
+
 // Sparse allocation is monotonic for a shared buffer. Test its actual mask,
 // including both extremes, before searching for runs of missing allocations.
 inline bool ResidentInOneWord(const uint64_t* words, uint32_t first,

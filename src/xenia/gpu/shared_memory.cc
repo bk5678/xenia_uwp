@@ -30,6 +30,7 @@ SharedMemory::SharedMemory(Memory& memory) : memory_(memory) {
 SharedMemory::~SharedMemory() { ShutdownCommon(); }
 
 bool SharedMemory::InitializeCommon() {
+  vertex_spans_.Reset();
   watch_batch_.Reset();
   upload_timing_.Enable(false);
   upload_timing_.Consume();
@@ -408,26 +409,35 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   range->next_free = watch_range_first_free_;
   watch_range_first_free_ = range;
 }
-// todo: optimize, an enormous amount of cpu time (1.34%) is spent here.
-// Preserve the single-lock semantics of multiple vertex fetches. No
-// allocation, upload or watch changes may be made on a failed probe.
-bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
-                                      const uint32_t* sizes_dwords,
-                                      uint32_t count) {
-  if (!stream_checks_ || count < 2 || count > 8) return false;
-  const uint64_t stamp = page_epoch_.Start();
-  if (stamp & 1) return false;
+
+template <bool reuse, bool committed_4k>
+XE_FORCEINLINE bool SharedMemory::CheckVertexRanges(
+    const uint32_t* addresses_dwords, const uint32_t* sizes_dwords,
+    uint32_t count, uint64_t stamp) {
+  const uint32_t known = reuse ? vertex_spans_.Available(stamp) : 0;
+  static_assert(!reuse || committed_4k);
+  [[maybe_unused]] bool hit = false;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t offset = addresses_dwords[i];
     const uint32_t size = sizes_dwords[i];
-    if (!size || offset >= kBufferSize / 4 || size > kBufferSize / 4 - offset)
-      return false;
-    const uint32_t start = offset * 4;
-    const uint32_t length = size * 4;
-    const uint32_t first = start >> page_size_log2_;
-    const uint32_t last = (start + length - 1) >> page_size_log2_;
+    // A zero length wraps in 32 bits before widening. The 64-bit
+    // addition rejects it as well as out-of-bounds or overflowing spans.
+    const uint64_t end = uint64_t(offset) + (size - 1u);
+    if (end >= kBufferSize / 4) return false;
+    const uint32_t first =
+        committed_4k ? offset >> 10 : (offset * 4) >> page_size_log2_;
+    const uint32_t last =
+        committed_4k ? uint32_t(end) >> 10
+                     : (uint32_t(end) * 4 + 3) >> page_size_log2_;
+    if constexpr (reuse) {
+      if (i < known && vertex_spans_.Same(i, first, last)) {
+        hit = true;
+        continue;
+      }
+    }
     if (last - first >= 2048) return false;
-    if (host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX &&
+    if (!committed_4k &&
+        host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX &&
         !ResidentInOneWord(host_gpu_memory_sparse_allocated_.data(),
                            first << page_size_log2_ >>
                                host_gpu_memory_sparse_granularity_log2_,
@@ -440,8 +450,41 @@ bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
     if (!SharedPageValidity::CoversSpan(system_page_flags_valid_, first, last)) {
       return false;
     }
+    if constexpr (reuse) vertex_spans_.Record(i, first, last);
   }
   if (!page_epoch_.Unchanged(stamp)) return false;
+  if constexpr (reuse) vertex_spans_.Publish(stamp, count, hit);
+  return true;
+}
+
+// Preserve a single coherent snapshot for multiple vertex fetches.
+// A failed probe performs no allocation, upload or watch change.
+bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
+                                      const uint32_t* sizes_dwords,
+                                      uint32_t count) {
+  if (!stream_checks_ || count < 2 || count > VertexSpanCache::kMax) {
+    return false;
+  }
+  const uint64_t stamp = page_epoch_.Start();
+  if (stamp & 1) return false;
+  // The allocation kind and system page size are constant over the
+  // whole draw. Sparse buffers still require every allocation check.
+  bool valid;
+  if (host_gpu_memory_sparse_granularity_log2_ == UINT32_MAX &&
+      page_size_log2_ == 12) {
+    valid = vertex_spans_.TryReuse()
+                ? CheckVertexRanges<true, true>(addresses_dwords, sizes_dwords,
+                                               count, stamp)
+                : CheckVertexRanges<false, true>(addresses_dwords, sizes_dwords,
+                                                count, stamp);
+  } else {
+    valid = CheckVertexRanges<false, false>(addresses_dwords, sizes_dwords,
+                                           count, stamp);
+  }
+  if (!valid) {
+    vertex_spans_.Discard();
+    return false;
+  }
   range_request_stats_.requests += count;
   range_request_stats_.cache_hits += count;
   range_request_stats_.batch_hits += count;

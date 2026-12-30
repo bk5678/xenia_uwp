@@ -58,52 +58,57 @@ class GeometryUpload {
   // Demand in a different sector must not erase the other three histories.
   void Record(uint32_t first, uint32_t last) {
     History& h = history_[first >> 4];
-    if (h.frame != frame_) {
-      if (frame_ - h.frame <= 4) {
-        // Validate speculative *extra* pages against actual requests. A
-        // partial draw, camera cut or alternating producer can otherwise
-        // cause the same unused data to be uploaded on every appearance.
-        // Stop guessing individual pages beyond a moving endpoint. Prove a
-        // full stretch of repeated demand before speculating on them again.
-        h.probation &= h.current;
-        if (++h.visits == 16) {
-          h.hold &= ~h.probation;
-          h.probation = h.hold;
-          h.visits = 0;
+    const uint16_t requested = SectorMask(first, last);
+    if (h.frame == frame_) {
+      if (!(requested & ~h.current)) return;
+      // Only a second request extending the sector is a split.
+      if (h.current) h.split = true;
+      h.current |= requested;
+      return;
+    }
+    if (frame_ - h.frame <= 4) {
+      // Validate speculative *extra* pages against actual requests. A
+      // partial draw, camera cut or alternating producer can otherwise
+      // cause the same unused data to be uploaded on every appearance.
+      // Stop guessing individual pages beyond a moving endpoint. Prove a
+      // full stretch of repeated demand before speculating on them again.
+      h.visits = uint8_t((h.visits + 1) & 15);
+      const uint16_t unused = h.predicted & ~h.current;
+      if (unused | h.hold | h.probation | h.delay | h.cooldown) {
+        if (h.probation || h.hold) {
+          h.probation &= h.current;
+          if (!h.visits) {
+            h.hold &= ~h.probation;
+            h.probation = h.hold;
+          }
         }
-        h.hold |= uint16_t(h.predicted & ~h.current);
-        if (h.predicted && 2 * std::popcount(uint16_t(h.predicted & h.current)) <
-                               std::popcount(h.predicted)) {
+        if (unused) h.hold |= unused;
+        if (unused && 2 * std::popcount(unused) > std::popcount(h.predicted)) {
           h.delay = uint8_t(std::min(128u, std::max(8u, 2u * h.delay)));
           h.cooldown = h.delay;
         } else if (h.cooldown) {
-          // The long whole-sector backoff is already a retraining period.
           if (!--h.cooldown) h.hold &= ~h.stable;
         } else if (h.predicted) {
           h.delay = uint8_t(h.delay / 2);
         }
-        // A producer may append a different number of vertices each frame.
-        // Track split visits independently of changes to the tail. Bits in
-        // stable below still require three real demands for each page.
-        h.split_visits = uint8_t((h.split_visits << 1) | int(h.split));
-        const bool same = h.current == h.prior;
-        h.split_history = uint8_t((same ? h.split_history << 1 : 0) |
-                                  int(h.split));
-        h.stable = h.pair & h.current;
-        h.pair = h.prior & h.current;
-        h.prior = h.current;
-      } else {
-        h = {};
       }
-      h.split = false;
-      h.predicted = h.current = 0;
-      h.frame = frame_;
+      // A producer may append a different number of vertices each frame.
+      // Track split visits independently of changes to the tail. Bits in
+      // stable below still require three real demands for each page.
+      h.split_visits = uint8_t((h.split_visits << 1) | int(h.split));
+      const bool same = h.current == h.prior;
+      h.split_history = uint8_t((same ? h.split_history << 1 : 0) |
+                                int(h.split));
+      h.stable = h.pair & h.current;
+      h.pair = h.prior & h.current;
+      h.prior = h.current;
+    } else {
+      h = {};
     }
-    const uint16_t requested = SectorMask(first, last);
-    // A single three-page request is already one upload. Only learn a
-    // short run when separate requests actually extend its footprint.
-    if (h.current && (requested & ~h.current)) h.split = true;
-    h.current |= requested;
+    h.split = false;
+    h.predicted = 0;
+    h.current = requested;
+    h.frame = frame_;
   }
 
  public:
@@ -148,6 +153,9 @@ class GeometryUpload {
     if (!enabled_ || b < a || (a >> 4) != (b >> 4) ||
         (a >> 6) >= kBlocks) return request;
     const History& h = history_[a >> 4];
+    // Only a proven split can extend a request this wide. A single
+    // unsplit range needs no lookup in the fault history.
+    if (b - a >= 8 && (h.split_visits & 7u) != 7u) return request;
     Fault& f = faults_[a >> 6];
     if (h.frame != frame_ || !h.prior || frame_ - f.frame > 4) return request;
     if (f.cooling) {
@@ -218,12 +226,12 @@ class GeometryUpload {
     return uint16_t((0xFFFFu << (first & 15)) & (0xFFFFu >> (15 - (last & 15))));
   }
   struct History {
-    uint16_t prior = 0, current = 0, pair = 0, stable = 0, predicted = 0;
+    uint32_t frame = 0;
+    uint16_t current = 0, prior = 0, pair = 0, stable = 0;
+    uint16_t predicted = 0, hold = 0, probation = 0;
     uint8_t cooldown = 0, delay = 0, split_history = 0;
-    uint16_t hold = 0, probation = 0;
     uint8_t split_visits = 0, visits = 0;
     bool split = false;
-    uint32_t frame = 0;
   };
   struct Fault {
     uint64_t revoked = 0;

@@ -83,11 +83,15 @@ class SharedMemory {
                     bool lock_through_upload = false, bool geometry = false);
   void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
   bool stream_uploads() const { return stream_uploads_; }
-  void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
+  void EnableStreamChecks(bool enabled) {
+    if (enabled != stream_checks_) vertex_spans_.Reset();
+    stream_checks_ = enabled;
+  }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
   void BeginStreamUploadFrame(bool enabled, bool geometry = false,
                               bool batch_watches = false, bool measure = false) {
+    vertex_spans_.Reset();
     upload_timing_.Enable(enabled && measure);
     if (!enabled && !stream_uploads_) return;
     auto lock = global_critical_region_.Acquire();
@@ -293,6 +297,11 @@ class SharedMemory {
   GeometryUpload geometry_upload_;
   UploadWatchBatch watch_batch_;
   PageReadEpoch page_epoch_;
+  VertexSpanCache vertex_spans_;
+  template <bool reuse, bool committed_4k>
+  bool CheckVertexRanges(const uint32_t* addresses_dwords,
+                         const uint32_t* sizes_dwords, uint32_t count,
+                         uint64_t stamp);
   ValidatedRangeCache validated_range_cache_;
   // GPU-thread-only counters; memory invalidation callbacks do not touch these.
   RangeRequestStats range_request_stats_;

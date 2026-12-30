@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <random>
 
+#include "xenia/gpu/draw_stream.h"
 #include "xenia/gpu/geometry_upload.h"
+#include "xenia/gpu/shared_page_validity.h"
 
 using Plan = xe::gpu::GeometryUpload;
 using Span = Plan::Span;
@@ -105,7 +107,85 @@ static void ChangingTails() {
   std::puts("PASS 131072 changing geometry tails, rotating producers and ownership");
 }
 
+static void CheckVertexSpans() {
+  using namespace xe::gpu;
+  PageReadEpoch pages;
+  VertexSpanCache ranges;
+  const uint64_t stamp = pages.Start();
+  assert(!ranges.Available(stamp));
+  for (uint32_t i = 0; i < VertexSpanCache::kMax; ++i) {
+    ranges.Record(i, 131064 + i, 131071);
+  }
+  ranges.Publish(stamp, VertexSpanCache::kMax, false);
+  assert(ranges.Available(stamp) == VertexSpanCache::kMax);
+  for (uint32_t i = 0; i < VertexSpanCache::kMax; ++i) {
+    assert(ranges.Same(i, 131064 + i, 131071));
+    assert(!ranges.Same(i, 131063 + i, 131071));
+    assert(!ranges.Same(i, 131064 + i, 131070));
+  }
+  {
+    PageReadEpoch::Change outer(pages);
+    assert(!ranges.Available(pages.Start()));
+    PageReadEpoch::Change inner(pages);
+    assert(!pages.Unchanged(stamp));
+  }
+  assert(!ranges.Available(pages.Start()));
+  ranges.Record(0, 0, 0);
+  ranges.Record(1, 1, 2);
+  ranges.Publish(pages.Start(), 2, true);
+  assert(ranges.Available(pages.Start()) == 2);
+  ranges.Discard();
+  assert(!ranges.Available(pages.Start()));
+  for (int i = 0; i < 16; ++i) {
+    assert(ranges.TryReuse());
+    ranges.Publish(pages.Start(), 2, false);
+  }
+  assert(!ranges.TryReuse());
+  ranges.Reset();
+  assert(ranges.TryReuse() && !ranges.Available(pages.Start()));
+
+  // Compare all end positions across partial, full and interior words
+  // with a simple per-page reference. Include both allocation edges.
+  std::mt19937_64 rng(731);
+  alignas(64) uint64_t valid[4] = {};
+  for (uint32_t i = 0; i < 262144; ++i) {
+    for (auto& word : valid) {
+      SharedPageValidity::StoreLocked(
+          word, i % 4 == 0 ? UINT64_MAX : UINT64_MAX ^ (uint64_t(1) << (rng() & 63)));
+    }
+    const uint32_t a = i & 255, b = (i >> 8) & 255;
+    bool expected = a <= b;
+    for (uint32_t p = a; expected && p <= b; ++p) {
+      expected = (valid[p >> 6] & (uint64_t(1) << (p & 63))) != 0;
+    }
+    assert(SharedPageValidity::CoversSpan(valid, a, b) == expected);
+  }
+  std::puts("PASS vertex span epochs, invalidations, streaming and 262144 page intervals");
+}
+
+static void CheckRepeatedDemand() {
+  Plan p;
+  constexpr Span head{48, 48};
+  for (int frame = 0; frame < 512; ++frame) {
+    p.Begin(true);
+    p.Invalidate(48, 63, UINT64_MAX, false);
+    if (frame < 128) {
+      for (int i = 0; i < 30; ++i) p.Observe(48, 63);
+      assert(p.Plan({48, 62}, 0, 0) == (Span{48, 62}));
+      continue;
+    }
+    for (int i = 0; i < 30; ++i) p.Observe(48, 48);
+    const auto trial = p.Plan(head, 0, 0);
+    if (frame >= 132) assert(trial == (Span{48, 63}));
+    if (trial != head) p.Commit(head, trial);
+    p.Observe(49, 63);
+    assert(p.Plan(head, 1ull << 49, 0) == head);
+  }
+}
+
 int main() {
+  CheckVertexSpans();
+  CheckRepeatedDemand();
   ChangingTails();
   CheckRevokedPairs();
   Plan p;
