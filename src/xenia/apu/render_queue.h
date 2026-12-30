@@ -96,11 +96,17 @@ class RenderQueue {
   // interval. Never borrow time from a future deadline or replay old work.
   bool TryRefill(uint64_t now_us, uint64_t slack_us, uint64_t& due_us) {
     if (!urgent_ || refill_cooldown_ || submitted_ - observed_ != 1 ||
-        depth() > 5 || now_us >= due_us || due_us - now_us <= slack_us ||
+        now_us >= due_us || due_us - now_us <= slack_us ||
         due_us - now_us - slack_us > nominal_us_ * 3 / 10 ||
         last_us_ > now_us || now_us - last_us_ >= nominal_us_) {
       return false;
     }
+    // Limit extra work during recovery by actual mixer progress.
+    const auto completed = completed_.load(std::memory_order_relaxed);
+    if (submitted_ - completed > 5 || completed == at_refill_) {
+      return false;
+    }
+    at_refill_ = completed;
     refill_cooldown_ = 2;
     ++refills_;
     due_us = now_us;
@@ -235,6 +241,7 @@ class RenderQueue {
   uint32_t empty_ = 0, held_ = 0;
   uint64_t gap_us_ = 0, last_us_ = 0;
   bool urgent_ = false;
+  uint32_t at_refill_ = 0;
   uint32_t refill_cooldown_ = 0, refills_ = 0;
   uint64_t report_start_us_ = 0, max_late_us_ = 0;
   uint32_t decisions_ = 0, unanswered_ = 0, rescues_ = 0;

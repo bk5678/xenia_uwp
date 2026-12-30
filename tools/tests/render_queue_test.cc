@@ -183,14 +183,16 @@ void TestRefill() {
   reject(2360, due);
   assert(queue.Schedule(tick, 3759, due) && queue.urgent());
   queue.Submitted(4, 3800);
+  reject(3810, due);  // no progress by the mixer since the last refill
+  queue.Completed();
   assert(queue.TryRefill(3900, slack, due) && due == 3900);
   assert(queue.Schedule(tick, 3900, due));
-  queue.Submitted(5, 4100);
+  queue.Submitted(4, 4100);
   reject(4200, due);
   assert(queue.Schedule(tick, due, due) && queue.urgent());
-  queue.Submitted(6, due - 1300);
+  queue.Submitted(5, due - 1300);
   reject(due - 1200, due);           // hysteresis alone cannot authorize work
-  for (unsigned i = 0; i < 6; ++i) queue.Completed();
+  for (unsigned i = 0; i < 5; ++i) queue.Completed();
   queue.Submitted(1, due - 1100);
   reject(due - 1000, due);           // multiple submissions
   RenderQueue::Stats stats;
