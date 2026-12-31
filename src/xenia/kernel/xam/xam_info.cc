@@ -16,6 +16,7 @@
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/relaunch_reason.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
@@ -412,6 +413,11 @@ void XamLoaderLaunchTitle_entry(lpstring_t raw_name_ptr, dword_t flags) {
 
   auto& loader_data = xam->loader_data();
   loader_data.launch_flags = flags;
+  if (kernel_state()->title_id() == 0x4156081Cu) {
+    XELOGI("WaW: guest relaunch category={} bytes={}",
+           ClassifyRelaunch(loader_data.launch_data),
+           loader_data.launch_data.size());
+  }
 
   std::string title;
   std::string message;

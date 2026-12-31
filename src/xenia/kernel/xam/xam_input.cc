@@ -18,6 +18,7 @@
 
 #if XE_PLATFORM_WINRT
 #include "xenia-canary-uwp/UWPUtil.h"
+#include "xenia-canary-uwp/MenuTest.h"
 #endif
 
 DECLARE_bool(allow_mic_initialization);
@@ -90,7 +91,21 @@ dword_result_t XamInputGetCapabilitiesEx_entry(
 
   auto input_system = kernel_state()->emulator()->input_system();
   auto lock = input_system->lock();
-  return input_system->GetCapabilities(actual_user_index, actual_flags, caps);
+  auto result =
+      input_system->GetCapabilities(actual_user_index, actual_flags, caps);
+#if XE_PLATFORM_WINRT
+  if (result == X_ERROR_DEVICE_NOT_CONNECTED && !actual_user_index &&
+      (actual_flags & X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD) &&
+      menu_test::Current().active() &&
+      menu_test::Current().Read(kernel_state()->title_id(), menu_test::Now(),
+                                false, false).connected) {
+    caps->type = 1;
+    caps->sub_type = 1;
+    caps->gamepad.buttons = 0xF3FF;
+    return X_ERROR_SUCCESS;
+  }
+#endif
+  return result;
 }
 DECLARE_XAM_EXPORT1(XamInputGetCapabilitiesEx, kInput, kSketchy);
 
@@ -135,6 +150,38 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
         user_index, !flags ? X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD : flags,
         input_state);
   }
+
+#if XE_PLATFORM_WINRT
+  // Guest polling only, never the host UI. Respect real input and never
+  // affect another game, user, keyboard or the sign-in dialog.
+  if (user_index == 0 && (!flags || (flags & X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD)) &&
+      (result == X_ERROR_SUCCESS || result == X_ERROR_DEVICE_NOT_CONNECTED) &&
+      menu_test::Current().active()) {
+    bool manual = false;
+    if (input_state && result == X_ERROR_SUCCESS) {
+      const auto& pad = input_state->gamepad;
+      const auto moved = [](int16_t value) {
+        return value < -8000 || value > 8000;
+      };
+      manual = pad.buttons != 0 || pad.left_trigger > 35 ||
+               pad.right_trigger > 35 || moved(pad.thumb_lx) ||
+               moved(pad.thumb_ly) || moved(pad.thumb_rx) || moved(pad.thumb_ry);
+    }
+    const auto pulse = menu_test::Current().Read(
+        kernel_state()->title_id(), menu_test::Now(), manual,
+        input_state.host_address() != 0);
+    if (pulse.connected) {
+      if (input_state) {
+        if (result == X_ERROR_DEVICE_NOT_CONNECTED) input_state.Zero();
+        input_state->gamepad.buttons = pulse.buttons;
+        input_state->packet_number =
+            uint32_t(input_state->packet_number) + pulse.change;
+      }
+      if (pulse.step) XELOGI("UWP: guest menu step {}", pulse.step);
+      result = X_ERROR_SUCCESS;
+    }
+  }
+#endif
 
   if (input_state && result == X_ERROR_SUCCESS) {
     if (auto patch = kernel_state()->xmp_volume_patch()) {

@@ -1,6 +1,7 @@
 #include "XeniaUWP.h"
 
 #include "LaunchOnce.h"
+#include "MenuTest.h"
 
 #include "UWPUtil.h"
 #include "WinRTKeyboard.h"
@@ -157,6 +158,12 @@ void UWP::StartXenia() {
             NormalizeScannedPath, GetTitleIdFromPath);
         if (!game.empty()) {
           SetAutomaticLaunch(game);
+          if (id == "4156081C" &&
+              xe::kernel::xam::menu_test::Current().Begin(
+                  xe::to_path(GetLocalState()),
+                  xe::kernel::xam::menu_test::Now())) {
+            XELOGI("UWP: single-session guest menu test armed");
+          }
           XELOGI("UWP: launching requested library title once");
         } else {
           XELOGW("UWP: no unique library title for one-time launch");
