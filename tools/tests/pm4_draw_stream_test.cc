@@ -233,6 +233,7 @@ void CheckForwarding() {
     Words data, expected, actual;
     auto push = [&](uint32_t value) { data.push_back(xe::byte_swap(value)); };
     uint32_t pad = 0, indirect = 0, skipped = 0, draws = 0, writes = 0;
+    uint32_t events = 0;
     for (uint32_t i = 0; i < 64; ++i) {
       const uint32_t kind = rng() % 7;
       const bool pred = (rng() & 1) != 0;
@@ -242,10 +243,12 @@ void CheckForwarding() {
       } else if (kind <= 3) {
         uint32_t op = kind == 1 ? PM4_INVALIDATE_STATE
                                  : kind == 2 ? PM4_IM_LOAD : PM4_LOAD_ALU_CONSTANT;
+        if (kind == 1 && (i & 1)) op = PM4_EVENT_WRITE;
         uint32_t h = Type3(op, kind, pred);
         push(h);
         const bool reject = pred && !visible;
         if (!reject) {
+          events += op == PM4_EVENT_WRITE;
           ++indirect;
           expected.insert(expected.end(), {h, uint32_t(data.size())});
         } else {
@@ -287,6 +290,9 @@ void CheckForwarding() {
         Type3(PM4_WAIT_REG_MEM, 6, false), Type3(PM4_SET_BIN_MASK, 2, false),
         Type3(PM4_IM_LOAD, 1, false), Type3(PM4_LOAD_ALU_CONSTANT, 2, false),
         Type3(PM4_INVALIDATE_STATE, 2, false), 0x000147FFu, 0xCDCDCDCDu,
+        Type3(PM4_EVENT_WRITE, 2, false), Type3(PM4_EVENT_WRITE, 3, true),
+        Type3(PM4_EVENT_WRITE_SHD, 3, false), Type3(PM4_EVENT_WRITE_EXT, 3, false),
+        Type3(PM4_EVENT_WRITE_ZPD, 1, true),
         0x0BADF00Du, 0x40000000u, 0x7FFFFFFFu, Type3(PM4_DRAW_INDX, 1, false)};
     const uint32_t stop = barriers[trial % (sizeof(barriers) / 4)];
     push(stop);
@@ -319,6 +325,7 @@ void CheckForwarding() {
           return true;
         });
     assert(pos == end && batch.bytes == 4 * end && batch.header == stop);
+    assert(batch.events == events);
     assert(!batch.failed && actual == expected && batch.padding == pad &&
            batch.forwarded == indirect && batch.skipped == skipped &&
            batch.draws == draws && batch.writes == writes);

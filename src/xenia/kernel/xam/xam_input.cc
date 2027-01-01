@@ -157,9 +157,8 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
 #if XE_PLATFORM_WINRT
   if (input_state && result == X_ERROR_SUCCESS && cvars::waw_frame_report &&
       (!flags || (flags & X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD)) &&
-      kernel_state()->title_id() == 0x4156081C &&
-      frame_activity::Active(input_state->gamepad)) {
-    frame_activity::Mark();
+      kernel_state()->title_id() == 0x4156081C) {
+    frame_activity::Mark(frame_activity::Classify(input_state->gamepad));
   }
   // Guest polling only, never the host UI. Respect real input and never
   // affect another game, user, keyboard or the sign-in dialog.

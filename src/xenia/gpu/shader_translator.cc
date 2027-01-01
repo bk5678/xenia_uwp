@@ -317,6 +317,8 @@ void Shader::AnalyzeUcode(StringBuffer& ucode_disasm_buffer) {
     }
   }
 
+  constant_register_map_.short_vertex_fetches =
+      VertexFetchSlots::Build(constant_register_map_.vertex_fetch_bitmap);
   is_ucode_analyzed_ = true;
 
   // An empty shader can be created internally by shader translators as a dummy,

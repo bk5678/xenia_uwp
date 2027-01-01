@@ -281,6 +281,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t stream_skipped_ = 0;
   uint64_t stream_handoffs_ = 0;
   uint64_t stream_forwarded_ = 0;
+  uint64_t stream_flag_events_ = 0;
   uint64_t stream_padding_ = 0;
   /*helper functions for WriteRegistersFromMem*/
   XE_FORCEINLINE

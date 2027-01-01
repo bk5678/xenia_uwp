@@ -2470,6 +2470,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
     run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
     stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
+    stream_flag_events_ = 0;
     packet_budget_ = {};
     packet_runs_ = false;
     replay_compare_enabled_ = compact_compare_enabled_ = false;
@@ -2798,22 +2799,24 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "mmio={} untouched_writes={} avoided_fetches={} "
              "retained={} trimmed_words={} control_repeats={} "
              "geometry_misses={} geometry_resumed={} footprint_probes={} "
-             "footprint_reused={} footprint_bypassed={}",
+             "footprint_reused={} footprint_bypassed={} flag_events={}",
              deadline.interval, uint32_t(stream_context_), inherited_contexts_,
              audited_contexts_, uint32_t(stream_context_failed_),
              uint32_t(graphics_system_->has_context_mmio()),
              preserved_fetches_, avoided_uploads_, retained_contexts_,
              trimmed_shader_words_, repeated_controls_,
              geometry_misses_, geometry_resumed_, range_stats.footprints.probes,
-             range_stats.footprints.reused, range_stats.footprints.bypassed);
+             range_stats.footprints.reused, range_stats.footprints.bypassed,
+             stream_flag_events_);
       inherited_contexts_ = audited_contexts_ = 0;
       preserved_fetches_ = avoided_uploads_ = 0;
       retained_contexts_ = trimmed_shader_words_ = repeated_controls_ = 0;
       const auto& strict = deadline.report;
       XELOGI("WAW_EDGE end={} width={} height={} mask={}", deadline.interval,
              frontbuffer_width, frontbuffer_height, waw_edges_.Mask());
-      XELOGI("WAW_WORK end={} activity={} draws={}", deadline.interval,
-             waw_work_.Activity(), waw_work_.Draws());
+      XELOGI("WAW_WORK end={} activity={} draws={} actions={}",
+             deadline.interval, waw_work_.Activity(), waw_work_.Draws(),
+             waw_work_.Actions());
       waw_work_.Reset();
       XELOGI("WAW_DEADLINE end={} n={} misses={} invalid={} max_ns={} "
              "longest={} late_draws={} late_uploads={} late_pages={} ns={}",
@@ -2832,6 +2835,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
       run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
       stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
+      stream_flag_events_ = 0;
       packet_budget_.ResetCounters();
       native_indices_ = raster_audits_ = 0;
       static_raster_hits_ = descriptor_hits_ = 0;
@@ -3650,8 +3654,9 @@ bool D3D12CommandProcessor::IssueDrawCore(
         return ok;
       };
       TriangleRunRanges ranges;
-      if (ranges.Collect(regs, vs->constant_register_map().vertex_fetch_bitmap,
-                         index, cvars::gpu_allow_invalid_fetch_constants)) {
+      if (ranges.CollectPlanned(
+              regs, vs->constant_register_map().short_vertex_fetches, index,
+              cvars::gpu_allow_invalid_fetch_constants)) {
         // Periodically execute the reference path, including primitive,
         // pipeline and raster validation. A miss never emits a partial draw.
         if (waw_reporting_ && (++run_serial_ & 255) == 1) {
@@ -4232,40 +4237,48 @@ bool D3D12CommandProcessor::IssueGeneralDraw(
     uint32_t vfetch_addresses[96];
     uint32_t vfetch_sizes[96];
     uint32_t vfetch_current_queued = 0;
-    for (uint32_t i = 0;
-         i < xe::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
-      uint32_t vfetch_bits_remaining =
-          constant_map_vertex.vertex_fetch_bitmap[i];
-      uint32_t j;
-      while (xe::bit_scan_forward(vfetch_bits_remaining, &j)) {
-        vfetch_bits_remaining = xe::clear_lowest_bit(vfetch_bits_remaining);
-        uint32_t vfetch_index = i * 32 + j;
-        xenos::xe_gpu_vertex_fetch_t vfetch_constant =
-            regs.GetVertexFetch(vfetch_index);
-        switch (vfetch_constant.type) {
-          case xenos::FetchConstantType::kVertex:
-            break;
-          case xenos::FetchConstantType::kInvalidVertex:
-            if (cvars::gpu_allow_invalid_fetch_constants) {
+    const auto& plan = constant_map_vertex.short_vertex_fetches;
+    if (plan.Read(regs, cvars::gpu_allow_invalid_fetch_constants,
+                  vfetch_addresses, vfetch_sizes)) {
+      vfetch_current_queued = plan.count;
+    } else {
+      // Preserve diagnostics and full support for large layouts. Discard
+      // any partial output from the quick check on an invalid descriptor.
+      for (uint32_t i = 0;
+           i < xe::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
+        uint32_t vfetch_bits_remaining =
+            constant_map_vertex.vertex_fetch_bitmap[i];
+        uint32_t j;
+        while (xe::bit_scan_forward(vfetch_bits_remaining, &j)) {
+          vfetch_bits_remaining = xe::clear_lowest_bit(vfetch_bits_remaining);
+          uint32_t vfetch_index = i * 32 + j;
+          xenos::xe_gpu_vertex_fetch_t vfetch_constant =
+              regs.GetVertexFetch(vfetch_index);
+          switch (vfetch_constant.type) {
+            case xenos::FetchConstantType::kVertex:
               break;
-            }
-            XELOGW(
-                "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" "
-                "type! "
-                "This is incorrect behavior, but you can try bypassing this by "
-                "launching Xenia with "
-                "--gpu_allow_invalid_fetch_constants=true.",
-                vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
-            return false;
-          default:
-            XELOGW(
-                "Vertex fetch constant {} ({:08X} {:08X}) is completely "
-                "invalid!",
-                vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
-            return false;
+            case xenos::FetchConstantType::kInvalidVertex:
+              if (cvars::gpu_allow_invalid_fetch_constants) {
+                break;
+              }
+              XELOGW(
+                  "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" "
+                  "type! "
+                  "This is incorrect behavior, but you can try bypassing this by "
+                  "launching Xenia with "
+                  "--gpu_allow_invalid_fetch_constants=true.",
+                  vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+              return false;
+            default:
+              XELOGW(
+                  "Vertex fetch constant {} ({:08X} {:08X}) is completely "
+                  "invalid!",
+                  vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
+              return false;
+          }
+          vfetch_addresses[vfetch_current_queued] = vfetch_constant.address;
+          vfetch_sizes[vfetch_current_queued++] = vfetch_constant.size;
         }
-        vfetch_addresses[vfetch_current_queued] = vfetch_constant.address;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_constant.size;
       }
     }
 
@@ -7705,6 +7718,12 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
       },
       [this](uint32_t bytes) { reader_.AdvanceReadLinear(bytes); },
       [this, &context](uint32_t opcode, uint32_t packet, uint32_t count) {
+        if (opcode == xenos::PM4_EVENT_WRITE) {
+          // Only the flag form is accepted. The normal handler updates
+          // VGT_EVENT_INITIATOR, outside both sets of fixed draw inputs.
+          static_assert(!DrawContext::Relevant(XE_GPU_REG_VGT_EVENT_INITIATOR, 1));
+          return ExecutePacketType3_EVENT_WRITE(packet, count);
+        }
         context.Forget();
         if (opcode == xenos::PM4_LOAD_ALU_CONSTANT) {
           return ExecutePacketType3_LOAD_ALU_CONSTANT(packet, count);
@@ -7720,6 +7739,7 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
   stream_skipped_ += batch.skipped;
   stream_padding_ += batch.padding;
   stream_forwarded_ += batch.forwarded;
+  stream_flag_events_ += batch.events;
   if (batch.failed) return false;
   if (batch.header) {
     // Deliver the inspected header once, after all earlier writes. Its

@@ -16,6 +16,7 @@
 
 #include "xenia/gpu/d3d12/draw_pipeline_inputs.h"
 #include "xenia/gpu/d3d12/triangle_raster.h"
+#include "xenia/gpu/vertex_fetch_slots.h"
 
 namespace xe::gpu::d3d12 {
 
@@ -142,6 +143,17 @@ struct TriangleRunRanges {
   uint32_t lengths[kMax];
   uint32_t count;
 
+  XE_FORCEINLINE bool CollectPlanned(const RegisterFile& regs, const VertexFetchSlots& plan,
+                      const DirectTriangleIndex& index, bool allow_invalid) {
+    static_assert(kMax == 1 + VertexFetchSlots::kLimit);
+    const uint32_t start = index.start, words = index.count;
+    addresses[0] = start >> 2;
+    lengths[0] = ((start & 3u) + words * 2u + 3u) >> 2;
+    count = 1 + plan.count;
+    return plan.Read(regs, allow_invalid, addresses + 1, lengths + 1);
+  }
+
+  // Bitmap implementation retained for differential testing.
   bool Collect(const RegisterFile& regs, const uint32_t (&fetches)[3],
                const DirectTriangleIndex& index, bool allow_invalid) {
     // Include the enclosing words for a halfword-aligned 16-bit DMA list.

@@ -25,6 +25,7 @@
 #include "xenia/base/string_buffer.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/ucode.h"
+#include "xenia/gpu/vertex_fetch_slots.h"
 
 namespace xe {
 namespace gpu {
@@ -744,6 +745,8 @@ class Shader {
     // Whether kConstantFloat registers are indexed dynamically - in this case,
     // float_bitmap must be set to all 1, and tight packing must not be done.
     bool float_dynamic_addressing;
+
+    VertexFetchSlots short_vertex_fetches;
 
     // Returns the index of the float4 constant as if all float4 constant
     // registers actually referenced were tightly packed in a buffer, or

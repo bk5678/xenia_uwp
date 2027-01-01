@@ -1,8 +1,11 @@
 // Standalone C++20 regression test, link with register_file.cc.
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 
 #include "xenia/gpu/d3d12/triangle_run.h"
@@ -161,6 +164,14 @@ void CheckRanges() {
   RegisterFile regs;
   std::mt19937 rng(8173245);
   unsigned hits = 0;
+  for (uint32_t count : {0u, 1u, 2u, 3u, 4u, 5u, UINT32_MAX}) {
+    VertexFetchSlots bad{};
+    bad.count = count;
+    uint32_t a[4]{}, b[4]{};
+    regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0] = 3;
+    if (count && count <= 4) bad.slot[count - 1] = 96;
+    assert(!bad.Read(regs, true, a, b));
+  }
   for (uint32_t trial = 0; trial < 250000; ++trial) {
     uint32_t bitmap[3]{};
     uint32_t fetch_count = trial % 7;
@@ -177,7 +188,21 @@ void CheckRanges() {
                               xenos::Endian::kNone};
     if (!(trial % 5)) index.start = 0x20000000u - 2 * index.count;
     TriangleRunRanges out{};
-    const bool got = out.Collect(regs, bitmap, index, allow_invalid);
+    const auto plan = VertexFetchSlots::Build(bitmap);
+    auto compare = [&](bool allow) {
+      TriangleRunRanges cached;
+      const bool got = out.Collect(regs, bitmap, index, allow);
+      assert(got == cached.CollectPlanned(regs, plan, index, allow));
+      if (got) {
+        assert(out.count == cached.count && out.count == plan.count + 1);
+        for (uint32_t i = 0; i < out.count; ++i) {
+          assert(out.addresses[i] == cached.addresses[i]);
+          assert(out.lengths[i] == cached.lengths[i]);
+        }
+      }
+      return got;
+    };
+    const bool got = compare(allow_invalid);
     unsigned expected_count = 1;
     bool valid = true;
     for (unsigned f = 0; f < 96; ++f) {
@@ -194,6 +219,24 @@ void CheckRanges() {
       ++expected_count;
     }
     assert(got == (valid && expected_count >= 2 && expected_count <= 5));
+    if (plan.count) {
+      // The shader has not changed. Replace the live address and size,
+      // toggle its type and confirm that old contents never get reused.
+      const auto base = XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 +
+                        2 * plan.slot[trial % plan.count];
+      auto a = regs[base], b = regs[base + 1];
+      regs[base] = ~a | 3u;
+      regs[base + 1] = ~b;
+      compare(false);
+      regs[base] ^= 2u;
+      compare(true);
+      assert(!compare(false));
+      regs[base] ^= 1u;
+      assert(!compare(true));
+      regs[base] = a;
+      regs[base + 1] = b;
+      assert(compare(allow_invalid) == got);
+    }
     if (!got) continue;
     ++hits;
     assert(out.count == expected_count);
@@ -206,6 +249,76 @@ void CheckRanges() {
   assert(hits > 85000);
   std::printf("PASS 46 registers, 250000 gather and DMA page sets, %u hits\n",
               hits);
+}
+// Measure the old and new gather with the same registers and index data.
+// Keep shader analysis outside the timed loop and include all output words.
+struct TestLayout {
+  uint32_t bitmap[3]{};
+  VertexFetchSlots slots{};
+};
+template <bool Planned>
+XE_NOINLINE bool Gather(TriangleRunRanges& ranges, const RegisterFile& regs,
+                        const TestLayout& layout, const DirectTriangleIndex& index) {
+  if constexpr (Planned) {
+    return ranges.CollectPlanned(regs, layout.slots, index, false);
+  }
+  return ranges.Collect(regs, layout.bitmap, index, false);
+}
+template <bool Planned>
+XE_NOINLINE uint64_t Sweep(const RegisterFile& regs,
+                           const std::array<TestLayout, 256>& layouts) {
+  uint64_t result = 0;
+  TriangleRunRanges ranges;
+  for (unsigned i = 0; i < 131072; ++i) {
+    DirectTriangleIndex index{2 * i, (i & 4095) + 1, xenos::Endian::kNone};
+    if (!Gather<Planned>(ranges, regs, layouts[i & 255], index)) std::abort();
+    for (unsigned j = 0; j < ranges.count; ++j) {
+      result += ranges.addresses[j] ^ ranges.lengths[j];
+    }
+  }
+  return result;
+}
+void TimeGather() {
+  RegisterFile regs;
+  std::mt19937 rng(670);
+  for (uint32_t i = 0; i != 96; ++i) {
+    uint32_t base = XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 2 * i;
+    regs[base] = uint32_t(rng()) | 3u;
+    regs[base + 1] = uint32_t(rng());
+  }
+  for (uint32_t kind = 0; kind < 3; ++kind) {
+    for (uint32_t count = 1; count <= 4; ++count) {
+      std::array<TestLayout, 256> layouts{};
+      for (auto& l : layouts) {
+        for (uint32_t j = 0; j < count; ++j) {
+          unsigned slot = kind == 0 ? j : kind == 1 ? 95 - j
+                                                    : (rng() % 24) + j * 24;
+          l.bitmap[slot / 32] |= 1u << (slot % 32);
+        }
+        l.slots = VertexFetchSlots::Build(l.bitmap);
+        assert(l.slots.count == count);
+      }
+      auto expected = Sweep<false>(regs, layouts);
+      assert(Sweep<true>(regs, layouts) == expected);
+      double times[2][13];
+      for (unsigned trial = 0; trial < 13; ++trial) {
+        for (unsigned side = 0; side < 2; ++side) {
+          unsigned which = side ^ (trial & 1);
+          using Clock = std::chrono::steady_clock;
+          auto begin = Clock::now();
+          uint64_t value = which ? Sweep<true>(regs, layouts)
+                                 : Sweep<false>(regs, layouts);
+          auto end = Clock::now();
+          if (value != expected) std::abort();
+          times[which][trial] = std::chrono::duration<double, std::nano>(
+              end - begin).count() / 131072.0;
+        }
+      }
+      for (auto& samples : times) std::sort(samples, samples + 13);
+      std::printf("FETCH_CASE %u %u %.5f %.5f\n", kind, count,
+                  times[0][6], times[1][6]);
+    }
+  }
 }
 }  // namespace
 
@@ -224,4 +337,5 @@ int main() {
   CheckInputs();
   CheckScissorExtent();
   CheckRanges();
+  TimeGather();
 }

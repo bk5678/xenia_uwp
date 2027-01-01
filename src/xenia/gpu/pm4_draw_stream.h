@@ -31,6 +31,7 @@ struct DrawStream {
   uint32_t skipped = 0;
   uint32_t padding = 0;
   uint32_t forwarded = 0;
+  uint32_t events = 0;
   // Zero is a one-word no-op in the extended path. A nonzero value has
   // been read but not consumed. Dispatch it before any other command.
   uint32_t header = 0;
@@ -134,13 +135,15 @@ struct DrawStream {
           // read memory at execution time and consume its own payload.
           if ((opcode == xenos::PM4_LOAD_ALU_CONSTANT && count == 3) ||
               (opcode == xenos::PM4_IM_LOAD && count == 2) ||
-              (opcode == xenos::PM4_INVALIDATE_STATE && count == 1)) {
+              ((opcode == xenos::PM4_INVALIDATE_STATE ||
+                opcode == xenos::PM4_EVENT_WRITE) && count == 1)) {
             if (hidden) {
               ++out.skipped;
             } else {
               advance(committed - available + 4);
               committed = available - size;
               ++out.forwarded;
+              out.events += opcode == xenos::PM4_EVENT_WRITE;
               if (!forward(opcode, packet, count)) {
                 out.bytes = initial - committed;
                 out.failed = true;
