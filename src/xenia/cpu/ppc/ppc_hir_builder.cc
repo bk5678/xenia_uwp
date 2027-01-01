@@ -72,6 +72,15 @@ static_assert(ChooseIntegerBranchMode(true, false) == IntegerBranchMode::kLocal)
 static_assert(ChooseIntegerBranchMode(false, true) == IntegerBranchMode::kOff);
 static_assert(ChooseIntegerBranchMode(false, false) == IntegerBranchMode::kFull);
 
+// The title, executable, tracing, debugger and context gates are checked
+// by Emit before this point. The host compiler regression test uses this
+// same selection, including the writable plugin configuration.
+void PPCHIRBuilder::ConfigureWaWMath(bool plugins, bool writable) {
+  const auto mode = ChooseIntegerBranchMode(plugins, writable);
+  fuse_integer_conditions_ = mode != IntegerBranchMode::kOff;
+  optimize_integer_branches_ = mode == IntegerBranchMode::kFull;
+}
+
 void DumpAllOpcodeCounts() {
   StringBuffer sb;
   sb.Append("Instruction translation counts:\n");
@@ -134,10 +143,7 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     if (module && module->is_executable()) {
       const auto* info = module->opt_execution_info();
       if (info && static_cast<uint32_t>(info->title_id) == 0x4156081C) {
-        const auto mode = ChooseIntegerBranchMode(cvars::allow_plugins,
-                                                  cvars::writable_code_segments);
-        fuse_integer_conditions_ = mode != IntegerBranchMode::kOff;
-        optimize_integer_branches_ = mode == IntegerBranchMode::kFull;
+        ConfigureWaWMath(cvars::allow_plugins, cvars::writable_code_segments);
         static std::atomic_flag reported = ATOMIC_FLAG_INIT;
         if (!reported.test_and_set(std::memory_order_relaxed)) {
           XELOGI("PPC: WaW compare folding enabled={} trim_stores={}",

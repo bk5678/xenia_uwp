@@ -8,7 +8,8 @@ import sys
 def read(path):
     table = {}
     doc = path.read_text()
-    if ("PASS memory policy 32 short groups byte-identical, 64 double and 96 single optimized" not in doc or
+    if ("PASS PPC policy plugins=1 writable=1 trim_stores=0" not in doc or
+            "PASS memory policy 32 short groups byte-identical, 64 double and 96 single optimized" not in doc or
             "PASS Xenia Emit 480 code pairs, 480 changed, 30720 full state comparisons" not in doc or
             "PASS 7680 independent reference cases, both builds" not in doc):
         raise ValueError("Test output is incomplete")

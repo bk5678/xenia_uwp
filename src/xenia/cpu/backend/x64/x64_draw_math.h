@@ -65,6 +65,16 @@ bool TryStoreConditions(Emitter& e, const Instr* first, const Instr** after) {
 // known to leave each other allocated XMM intact. Do not change HIR, spill
 // decisions, source offsets or guest address accesses. The accumulator
 // path may omit an unobservable intermediate context store in full mode.
+// Scratch XMM0 belongs to the emitter, outside the allocated VRs. A hint
+// may be used only at the exact next arithmetic input after an ordinary
+// full VR write and its source marker in this block. No intervening call,
+// branch, partial write, spill, instrumentation or guest memory operation.
+struct AdjacentInput {
+  const Instr* expected = nullptr;
+  uint32_t slot = 0;
+  uint32_t reused = 0;
+};
+
 class Vectors {
  public:
   void Clear() {
@@ -137,7 +147,7 @@ class Vectors {
   // evaluate its arguments in either order. Never consume an external user.
   template <typename Emitter, typename Prepare>
   bool TryArithmetic(Emitter& e, const Instr* first, const Instr** after,
-                     Prepare prepare) {
+                     Prepare prepare, AdjacentInput* input = nullptr) {
     if (first->opcode->num != OPCODE_LOAD_CONTEXT) return false;
     const Instr* op = first;
     const Instr* loads[3];
@@ -191,14 +201,34 @@ class Vectors {
     static_assert(Emitter::XMM_COUNT == 12);
     if (!prepare(count == 3)) return false;
     const auto base = e.GetContextReg();
-    auto source = [&](unsigned j, Xbyak::Xmm temp) {
-      if (reuse[j]) {
-        e.SetupReg(reuse[j], temp);
-      } else {
-        e.vmovaps(temp, e.ptr[base + keys[j]]);
+    // The right-hand side remains in the same position. Swapping the
+    // operands could change NaN payloads, even in a multiply or add.
+    Xbyak::Xmm a = e.xmm0;
+    if (reuse[0]) {
+      e.SetupReg(reuse[0], a);
+    } else if (input && input->expected == first && input->slot == keys[0]) {
+      ++input->reused;
+    } else {
+      e.vmovaps(a, e.ptr[base + keys[0]]);
+    }
+    if (input) {
+      input->expected = nullptr;
+      const auto* s = op->next;
+      if (!reuse[0] && s && s->block == op->block &&
+          s->opcode->num == OPCODE_STORE_CONTEXT && !s->flags &&
+          !s->backend_flags && s->src2.value == op->dest && IsVectorSlot(s) &&
+          s->src1.offset != keys[0]) {
+        const auto* marker = s->next;
+        if (marker && marker->block == op->block &&
+            marker->opcode->num == OPCODE_SOURCE_OFFSET && !marker->flags &&
+            !marker->backend_flags && marker->next &&
+            marker->next->block == op->block &&
+            marker->next->opcode->num == OPCODE_LOAD_CONTEXT) {
+          input->expected = marker->next;
+          input->slot = keys[0];
+        }
       }
-      return temp;
-    };
+    }
     auto use = [&](unsigned j, auto emit) {
       if (reuse[j]) {
         Xbyak::Xmm reg;
@@ -210,7 +240,6 @@ class Vectors {
     };
     Xbyak::Xmm dest;
     e.SetupReg(op->dest, dest);
-    const auto a = source(0, e.xmm0);
     use(1, [&](const auto& b) {
       if (count == 3) {
         e.vmulps(e.xmm3, a, b);

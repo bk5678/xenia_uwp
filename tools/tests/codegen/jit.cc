@@ -11,7 +11,7 @@
 
 namespace cvars {
 extern bool waw_guest_math, waw_partial_vectors, waw_numeric_streams, waw_single_streams,
-            waw_mode_paths, waw_dot_streams, waw_guest_links;
+            waw_mode_paths, waw_dot_streams, waw_guest_links, waw_vector_chains;
 }
 
 extern "C" const void* HostTestXmmTable();
@@ -54,7 +54,22 @@ struct Run : Xbyak::CodeGenerator {
   }
 };
 
-enum Kernel { kReads, kWrites, kXYZ, kXYZW, kScalarJoin, kMixed, kMixedBranch, kSingle, kLoad32, kStore32, kModeStress };
+// Match the plugin-enabled title configuration by default. The second
+// lane validates the immutable-code policy without using it for timings.
+static bool plugin = true;
+
+static void CheckPolicy() {
+  ppc::PPCHIRBuilder b(nullptr);
+  for (bool allow : {false,true}) {
+    for (bool writable : {false,true}) {
+      b.ConfigureWaWMath(allow,writable);
+      if (b.fuse_integer_conditions() != (allow || !writable) ||
+          b.optimize_integer_branches() != (!allow && !writable)) std::abort();
+    }
+  }
+}
+
+enum Kernel { kReads, kWrites, kXYZ, kXYZW, kScalarJoin, kMixed, kMixedBranch, kSingle, kLoad32, kStore32, kModeStress, kVectorStress };
 const char* names[] = {"lfd","stfd","dot3","dot4","join","mixed","mixed-join","single","lfs","stfs"};
 // Mode stress is separate from the paired numeric and dot tests. Isolate
 // only the mode switch. Always execute the main operation, and branch over
@@ -100,9 +115,64 @@ static void BuildModes(ppc::PPCHIRBuilder& b, int index, int variant) {
   add(32,pattern & 1);
 }
 
+
+namespace xe::cpu::ppc {
+int InstrEmit_vaddfp128(PPCHIRBuilder&,const InstrData&);
+int InstrEmit_vsubfp128(PPCHIRBuilder&,const InstrData&);
+int InstrEmit_vmulfp128(PPCHIRBuilder&,const InstrData&);
+int InstrEmit_vmaddfp128(PPCHIRBuilder&,const InstrData&);
+}
+
+struct VectorOperands {
+  unsigned a, b, d;
+};
+
+static VectorOperands VectorFields(unsigned n, unsigned variant, unsigned j) {
+  VectorOperands fields{12,45+j,91+j};
+  if (variant == 1) fields.b = fields.a;
+  if (variant == 2 && j) fields.b = 90+j;
+  if (variant == 3 && j == n/2) fields.d = fields.a;
+  if (variant == 4) fields.a += j/2;
+  if (variant == 5) fields.d = fields.a;
+  if (variant == 7) fields.a += j;
+  return fields;
+}
+
+static void BuildVectors(ppc::PPCHIRBuilder& b, int n, int shape) {
+  const int variant = shape & 7;
+  auto* handler = shape < 8 ? ppc::InstrEmit_vaddfp128 :
+                  shape < 16 ? ppc::InstrEmit_vsubfp128 :
+                  shape < 24 ? ppc::InstrEmit_vmulfp128 :
+                               ppc::InstrEmit_vmaddfp128;
+  uint32_t pc = 0x82088000;
+  for (int j = 0; j < n; ++j) {
+    auto fields = VectorFields(n,variant,j);
+    auto a = fields.a, r = fields.b, d = fields.d;
+    Label* skip = nullptr;
+    if (variant == 6) {
+      skip = b.NewLabel();
+      b.SourceOffset(pc);
+      pc += 4;
+      b.BranchTrue(b.LoadContext(offsetof(Context,cr0) + (j & 3), INT8_TYPE),skip);
+    }
+    ppc::InstrData op{};
+    op.address = pc;
+    b.SourceOffset(pc);
+    pc += 4;
+    b.trace_info_.dest_count = 0;
+    auto& v = op.VX128;
+    v.VA128l = a & 31; v.VA128h = (a >> 5) & 1; v.VA128H = a >> 6;
+    v.VB128l = r & 31; v.VB128h = r >> 5;
+    v.VD128l = d & 31; v.VD128h = d >> 5;
+    if (handler(b,op)) std::abort();
+    if (skip) b.MarkLabel(skip);
+  }
+}
+
 static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant) {
-  b.fuse_integer_conditions_ = true;
-  b.optimize_integer_branches_ = true;
+  b.ConfigureWaWMath(plugin,plugin);
+  if (!b.fuse_integer_conditions() || b.optimize_integer_branches() == plugin)
+    std::abort();
   uint32_t pc=0x82004000;
   auto mark = [&] {
     b.SourceOffset(pc);
@@ -158,6 +228,7 @@ static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant) {
     add(0);
   };
   switch(group) {
+    case kVectorStress: BuildVectors(b,n,variant); break;
     case kModeStress: BuildModes(b,n,variant); break;
     case kReads: fields(false,false); break;
     case kWrites: fields(true,false); break;
@@ -201,6 +272,14 @@ struct Native {
     cvars::waw_dot_streams=speed && kernel!=kModeStress;
     cvars::waw_guest_links=speed && kernel!=kModeStress;
     cvars::waw_mode_paths=speed;
+    cvars::waw_vector_chains=speed && kernel!=kModeStress;
+    if (kernel == kVectorStress) {
+      cvars::waw_guest_links=false;
+      cvars::waw_mode_paths=false;
+      cvars::waw_numeric_streams=false;
+      cvars::waw_single_streams=false;
+      cvars::waw_dot_streams=false;
+    }
     e.feature_flags_=movbe ? xe::amd64::kX64EmitMovbe : 0;
     if (!e.Emit(&b,info)) std::abort();
     e.ready();
@@ -448,8 +527,100 @@ static int ExerciseModes(const Run& bridge) {
   return 0;
 }
 
+
+static int ExerciseVectors(const Run& bridge) {
+  std::mt19937 rng(8304213);
+  State a{},b{},oracle{};
+  unsigned changed = 0, saved = 0;
+  constexpr unsigned trials = 11, loops = 8192;
+  for (int n : {4,8,12,16}) {
+    for (int shape = 0; shape < 32; ++shape) {
+      Native base(kVectorStress,n,shape,true,false);
+      Native fast(kVectorStress,n,shape,true,true);
+      const bool different = !base.SameCode(fast);
+      int v = shape & 7;
+      if (different != (v < 5) || (different && fast.e.getSize() >= base.e.getSize())) {
+        std::fprintf(stderr,"vector selection mismatch n=%d shape=%d old=%zu new=%zu\n",
+                     n,shape,base.e.getSize(),fast.e.getSize());
+        return 1;
+      }
+      changed += different;
+      saved += unsigned(base.e.getSize() - fast.e.getSize());
+      for (unsigned branch = 0; branch < 16; ++branch) {
+        fixture(a,kScalarJoin,8,0,branch);
+        std::memcpy(&b,&a,sizeof(a));
+        std::memcpy(&oracle,&a,sizeof(a));
+        for (int j=0; j<n; ++j) {
+          if (v == 6 && ((branch >> (j & 3)) & 1)) continue;
+          const auto fields = VectorFields(n,v,j);
+          for (int lane=0; lane<4; ++lane) {
+            const float lhs = oracle.cpu.v[fields.a].f32[lane];
+            const float rhs = oracle.cpu.v[fields.b].f32[lane];
+            auto& out = oracle.cpu.v[fields.d].f32[lane];
+            if (shape < 8) out = lhs + rhs;
+            else if (shape < 16) out = lhs - rhs;
+            else if (shape < 24) out = lhs * rhs;
+            else out = (lhs * rhs) + out;
+          }
+        }
+        auto old_csr = execute(bridge,base,a,1);
+        auto new_csr = execute(bridge,fast,b,1);
+        if (!same(oracle,a) || !same(oracle,b) || old_csr != new_csr) {
+          std::fprintf(stderr,"vector reference mismatch n=%d shape=%d branch=%u\n",n,shape,branch);
+          return 1;
+        }
+      }
+      for (unsigned j = 0; j < 128; ++j) {
+        seed(a,rng,j);
+        std::memcpy(&b,&a,sizeof(a));
+        auto old_csr = execute(bridge,base,a,1+j%3);
+        auto new_csr = execute(bridge,fast,b,1+j%3);
+        if (old_csr != new_csr || std::memcmp(&a,&b,sizeof(a))) {
+          std::fprintf(stderr,"vector state mismatch n=%d shape=%d case=%u\n",n,shape,j);
+          return 1;
+        }
+      }
+      if (!different) continue;
+      std::array<double,trials> samples[2]{};
+      for (int t = -1; t < int(trials); ++t) {
+        for (unsigned k = 0; k < 2; ++k) {
+          const unsigned index = (t + 1 + k) & 1;
+          fixture(a,kScalarJoin,8,0,5);
+          // Repeated arithmetic remains finite, including dependencies
+          // on the destination register in multiple invocations.
+          for (int r = 12; r < 29; ++r)
+            for (int lane = 0; lane < 4; ++lane) a.cpu.v[r].f32[lane] = 1;
+          for (int lane = 0; lane < 4; ++lane) {
+            for (int r = 45; r < 61; ++r) a.cpu.v[r].f32[lane] = 1;
+            if (shape >= 24 && v == 2) a.cpu.v[12].f32[lane] = 0.0009765625f;
+            if (shape >= 24 && v == 3) a.cpu.v[45+n/2].f32[lane] = 0;
+          }
+          const auto& code = index ? fast : base;
+          auto start = std::chrono::steady_clock::now();
+          execute(bridge,code,a,loops);
+          auto elapsed = std::chrono::steady_clock::now()-start;
+          if (t>=0) samples[index][t] =
+              std::chrono::duration<double,std::nano>(elapsed).count()/loops;
+          if (!k) std::memcpy(&b,&a,sizeof(a));
+          else if (std::memcmp(&a,&b,sizeof(a))) std::abort();
+        }
+      }
+      for (auto& values : samples) std::sort(values.begin(),values.end());
+      std::printf("vector %d %d %d %.4f %.4f\n",shape/8,v,n,
+                  samples[0][trials/2],samples[1][trials/2]);
+    }
+  }
+  if (changed != 80 || !saved) return 1;
+  std::printf("PASS plugin vector inputs 80 shorter, 48 unchanged, 16384 states, 2048 references, %u bytes saved\n",saved);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   const Run bridge;
+  CheckPolicy();
+  plugin = argc < 2 || std::strcmp(argv[1],"full") != 0;
+  const bool measure = argc > 1 && !std::strcmp(argv[1],"bench");
+  if (argc > 1 && !std::strcmp(argv[1],"vectors")) return ExerciseVectors(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"modes")) return ExerciseModes(bridge);
   static_assert(std::is_trivially_copyable_v<State>);
   unsigned inputs=0,changed=0,pairs=0;
@@ -507,7 +678,7 @@ int main(int argc, char** argv) {
             }
             ++oracle;
           }
-          if(argc>1)time_pair(bridge,base,candidate,Kernel(group),width,variant,movbe);
+          if(measure)time_pair(bridge,base,candidate,Kernel(group),width,variant,movbe);
           for(unsigned j=0;j<64;++j) {
             seed(before,random,j);
             std::memcpy(&after,&before,sizeof(before));
@@ -532,6 +703,8 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     }
   }
+  std::printf("PASS PPC policy plugins=%u writable=%u trim_stores=%u\n",
+              unsigned(plugin),unsigned(plugin),unsigned(!plugin));
   if (scalar != 32 || singles != 96 || doubles != 64) return 1;
   std::printf("PASS memory policy 32 short groups byte-identical, 64 double and 96 single optimized\n");
   std::printf("PASS Xenia Emit %u code pairs, %u changed, %u full state comparisons\n",pairs,changed,inputs);

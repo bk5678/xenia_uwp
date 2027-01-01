@@ -50,6 +50,7 @@
 #include "xenia/cpu/thread_state.h"
 
 DECLARE_bool(no_round_to_single);
+DECLARE_bool(waw_single_streams);
 
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
@@ -221,18 +222,22 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 #if XE_X64_PROFILER_AVAILABLE == 1
   guest_math = guest_math && !cvars::instrument_call_times;
 #endif
+  // Plugin mode preserves every PPC context store. This is independent
+  // of trimming condition-register stores. A direct link still writes LR,
+  // resolves the same callee, and passes the same value at the same call.
+  // Only the private x64 outgoing stack slot can be removed.
   bool no_outgoing_readers = false;
+  const bool local_paths =
+      guest_math && !cvars::enable_host_guest_stack_synchronization;
   const uint32_t direct_links =
-      guest_math && cvars::waw_guest_links &&
-              ppc_builder->optimize_integer_branches() &&
-              !cvars::enable_host_guest_stack_synchronization
+      local_paths && cvars::waw_guest_links
           ? guest_links::Count(builder->first_block(), &no_outgoing_readers)
           : 0;
   direct_links_ = direct_links != 0;
   const bool skip_outgoing_setup = direct_links_ || no_outgoing_readers;
-  mode_paths_ = guest_math && cvars::waw_mode_paths &&
-                ppc_builder->optimize_integer_branches() &&
-                !cvars::enable_host_guest_stack_synchronization;
+  // Resolving a mode from the finalized incoming HIR edges changes no
+  // guest state. It never follows a guest call or reads mutable guest code.
+  mode_paths_ = local_paths && cvars::waw_mode_paths;
   mode_path::Targets mode_targets;
   if (mode_paths_) {
     mode_targets.Analyze(builder->first_block());
@@ -345,14 +350,34 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
                                ? backend_->LookupXMMConstantAddress32(
                                      XMMVRsqrteTableBase + 1)
                                : 0;
+  // Removing an intermediate VR store is still immutable-code-only.
   const bool join_vmx = guest_math && ppc_builder->optimize_integer_branches() &&
                         cvars::waw_vector_chains;
-  const bool numeric_streams = guest_math &&
-                               ppc_builder->optimize_integer_branches() &&
-                               cvars::waw_numeric_streams;
+  // Numeric runs are confined to one already-decoded block. They retain
+  // the source markers, individual memory operations, conversions, writes
+  // and boundary fallback. No register liveness or callee assumption.
+  const bool numeric_streams = guest_math && cvars::waw_numeric_streams;
   const bool dot_streams = guest_math && cvars::waw_dot_streams;
+  if (guest_math) {
+    const bool full = ppc_builder->optimize_integer_branches();
+    static std::atomic_flag reported[2]{};
+    if (!reported[full].test_and_set(std::memory_order_relaxed)) {
+      XELOGI("WAW_JIT local={} trim_stores={} skip_vr_store={} numeric={} "
+             "single={} links={} modes={} dots={}",
+             int(!full), int(full), int(join_vmx), int(numeric_streams),
+             int(numeric_streams && cvars::waw_single_streams),
+             int(local_paths && cvars::waw_guest_links),
+             int(local_paths && cvars::waw_mode_paths), int(dot_streams));
+    }
+  }
   uint32_t dot_reuses = 0;
   uint32_t numeric_sites = 0;
+  // With plugins keep all guest VR writes. Reuse only an unchanged
+  // scratch operand across a proven adjacent pair of operations.
+  draw_math::AdjacentInput local_input;
+  const bool reuse_local_input = local_paths && cvars::waw_vector_chains &&
+                                 !ppc_builder->optimize_integer_branches();
+  auto* const forward_input = reuse_local_input ? &local_input : nullptr;
   uint32_t joined_vmx = 0;
   uint32_t word_sites = 0, fcmp_sites = 0;
   draw_math::Vectors vectors;
@@ -509,7 +534,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
               if (mul_add && IsFeatureEnabled(kX64EmitFMA)) return false;
               ChangeMxcsrMode(MXCSRMode::Vmx);
               return true;
-            })) {
+            }, forward_input)) {
           ++arithmetic_sites;
           instr = new_tail;
           continue;
@@ -542,6 +567,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (local_input.reused) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(local_input.reused, std::memory_order_relaxed);
+    if (!n || (n >> 10) != ((n + local_input.reused) >> 10)) {
+      XELOGI("PPC: reused local VMX inputs={}", n + local_input.reused);
+    }
+  }
   if (carried_modes) {
     static std::atomic<uint32_t> total{0};
     const auto n = total.fetch_add(carried_modes, std::memory_order_relaxed);

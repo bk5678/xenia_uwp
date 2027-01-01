@@ -100,6 +100,7 @@ class PPCHIRBuilder : public hir::HIRBuilder {
 
   // Reset each Emit:
   bool with_debug_info_;
+  void ConfigureWaWMath(bool plugins, bool writable);
   bool optimize_integer_branches_ = false;
   bool fuse_integer_conditions_ = false;
   GuestFunction* function_;

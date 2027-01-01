@@ -67,3 +67,5 @@ done
 "${CXX:-clang++}" "${flags[@]}" -fno-access-control "$here/jit.cc" "$here/jit_stubs.cc" \
     "${objects[@]}" "$hir"/*.o "${link[@]}" -o "$out/jit" >"$out/link.log" 2>&1
 "$out/jit" | tee "$out/report.txt"
+"$out/jit" full >"$out/full.txt"
+grep -F "PASS PPC policy plugins=0 writable=0 trim_stores=1" "$out/full.txt"
