@@ -46,8 +46,8 @@ class D3D12SharedMemory : public SharedMemory {
   void CompletedSubmissionUpdated();
   void BeginSubmission();
 
-  void BeginUploadComparison(uint64_t session, bool enabled) {
-    EnableUploadLockReuse(enabled);
+  void BeginUploadComparison(uint64_t session, bool enabled, bool reuse) {
+    EnableUploadLockReuse(reuse);
     upload_copy_.Begin(session, enabled);
   }
   UploadCopy::Stats ConsumeUploadComparison(uint32_t& mask, uint32_t& locks) {
@@ -106,9 +106,11 @@ class D3D12SharedMemory : public SharedMemory {
  private:
   bool UploadWithLock(const std::pair<uint32_t, uint32_t>* ranges,
                       uint32_t count,
-                      const global_unique_lock_type& held) override;
+                      const global_unique_lock_type& held,
+                      UploadAccess access) override;
   bool UploadRangesImpl(const std::pair<uint32_t, uint32_t>* ranges,
-                        uint32_t count, const global_unique_lock_type* held);
+                        uint32_t count, const global_unique_lock_type* held,
+                        UploadAccess access);
   UploadCopy upload_copy_;
   uint32_t reused_locks_ = 0;
   D3D12CommandProcessor& command_processor_;

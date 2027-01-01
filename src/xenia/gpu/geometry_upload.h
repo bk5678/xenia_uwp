@@ -184,7 +184,10 @@ class GeometryUpload {
     const uint32_t before = std::countl_one(mask << (63 - (a & 63)));
     const uint32_t after = std::countr_one(mask >> (b & 63));
     const uint32_t min_width = split ? 2u : (h.cooldown ? 3u : 4u);
-    if (before + after - 1 < min_width) return request;
+    // before and after both include one endpoint. Count the interior of
+    // a multi-page request as well. An exact hit adds no predicted pages.
+    if (before + after == 2 || (b - a) + before + after - 1 < min_width)
+      return request;
     return {a + 1 - before, b + after - 1};
   }
 

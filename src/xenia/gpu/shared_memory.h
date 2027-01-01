@@ -82,6 +82,7 @@ class SharedMemory {
                     bool lock_through_upload = false, bool geometry = false);
   void EnablePageCheck(bool enable) { single_word_page_check_ = enable; }
   bool stream_uploads() const { return stream_uploads_; }
+  bool UploadLockReuseEnabled() const { return reuse_upload_lock_; }
   void EnableUploadLockReuse(bool enabled) { reuse_upload_lock_ = enabled; }
   void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
@@ -127,6 +128,8 @@ class SharedMemory {
     uint64_t geometry_groups = 0;
     uint64_t geometry_extra = 0;
     uint64_t geometry_refused = 0;
+    uint64_t resumed_uploads = 0, resumed_ranges = 0;
+    uint64_t resumed_groups = 0, resumed_extra = 0, joined_ranges = 0;
     uint64_t locked_scans = 0;
     GeometryFootprint::Counts footprints;
   };
@@ -209,10 +212,12 @@ class SharedMemory {
 
   // No change in lock scope. Only lend a lock the caller would otherwise
   // hold through this entire upload. The default backend keeps its path.
+  enum class UploadAccess { kCheckEndpoints, kAllPagesChecked };
   virtual bool UploadWithLock(
       const std::pair<uint32_t, uint32_t>* ranges, uint32_t count,
-      const global_unique_lock_type& held) {
+      const global_unique_lock_type& held, UploadAccess access) {
     (void)held;
+    (void)access;
     return UploadRanges(ranges, count);
   }
 

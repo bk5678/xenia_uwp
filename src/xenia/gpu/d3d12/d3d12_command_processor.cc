@@ -32,6 +32,7 @@
 #include "xenia/gpu/d3d12/d3d12_shader.h"
 #include "xenia/gpu/d3d12/draw_constant_copy.h"
 #include "xenia/gpu/d3d12/draw_fetch_plan.h"
+#include "xenia/gpu/geometry_batch.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/packet_disassembler.h"
@@ -129,6 +130,9 @@ DEFINE_uint32(waw_ordered_replay, 0,
               "1: overlap completed command prefixes, 2: alternate in "
               "120-swap measurement windows with waw_frame_report.", "GPU");
 DECLARE_bool(shared_memory_range_cache);
+DEFINE_bool(waw_draw_path_timing, true,
+            "WaW only. Sparsely time normal draw dispatch with waw_frame_report.",
+            "GPU");
 DEFINE_uint32(waw_draw_sample_interval, 0,
               "Diagnostic draw wall-time sampling interval. 0 disables; "
               "values below 257 are clamped to 257. Requires waw_frame_report.",
@@ -2436,6 +2440,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (session != waw_session_ || report != waw_reporting_) {
     waw_session_ = session;
     waw_window_ = {};
+    waw_draw_paths_ = {};
     waw_edges_ = {};
     waw_work_.Reset();
     frame_activity::Take();
@@ -2742,6 +2747,33 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "skipped_restores={}",
              deadline.interval, indirect.tail_groups, indirect.tail_draws,
              indirect.tail_saved, indirect.skipped_restores);
+      const auto paths = waw_draw_paths_.Consume();
+      XELOGI("WAW_PATH end={} "
+             "run={},{},{},{} resume={},{},{},{} resident={},{},{},{} "
+             "general={},{},{},{} upload={},{},{},{} "
+             "audit={},{},{},{} failed={},{},{},{}",
+             deadline.interval,
+             paths[DrawPathTimer::kRun].n, paths[DrawPathTimer::kRun].ns,
+             paths[DrawPathTimer::kRun].peak, paths[DrawPathTimer::kRun].pages,
+             paths[DrawPathTimer::kResume].n, paths[DrawPathTimer::kResume].ns,
+             paths[DrawPathTimer::kResume].peak, paths[DrawPathTimer::kResume].pages,
+             paths[DrawPathTimer::kResident].n, paths[DrawPathTimer::kResident].ns,
+             paths[DrawPathTimer::kResident].peak, paths[DrawPathTimer::kResident].pages,
+             paths[DrawPathTimer::kGeneral].n, paths[DrawPathTimer::kGeneral].ns,
+             paths[DrawPathTimer::kGeneral].peak, paths[DrawPathTimer::kGeneral].pages,
+             paths[DrawPathTimer::kUpload].n, paths[DrawPathTimer::kUpload].ns,
+             paths[DrawPathTimer::kUpload].peak, paths[DrawPathTimer::kUpload].pages,
+             paths[DrawPathTimer::kAudit].n, paths[DrawPathTimer::kAudit].ns,
+             paths[DrawPathTimer::kAudit].peak, paths[DrawPathTimer::kAudit].pages,
+             paths[DrawPathTimer::kFailed].n, paths[DrawPathTimer::kFailed].ns,
+             paths[DrawPathTimer::kFailed].peak, paths[DrawPathTimer::kFailed].pages);
+      XELOGI("WAW_TRANSFER end={} resume_enabled={} lock_reuse={} "
+             "fills={} ranges={} groups={} extra={} joined={}",
+             deadline.interval, uint32_t(resume_geometry_),
+             uint32_t(shared_memory_->UploadLockReuseEnabled()),
+             range_stats.resumed_uploads, range_stats.resumed_ranges,
+             range_stats.resumed_groups, range_stats.resumed_extra,
+             range_stats.joined_ranges);
       XELOGI("WAW_CONTEXT end={} enabled={} inherited={} checked={} disabled={} "
              "mmio={} untouched_writes={} avoided_fetches={} "
              "retained={} trimmed_words={} control_repeats={} "
@@ -3500,8 +3532,38 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   return IssueTrackedDraw(primitive_type, nullptr);
 }
 
-bool D3D12CommandProcessor::IssueTrackedDraw(
+XE_FORCEINLINE bool D3D12CommandProcessor::IssueTrackedDraw(
     xenos::PrimitiveType primitive_type, DrawContext* path) {
+  if (waw_reporting_) {
+    ++waw_window_.draws;
+    const uint32_t interval = cvars::waw_draw_sample_interval;
+    if (interval && (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1) {
+      // Explicit phase diagnostics only mark draws that enter the general
+      // path naturally. Do not charge their extra clock reads to normal work.
+      return IssueDrawCore(primitive_type, path, true);
+    }
+    if (cvars::waw_draw_path_timing && waw_draw_paths_.Due()) {
+      return TimeTrackedDraw(primitive_type, path);
+    }
+  }
+  return IssueDrawCore(primitive_type, path, false);
+}
+
+XE_NOINLINE bool D3D12CommandProcessor::TimeTrackedDraw(
+    xenos::PrimitiveType primitive_type, DrawContext* path) {
+  auto snapshot = [this]() {
+    const auto& stats = shared_memory_->PeekRangeRequestStats();
+    return DrawPathTimer::Snapshot{run_hits_, geometry_resumed_,
+                                  resident_packets_, run_checks_,
+                                  stats.uploads, stats.uploaded_pages};
+  };
+  return waw_draw_paths_.Measure(snapshot, [&]() {
+    return IssueDrawCore(primitive_type, path, false);
+  });
+}
+
+bool D3D12CommandProcessor::IssueDrawCore(
+    xenos::PrimitiveType primitive_type, DrawContext* path, bool sample_draw) {
   const bool adjacent = path && path->Take();
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
@@ -3511,20 +3573,12 @@ bool D3D12CommandProcessor::IssueTrackedDraw(
   // Commit a replacement only on successful completion of a regular draw.
   const uint32_t previous_fixed = fixed_state_change_;
   const bool previous_triangle = std::exchange(triangle_state_valid_, false);
-  bool sample_draw = false;
-  if (waw_reporting_) {
-    ++waw_window_.draws;
-    const uint32_t interval = cvars::waw_draw_sample_interval;
-    if (interval) {
-      sample_draw = (++waw_draw_sample_serial_ % std::max(interval, 257u)) == 1;
-    }
-  }
   const RegisterFile& regs = *register_file_;
 
   bool audit_run = false;
   if (previous_triangle && triangle_runs_ && !triangle_failed_ &&
       !triangle_runs_failed_ && !pipeline_reuse_failed_ &&
-      primitive_type == xenos::PrimitiveType::kTriangleList && !sample_draw &&
+      primitive_type == xenos::PrimitiveType::kTriangleList &&
       !cvars::recent_draw_log_count && run_budget_.Probe()) {
     DirectTriangleIndex index;
     auto* vs = static_cast<D3D12Shader*>(active_vertex_shader());
@@ -3574,7 +3628,8 @@ bool D3D12CommandProcessor::IssueTrackedDraw(
           if (!ready()) {
             ++geometry_misses_;
             auto filled = SharedMemory::GeometryFill::kRefused;
-            if (resume_geometry_ && shared_memory_->ReadyForReading() &&
+            if (resume_geometry_ && shared_memory_->UploadLockReuseEnabled() &&
+                shared_memory_->ReadyForReading() &&
                 barriers_.empty() && !pix_capturing_ &&
                 trace_state_ == TraceState::kDisabled &&
                 !trace_writer_.is_open()) {
@@ -3613,8 +3668,8 @@ bool D3D12CommandProcessor::IssueTrackedDraw(
 }
 
 // The general path contains the large primitive, viewport and export
-// scratch arrays. Only enter it for a miss, a diagnostic sample or an
-// audit. Never consume the previous snapshot a second time on fallback.
+// scratch arrays. Only enter it for a miss or an audit. Never consume
+// the previous snapshot a second time on fallback.
 bool D3D12CommandProcessor::IssueGeneralDraw(
     xenos::PrimitiveType primitive_type, uint32_t previous_fixed,
     bool previous_triangle, bool audit_run, bool sample_draw) {
@@ -5115,24 +5170,24 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     frame_open_ = true;
-    shared_memory_->BeginUploadComparison(
-        graphics_system_->title_session(),
-        cvars::waw_upload_comparison && cvars::waw_stream_uploads == 1 &&
-            static_cast<uint32_t>(graphics_system_->title_session()) ==
-                0x4156081C &&
-            stream_draws_ && trace_state_ == TraceState::kDisabled &&
-            !trace_writer_.is_open() && !cvars::gpu_allow_invalid_upload_range);
-    shared_memory_->BeginStreamUploadFrame(
+    const bool streaming =
         static_cast<uint32_t>(graphics_system_->title_session()) == 0x4156081C &&
-        stream_draws_ &&
-        (cvars::waw_stream_uploads == 1 ||
-         (cvars::waw_stream_uploads == 2 && waw_reporting_ &&
-          replay_compare_enabled_)),
-        trace_state_ == TraceState::kDisabled && !trace_writer_.is_open() &&
-            !cvars::gpu_allow_invalid_upload_range &&
-            (cvars::waw_geometry_uploads == 1 ||
-             (cvars::waw_geometry_uploads == 2 && waw_reporting_ &&
-              replay_compare_enabled_)),
+        stream_draws_ && (cvars::waw_stream_uploads == 1 ||
+            (cvars::waw_stream_uploads == 2 && waw_reporting_ &&
+             replay_compare_enabled_));
+    const bool safe = trace_state_ == TraceState::kDisabled &&
+                      !trace_writer_.is_open() && !pix_capturing_ &&
+                      !cvars::gpu_allow_invalid_upload_range;
+    const auto policy = GeometryPolicy::Resolve(
+        streaming, safe, resume_geometry_,
+        cvars::waw_upload_comparison && cvars::waw_stream_uploads == 1);
+    shared_memory_->BeginUploadComparison(
+        graphics_system_->title_session(), policy.compare, policy.reuse);
+    shared_memory_->BeginStreamUploadFrame(
+        streaming,
+        safe && (cvars::waw_geometry_uploads == 1 ||
+                 (cvars::waw_geometry_uploads == 2 && waw_reporting_ &&
+                  replay_compare_enabled_)),
         cvars::waw_geometry_footprints && !pix_capturing_);
 
     // Swap all readback buffers for delayed sync (one frame behind)

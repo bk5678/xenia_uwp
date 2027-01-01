@@ -8,7 +8,7 @@
  */
 
 #include "xenia/gpu/shared_memory.h"
-#include "xenia/gpu/geometry_gaps.h"
+#include "xenia/gpu/geometry_batch.h"
 #include "xenia/gpu/shared_page_validity.h"
 
 #include "xenia/base/assert.h"
@@ -493,15 +493,20 @@ SharedMemory::GeometryFill SharedMemory::FillGeometryGaps(
   if (!gaps.Plan(offsets, sizes, count, allocated, valid, readable)) {
     return GeometryFill::kRefused;
   }
-  // All original pages are resident. Only copy missing CPU pages. A large
-  // predicted group can still use the existing guarded prefetch path.
-  if (gaps.count == 1 && geometry_upload_.enabled()) {
-    const auto [first, length] = gaps.spans[0];
-    const GeometryUpload::Span span{first, first + length - 1};
-    const uint32_t b = first >> 6;
-    if (geometry_upload_.Plan(span, valid(b),
-                              system_page_flags_valid_and_gpu_written_[b]) !=
-        span) return GeometryFill::kRefused;
+  // A batch probe can stop at the first hole. Now all inputs are
+  // validated. Record the remaining *real* demand before planning extras.
+  GeometryBatch batch;
+  if (gaps.count && geometry_upload_.enabled()) {
+    for (uint32_t i = 0; i < count; ++i) {
+      geometry_upload_.ObserveChecked(offsets[i] >> 10,
+                                      (offsets[i] + sizes[i] - 1) >> 10);
+    }
+    batch.Expand(
+        gaps, geometry_upload_, valid,
+        [&](uint32_t b) { return system_page_flags_valid_and_gpu_written_[b]; },
+        [&](uint32_t first, uint32_t last) {
+          return allocated(first, last) && readable(first, last);
+        });
   }
   ++range_request_stats_.locked_scans;
   range_request_stats_.requests += count;
@@ -510,9 +515,19 @@ SharedMemory::GeometryFill SharedMemory::FillGeometryGaps(
     range_request_stats_.uploaded_pages += gaps.pages;
     // Use the same protection, trace, staging and command ordering as
     // RequestRange. Never retry as a second draw after an upload error.
-    if (!UploadWithLock(gaps.spans, gaps.count, guard)) {
+    if (!UploadWithLock(gaps.spans, gaps.count, guard,
+                        UploadAccess::kAllPagesChecked)) {
       return GeometryFill::kFailed;
     }
+    batch.Commit(geometry_upload_);
+    ++range_request_stats_.resumed_uploads;
+    range_request_stats_.resumed_ranges += gaps.count;
+    range_request_stats_.resumed_groups += batch.groups;
+    range_request_stats_.resumed_extra += batch.extra;
+    range_request_stats_.joined_ranges += batch.joined;
+    range_request_stats_.geometry_groups += batch.groups;
+    range_request_stats_.geometry_extra += batch.extra;
+    range_request_stats_.geometry_refused += batch.refused;
   }
   return GeometryFill::kReady;
 }
@@ -598,6 +613,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
     return true;
   }
 
+  auto checked = UploadAccess::kCheckEndpoints;
   if (geometry && geometry_upload_.enabled() && current_upload_range == 1) {
     auto& [first, count] = uploads[0];
     const uint32_t block = first >> 6;
@@ -609,8 +625,8 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
       // Check EVERY physical page, not just the endpoints. Preserve the
       // global lock through arming all aliases and copying. A later write
       // invalidates these pages exactly as it would an ordinary upload.
-      const auto access = memory().GetPhysicalHeap()->QueryRangeAccess(
-          span.first << 12, ((span.last + 1) << 12) - 1);
+      const auto access = memory().GetPhysicalHeap()->QueryRangeAccessLocked(
+          global_lock, span.first << 12, ((span.last + 1) << 12) - 1);
       if (access == xe::memory::PageAccess::kReadWrite ||
           access == xe::memory::PageAccess::kReadOnly) {
         const uint32_t length_in_pages = span.last + 1 - span.first;
@@ -618,6 +634,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
         range_request_stats_.geometry_extra += length_in_pages - count;
         first = span.first;
         count = length_in_pages;
+        checked = UploadAccess::kAllPagesChecked;
         geometry_upload_.Commit(requested, span);
         lock_through_upload = true;
       } else {
@@ -632,7 +649,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
   }
   if (reuse_upload_lock_ && geometry && lock_through_upload &&
       global_lock.owns_lock()) {
-    return UploadWithLock(uploads, current_upload_range, global_lock);
+    return UploadWithLock(uploads, current_upload_range, global_lock, checked);
   }
   return UploadRanges(uploads, current_upload_range);
 }

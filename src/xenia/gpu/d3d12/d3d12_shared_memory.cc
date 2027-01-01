@@ -319,18 +319,20 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(
 bool D3D12SharedMemory::UploadRanges(
     const std::pair<uint32_t, uint32_t>* upload_page_ranges,
     uint32_t num_upload_page_ranges) {
-  return UploadRangesImpl(upload_page_ranges, num_upload_page_ranges, nullptr);
+  return UploadRangesImpl(upload_page_ranges, num_upload_page_ranges, nullptr,
+                          UploadAccess::kCheckEndpoints);
 }
 
 bool D3D12SharedMemory::UploadWithLock(
     const std::pair<uint32_t, uint32_t>* ranges, uint32_t count,
-    const global_unique_lock_type& held) {
-  return UploadRangesImpl(ranges, count, &held);
+    const global_unique_lock_type& held, UploadAccess access) {
+  return UploadRangesImpl(ranges, count, &held, access);
 }
 
 bool D3D12SharedMemory::UploadRangesImpl(
     const std::pair<uint32_t, uint32_t>* upload_page_ranges,
-    uint32_t num_upload_page_ranges, const global_unique_lock_type* held) {
+    uint32_t num_upload_page_ranges, const global_unique_lock_type* held,
+    UploadAccess checked) {
   if (!num_upload_page_ranges) {
     return true;
   }
@@ -344,7 +346,11 @@ bool D3D12SharedMemory::UploadRangesImpl(
     trace_writer_.WriteMemoryRead(upload_range_start << page_size_log2(),
                                   upload_range_length << page_size_log2());
 
-    if (upload_range_length > 0 && !cvars::gpu_allow_invalid_upload_range) {
+    // Only the full-range check under this same physical lock may
+    // replace endpoint queries. The ordinary path keeps its own checks.
+    if (upload_range_length > 0 && !cvars::gpu_allow_invalid_upload_range &&
+        (!held || !held->owns_lock() ||
+         checked != UploadAccess::kAllPagesChecked)) {
       // Check both start and end of the range for unmapped memory.
       const uint32_t range_start_addr = upload_range_start << page_size_log2();
       const uint32_t upload_range_last_page =

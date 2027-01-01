@@ -103,6 +103,10 @@ jobs:
           geometry_upload_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\geometry_gaps_test.cc /Fe:geometry_gaps_test.exe || exit /b 1
           geometry_gaps_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\geometry_batch_test.cc /Fe:geometry_batch_test.exe || exit /b 1
+          geometry_batch_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\draw_path_timer_test.cc /Fe:draw_path_timer_test.exe || exit /b 1
+          draw_path_timer_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\geometry_footprint_test.cc /Fe:geometry_footprint_test.exe || exit /b 1
           geometry_footprint_test.exe bench || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\bound_triangle_test.cc /Fe:bound_triangle_test.exe || exit /b 1

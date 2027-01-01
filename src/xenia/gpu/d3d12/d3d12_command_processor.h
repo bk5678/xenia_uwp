@@ -46,6 +46,7 @@
 #include "xenia/gpu/xenos.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/gpu/d3d12/guest_swap_window.h"
+#include "xenia/gpu/d3d12/draw_path_timer.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/ui/d3d12/d3d12_descriptor_heap_pool.h"
 #include "xenia/ui/d3d12/d3d12_gpu_completion_timeline.h"
@@ -251,7 +252,12 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool WriteRegisterRun(uint32_t packet);
   using DrawContext = StreamContext<DrawPipelineInputs, TriangleRasterInputs>;
   bool ExecuteDrawStream();
-  bool IssueTrackedDraw(xenos::PrimitiveType primitive_type, DrawContext* path);
+  XE_FORCEINLINE bool IssueTrackedDraw(xenos::PrimitiveType primitive_type,
+                                       DrawContext* path);
+  XE_NOINLINE bool TimeTrackedDraw(xenos::PrimitiveType primitive_type,
+                                   DrawContext* path);
+  bool IssueDrawCore(xenos::PrimitiveType primitive_type, DrawContext* path,
+                     bool sample_phases);
   void InvalidateFetchWords(uint32_t first, uint32_t length);
   bool stream_context_ = false;
   bool stream_context_failed_ = false;
@@ -617,6 +623,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   // submissions. Values updated in the beginning of a frame.
   uint64_t waw_session_ = 0;
   GuestSwapWindow waw_window_;
+  DrawPathTimer waw_draw_paths_;
   frame_activity::Work<GuestSwapWindow::kIntervals> waw_work_;
   EdgeWindow<GuestSwapWindow::kIntervals> waw_edges_;
   display::Cadence waw_cadence_;
