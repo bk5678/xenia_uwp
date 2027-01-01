@@ -127,7 +127,7 @@ struct alignas(16) State {
   uint32_t lhs[4], rhs[4];
   uint32_t output[kBlocks][4];
 };
-enum class Style { Baseline, Byte, Carry };
+enum class Style { Baseline, Byte, Carry, Inline };
 struct Code : Xbyak::CodeGenerator {
   using Fn = void (*)(State*, uint32_t);
   unsigned bytes = 0;
@@ -148,16 +148,30 @@ struct Code : Xbyak::CodeGenerator {
     L(again);
     auto vmx = [&](unsigned i) { return (pattern >> i) & 1; };
     auto known = [&](unsigned i) {
-      return i && ((edges >> i) & 1) && style == Style::Carry;
+      return i && ((edges >> i) & 1) && style >= Style::Carry;
     };
-    auto reload = [&](unsigned i) {
+    auto inlined = [&](unsigned i) {
+      return style == Style::Inline && !known(i) && i && vmx(i) != vmx(i - 1);
+    };
+    auto load = [&](unsigned i) {
       vldmxcsr(dword[r10 + (vmx(i) ? offsetof(State, vmx) : offsetof(State, fpu))]);
-      if (vmx(i)) bts(flags, 0);
+    };
+    auto update = [&](unsigned i) {
+      if (style == Style::Inline) {
+        if (vmx(i)) mode::Set<false>(*this, flags);
+        else mode::Set<true>(*this, flags);
+      } else if (vmx(i)) bts(flags, 0);
       else btr(flags, 0);
     };
     for (unsigned i = 0; i < kBlocks; ++i) {
       if (known(i)) {
-        if (vmx(i) != vmx(i - 1)) reload(i);
+        if (vmx(i) != vmx(i - 1)) {
+          load(i);
+          update(i);
+        }
+      } else if (inlined(i)) {
+        if (vmx(i)) mode::LikelyChange<false>(*this, flags, [&] {load(i);});
+        else mode::LikelyChange<true>(*this, flags, [&] {load(i);});
       } else {
         if (style == Style::Baseline) {
           bt(flags, 0);
@@ -181,11 +195,10 @@ struct Code : Xbyak::CodeGenerator {
     ret();
     bytes = unsigned(getSize());
     for (unsigned i = 0; i < kBlocks; ++i) {
-      if (known(i)) continue;
+      if (known(i) || inlined(i)) continue;
       L(slow[i]);
-      if (vmx(i)) bts(flags, 0);
-      else btr(flags, 0);
-      vldmxcsr(dword[r10 + (vmx(i) ? offsetof(State, vmx) : offsetof(State, fpu))]);
+      update(i);
+      load(i);
       jmp(resume[i], T_NEAR);
     }
     ready();
@@ -233,9 +246,16 @@ struct BranchCode : Xbyak::CodeGenerator {
     for (unsigned i = 0; i < kBlocks; ++i) {
       L(labels[i]);
       bool vmx = ((pattern >> i) & 1) != 0;
+      const unsigned previous = known;
       if (optimize && targets.Agrees(graph.blocks + i, known)) ++kept;
       else known = 0;
-      if (known != 1u + vmx) {
+      if (optimize && !known && previous && previous != 1u + vmx) {
+        auto load = [&] {
+          vldmxcsr(dword[r10 + (vmx ? offsetof(State, vmx) : offsetof(State, fpu))]);
+        };
+        if (vmx) mode::LikelyChange<false>(*this, flags, load);
+        else mode::LikelyChange<true>(*this, flags, load);
+      } else if (known != 1u + vmx) {
         Xbyak::Label reload, done;
         if (!known) {
           if (optimize) {
@@ -249,7 +269,10 @@ struct BranchCode : Xbyak::CodeGenerator {
           jmp(done);
           L(reload);
         }
-        if (vmx) bts(flags, 0);
+        if (optimize) {
+          if (vmx) mode::Set<false>(*this, flags);
+          else mode::Set<true>(*this, flags);
+        } else if (vmx) bts(flags, 0);
         else btr(flags, 0);
         vldmxcsr(dword[r10 + (vmx ? offsetof(State, vmx) : offsetof(State, fpu))]);
         L(done);
@@ -321,13 +344,14 @@ void Correctness() {
     // Only inherit through matching joins. Include mode changes before
     // the first operation of the new block.
     uint32_t mask = graph.mask(1);
-    Code baseline, bytes, carry;
+    Code baseline, bytes, carry, inlined;
     auto a = baseline.Build(pattern, mask, Style::Baseline);
     auto b = bytes.Build(pattern, mask, Style::Byte);
     auto c = carry.Build(pattern, mask, Style::Carry);
+    auto d = inlined.Build(pattern, mask, Style::Inline);
     for (unsigned j = 0; j < 128; ++j) {
       State one = Make((random() & ~1u) | (j & 1), j >> 1);
-      State two = one, three = one;
+      State two = one, three = one, four = one;
       unsigned before = (j & 1) ? one.vmx : one.fpu;
       before |= (j >> 5) & 3;
       uint32_t count = 1 + random() % 3;
@@ -337,10 +361,13 @@ void Correctness() {
       b(&two, count);
       _mm_setcsr(before);
       c(&three, count);
+      _mm_setcsr(before);
+      d(&four, count);
       _mm_setcsr(original);
       assert((one.flags & 1) == (pattern >> 31));
       assert(!std::memcmp(&one, &two, sizeof(State)));
       assert(!std::memcmp(&one, &three, sizeof(State)));
+      assert(!std::memcmp(&one, &four, sizeof(State)));
     }
   }
 }
@@ -349,16 +376,16 @@ void Measure(uint32_t pattern, uint32_t edges, const char* label) {
   constexpr unsigned loops = 16384;
   constexpr int rounds = 11;
   unsigned original = _mm_getcsr();
-  Code code[3];
-  Code::Fn fn[3];
-  double samples[3][rounds];
-  for (int i = 0; i < 3; ++i) {
+  Code code[4];
+  Code::Fn fn[4];
+  double samples[4][rounds];
+  for (int i = 0; i < 4; ++i) {
     fn[i] = code[i].Build(pattern, edges, Style(i), true);
   }
   State s = Make(0x7F02, 3);
   for (int n = -1; n < rounds; ++n) {
-    for (int k = 0; k < 3; ++k) {
-      unsigned i = (n + 1 + k) % 3;
+    for (int k = 0; k < 4; ++k) {
+      unsigned i = (n + 1 + k) % 4;
       s.flags = 0x7F02;
       _mm_setcsr(s.fpu);
       auto start = std::chrono::steady_clock::now();
@@ -371,9 +398,10 @@ void Measure(uint32_t pattern, uint32_t edges, const char* label) {
     }
   }
   for (auto& sample : samples) std::sort(sample, sample + rounds);
-  std::printf("FP modes %s body %u/%u/%u ns %.3f/%.3f/%.3f\n", label,
-              code[0].bytes, code[1].bytes, code[2].bytes,
-              samples[0][rounds/2], samples[1][rounds/2], samples[2][rounds/2]);
+  std::printf("FP modes %s body %u/%u/%u/%u ns %.3f/%.3f/%.3f/%.3f\n", label,
+              code[0].bytes, code[1].bytes, code[2].bytes, code[3].bytes,
+              samples[0][rounds/2], samples[1][rounds/2], samples[2][rounds/2],
+              samples[3][rounds/2]);
 }
 int main(int argc, char**) {
   ControlFlow();

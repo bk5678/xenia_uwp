@@ -327,7 +327,10 @@ class X64Emitter : public Xbyak::CodeGenerator {
   void RecordPartialVector() { ++partial_vector_sites_; }
   bool fast_mode_checks() const { return fast_mode_checks_; }
   bool mode_paths() const { return mode_paths_; }
-  void ForgetMxcsrMode() { mxcsr_mode_ = MXCSRMode::Unknown; }
+  void ForgetMxcsrMode() {
+    mxcsr_mode_ = MXCSRMode::Unknown;
+    previous_linear_mode_ = MXCSRMode::Unknown;
+  }
   /*
         returns true if had to load mxcsr. DOT_PRODUCT can use this to skip
      clearing the overflow flag, as it will never be set in the vmx fpscr
@@ -440,6 +443,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
       label_cache_;  // for creating labels that need to be referenced much
                      // later by tail emitters
   MXCSRMode mxcsr_mode_ = MXCSRMode::Unknown;
+  MXCSRMode previous_linear_mode_ = MXCSRMode::Unknown;
   const hir::Value* address_sum_ = nullptr;
   bool fast_mode_checks_ = false;
   bool mode_paths_ = false;

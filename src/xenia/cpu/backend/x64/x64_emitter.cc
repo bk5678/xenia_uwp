@@ -367,7 +367,9 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     if (mode_paths_ && mode_targets.Agrees(block, unsigned(mxcsr_mode_))) {
       ++carried_modes;
     } else {
-      ForgetMxcsrMode();
+      previous_linear_mode_ = mode_paths_ && block->prev
+                                  ? mxcsr_mode_ : MXCSRMode::Unknown;
+      mxcsr_mode_ = MXCSRMode::Unknown;
     }
 
     // Mark block labels.
@@ -1960,11 +1962,18 @@ Xbyak::Label& X64Emitter::NewCachedLabel() {
 }
 
 template <bool switching_to_fpu>
-static void ChangeMxcsrModeDynamicHelper(X64Emitter& e) {
+static void ChangeMxcsrModeDynamicHelper(X64Emitter& e, bool likely_change) {
   auto flags = e.GetBackendFlagsPtr();
   const bool defer_write = e.fast_mode_checks();
   static_assert(kX64BackendMXCSRModeBit == 0);
   const bool byte_guard = defer_write && e.mode_paths();
+  if (byte_guard && likely_change) {
+    mode_path::LikelyChange<switching_to_fpu>(e, flags, [&] {
+      if constexpr (switching_to_fpu) e.LoadFpuMxcsrDirect();
+      else e.LoadVmxMxcsrDirect();
+    });
+    return;
+  }
   if (defer_write && !byte_guard) {
     // BT produces the same carry as BTR/BTS without rewriting the
     // thread's flags on every block that is already in the right mode.
@@ -1981,7 +1990,9 @@ static void ChangeMxcsrModeDynamicHelper(X64Emitter& e) {
                                              Xbyak::Label& thislabel) {
         e.L(thislabel);
         if (defer_write) {
-          if (switching_to_fpu) {
+          if (e.mode_paths()) {
+            mode_path::Set<switching_to_fpu>(e, e.GetBackendFlagsPtr());
+          } else if (switching_to_fpu) {
             e.btr(e.GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
           } else {
             e.bts(e.GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
@@ -2017,13 +2028,15 @@ bool X64Emitter::ChangeMxcsrMode(MXCSRMode new_mode, bool already_set) {
   assert_true(new_mode != MXCSRMode::Unknown);
 
   if (mxcsr_mode_ == MXCSRMode::Unknown) {
-    // check the mode dynamically
+    const bool likely_change = previous_linear_mode_ != MXCSRMode::Unknown &&
+                               previous_linear_mode_ != new_mode;
+    previous_linear_mode_ = MXCSRMode::Unknown;
     mxcsr_mode_ = new_mode;
     if (!already_set) {
       if (new_mode == MXCSRMode::Fpu) {
-        ChangeMxcsrModeDynamicHelper<true>(*this);
+        ChangeMxcsrModeDynamicHelper<true>(*this, likely_change);
       } else if (new_mode == MXCSRMode::Vmx) {
-        ChangeMxcsrModeDynamicHelper<false>(*this);
+        ChangeMxcsrModeDynamicHelper<false>(*this, likely_change);
       } else {
         assert_unhandled_case(new_mode);
       }
@@ -2042,11 +2055,13 @@ bool X64Emitter::ChangeMxcsrMode(MXCSRMode new_mode, bool already_set) {
     if (!already_set) {
       if (new_mode == MXCSRMode::Fpu) {
         LoadFpuMxcsrDirect();
-        btr(GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
+        if (mode_paths_) mode_path::Set<true>(*this, GetBackendFlagsPtr());
+        else btr(GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
         return true;
       } else if (new_mode == MXCSRMode::Vmx) {
         LoadVmxMxcsrDirect();
-        bts(GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
+        if (mode_paths_) mode_path::Set<false>(*this, GetBackendFlagsPtr());
+        else bts(GetBackendFlagsPtr(), kX64BackendMXCSRModeBit);
         return true;
       } else {
         assert_unhandled_case(new_mode);

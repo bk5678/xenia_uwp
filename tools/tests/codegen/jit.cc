@@ -50,8 +50,52 @@ struct Run : Xbyak::CodeGenerator {
   }
 };
 
-enum Kernel { kReads, kWrites, kXYZ, kXYZW, kScalarJoin, kMixed, kMixedBranch, kSingle, kLoad32, kStore32 };
+enum Kernel { kReads, kWrites, kXYZ, kXYZW, kScalarJoin, kMixed, kMixedBranch, kSingle, kLoad32, kStore32, kModeStress };
 const char* names[] = {"lfd","stfd","dot3","dot4","join","mixed","mixed-join","single","lfs","stfs"};
+// Mode stress is separate from the paired numeric and dot tests. Isolate
+// only the mode switch. Always execute the main operation, and branch over
+// an optional second operation. Opposite-mode edges defeat propagation.
+static constexpr uint32_t patterns[] = {
+  0, ~0u, 0x00FF00FF, 0x0F0F0F0F, 0x55555555, 0xFF18FB07,
+  0x33333333, 0x03E7C1FE
+};
+static unsigned laneForOp(int step) { return 1 + (step % 8); }
+static bool conditionalMode(unsigned pattern, int step, int variant) {
+  const bool a = ((pattern >> step) & 1) != 0;
+  const bool b = ((pattern >> ((step + 1) & 31)) & 1) != 0;
+  return variant == 0 ? a : variant == 1 ? b :
+         variant == 2 ? !a : (step % 4 == 3 ? !a : a);
+}
+static void BuildModes(ppc::PPCHIRBuilder& b, int index, int variant) {
+  const uint32_t pattern = patterns[index];
+  uint32_t pc = 0x82084000;
+  auto add = [&](int step, bool vmx) {
+    b.SourceOffset(pc);
+    pc += 4;
+    b.trace_info_.dest_count = 0;
+    if (vmx) {
+      const unsigned reg = 40 + laneForOp(step);
+      b.StoreVR(reg, b.VectorAdd(b.LoadVR(reg), b.LoadVR(12), FLOAT32_TYPE));
+    } else {
+      const auto slot = offsetof(Context,f) + laneForOp(step) * 8;
+      auto* x = b.LoadContext(slot,FLOAT64_TYPE);
+      auto* y = b.LoadContext(offsetof(Context,f) + 14 * 8,FLOAT64_TYPE);
+      b.StoreContext(slot,b.Add(x,y));
+    }
+  };
+  for (int i = 0; i < 32; ++i) {
+    add(i, (pattern >> i) & 1);
+    auto* skip = b.NewLabel();
+    b.SourceOffset(pc);
+    pc += 4;
+    auto* cr = b.LoadContext(offsetof(Context,cr0) + (i & 3), INT8_TYPE);
+    b.BranchTrue(cr,skip);
+    add(i,conditionalMode(pattern,i,variant));
+    b.MarkLabel(skip);
+  }
+  add(32,pattern & 1);
+}
+
 static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant) {
   b.fuse_integer_conditions_ = true;
   b.optimize_integer_branches_ = true;
@@ -110,6 +154,7 @@ static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant) {
     add(0);
   };
   switch(group) {
+    case kModeStress: BuildModes(b,n,variant); break;
     case kReads: fields(false,false); break;
     case kWrites: fields(true,false); break;
     case kXYZ: products(true); break;
@@ -146,10 +191,10 @@ struct Native {
     // individually. No low address table for partial VMX in this test.
     cvars::waw_guest_math=true;
     cvars::waw_partial_vectors=false;
-    cvars::waw_numeric_streams=speed;
-    cvars::waw_single_streams=speed;
-    cvars::waw_dot_streams=speed;
-    cvars::waw_guest_links=speed;
+    cvars::waw_numeric_streams=speed && kernel!=kModeStress;
+    cvars::waw_single_streams=speed && kernel!=kModeStress;
+    cvars::waw_dot_streams=speed && kernel!=kModeStress;
+    cvars::waw_guest_links=speed && kernel!=kModeStress;
     cvars::waw_mode_paths=speed;
     e.feature_flags_=movbe ? xe::amd64::kX64EmitMovbe : 0;
     if (!e.Emit(&b,info)) std::abort();
@@ -302,8 +347,87 @@ void time_pair(const Run& bridge,Native& a,Native& b,Kernel k,int width,
               measured[0][samples/2],measured[1][samples/2]);
 }
 
-int main(int argc, char**) {
+
+static void ReferenceModes(State& s, int index, int variant, unsigned branch) {
+  const uint32_t pattern = patterns[index];
+  auto add = [&](int step, bool vmx) {
+    if (vmx) {
+      for (int lane = 0; lane < 4; ++lane)
+        s.cpu.v[40 + laneForOp(step)].f32[lane] += s.cpu.v[12].f32[lane];
+    } else {
+      s.cpu.f[laneForOp(step)] += s.cpu.f[14];
+    }
+  };
+  for (int i = 0; i < 32; ++i) {
+    add(i,(pattern >> i) & 1);
+    if (!(branch & (1u << (i & 3)))) add(i,conditionalMode(pattern,i,variant));
+  }
+  add(32,pattern & 1);
+}
+
+static int ExerciseModes(const Run& bridge) {
+  constexpr unsigned trials = 11, loops = 4096;
+  std::mt19937 rng(82225);
+  State a{}, b{}, oracle{};
+  unsigned pairs = 0, inputs = 0;
+  for (int i = 0; i < 8; ++i) {
+    for (int v = 0; v < 4; ++v) {
+      Native baseline(kModeStress,i,v,true,false);
+      Native candidate(kModeStress,i,v,true,true);
+      ++pairs;
+      for (unsigned j = 0; j < 16; ++j) {
+        fixture(a,kScalarJoin,8,0,j);
+        std::memcpy(&b,&a,sizeof(a));
+        std::memcpy(&oracle,&a,sizeof(a));
+        ReferenceModes(oracle,i,v,j);
+        auto old_csr = execute(bridge,baseline,a,1);
+        auto new_csr = execute(bridge,candidate,b,1);
+        if (old_csr != new_csr || !same(oracle,a) || !same(oracle,b)) {
+          std::fprintf(stderr,"mode reference mismatch %d %d %u\n",i,v,j);
+          return 1;
+        }
+      }
+      for (unsigned j = 0; j < 128; ++j) {
+        seed(a,rng,j);
+        std::memcpy(&b,&a,sizeof(a));
+        auto old_csr = execute(bridge,baseline,a,1+j%3);
+        auto new_csr = execute(bridge,candidate,b,1+j%3);
+        if (old_csr != new_csr || std::memcmp(&a,&b,sizeof(a))) {
+          std::fprintf(stderr,"mode state mismatch %d %d %u\n",i,v,j);
+          return 1;
+        }
+        ++inputs;
+      }
+      for (unsigned branch : {0u, 5u, 10u, 15u}) {
+        std::array<double,trials> samples[2]{};
+        for (int r = -1; r < int(trials); ++r) {
+          for (int k = 0; k < 2; ++k) {
+            unsigned pick = (r + 1 + k) & 1;
+            State& s = pick ? b : a;
+            fixture(s,kScalarJoin,8,0,branch);
+            const auto& code = pick ? candidate : baseline;
+            auto start = std::chrono::steady_clock::now();
+            execute(bridge,code,s,loops);
+            auto elapsed = std::chrono::steady_clock::now() - start;
+            if (r >= 0) samples[pick][r] =
+                std::chrono::duration<double,std::nano>(elapsed).count()/loops;
+          }
+          if (std::memcmp(&a,&b,sizeof(a))) std::abort();
+        }
+        for (auto& row : samples) std::sort(row.begin(),row.end());
+        std::printf("mode %d %d %u %.4f %.4f\n",i,v,branch,
+                    samples[0][trials/2],samples[1][trials/2]);
+      }
+    }
+  }
+  std::printf("PASS Xenia mode stress %u code pairs, %u full states, %u reference cases\n",
+              pairs,inputs,pairs*16);
+  return 0;
+}
+
+int main(int argc, char** argv) {
   const Run bridge;
+  if (argc > 1 && !std::strcmp(argv[1],"modes")) return ExerciseModes(bridge);
   static_assert(std::is_trivially_copyable_v<State>);
   unsigned inputs=0,changed=0,pairs=0;
   std::mt19937 random(614061);

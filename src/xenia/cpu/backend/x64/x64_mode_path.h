@@ -95,8 +95,8 @@ class Targets {
 };
 
 // The mode is the low bit of this guest thread's backend flags. Test just
-// that byte and branch on ZF. Preserve the original full-width BTS/BTR
-// update and MXCSR reload on the cold side. The guest never sees host
+// that byte and branch on ZF. Retain the full-width flag update and
+// MXCSR reload on the cold side. The guest never sees host
 // flags from the mode guard. Emit before the consuming FP instruction.
 template <bool to_fpu, typename Emitter>
 void BranchIfDifferent(Emitter& e, Xbyak::Address flags, Xbyak::Label& slow) {
@@ -107,6 +107,31 @@ void BranchIfDifferent(Emitter& e, Xbyak::Address flags, Xbyak::Label& slow) {
   } else {
     e.jz(slow, Xbyak::CodeGenerator::T_NEAR);
   }
+}
+// Bit zero is private to this guest thread. The transition is already
+// established so the carry result of BTS/BTR is unused. Preserve the
+// remaining 31 bits, including reservation and exception state.
+template <bool to_fpu, typename Emitter>
+void Set(Emitter& e, const Xbyak::Address& flags) {
+  if constexpr (to_fpu) e.and_(flags, ~uint32_t(1));
+  else e.or_(flags, 1);
+}
+
+// The preceding linear block used the other mode. This is only a layout
+// hint. A different predecessor may enter this code with either mode, so
+// always test live flags. A real change can fall through without a trip to
+// the cold tail. Do not reload on a match (would clear sticky exceptions).
+template <bool to_fpu, typename Emitter, typename Load>
+void LikelyChange(Emitter& e, Xbyak::Address flags, Load load) {
+  Xbyak::Label ready;
+  auto low = flags;
+  low.setBit(8);
+  e.test(low, 1);
+  if constexpr (to_fpu) e.jz(ready, Xbyak::CodeGenerator::T_SHORT);
+  else e.jnz(ready, Xbyak::CodeGenerator::T_SHORT);
+  Set<to_fpu>(e, flags);
+  load();
+  e.L(ready);
 }
 }  // namespace xe::cpu::backend::x64::mode_path
 #endif  // XENIA_CPU_BACKEND_X64_X64_MODE_PATH_H_
