@@ -370,16 +370,17 @@ void CheckPartial() {
 
 }  // namespace
 void CheckTails() {
-  constexpr uint32_t trials = 49152;
+  constexpr uint32_t trials = 81920;
   constexpr size_t header_bytes = 8, payload_bytes = 72;
   std::mt19937 random(141733);
   uint64_t direct = 0, batched = 0, skipped = 0;
-  uint32_t eligible = 0;
+  uint32_t eligible = 0, triples = 0, quads = 0;
+  uint64_t short_before = 0, short_after = 0;
   for (uint32_t trial = 0; trial < trials; ++trial) {
-    const uint32_t n = 5 + trial % 3;
-    uint32_t mask = (trial / 3) & 31;
-    const bool ready = (trial / 96) & 1;
-    const uint32_t next_mask = (trial / 192) & 31;
+    const uint32_t n = 3 + trial % 5;
+    uint32_t mask = (trial / 5) & 31;
+    const bool ready = (trial / 160) & 1;
+    const uint32_t next_mask = (trial / 320) & 31;
     Recorded before, after;
     before.current = after.current = {256, 512, 768, 1024, 1280};
     std::vector<uint64_t> seq{1, 2, 3, 4};
@@ -387,7 +388,7 @@ void CheckTails() {
     const size_t start = seq.size(), published = start * 8;
     for (unsigned i = 0; i < n; ++i) {
       const size_t offset = seq.size();
-      const uint32_t changed = i == (trial / 6144) % n ? mask : random() & mask;
+      const uint32_t changed = i == (trial / 10240) % n ? mask : random() & mask;
       seq.push_back(0xBEEFu);
       seq.push_back(BoundTriangle::Draw(3 + (random() % 1000),
                                         random() % 20000));
@@ -404,8 +405,9 @@ void CheckTails() {
     const uint32_t updates = before.updates;
     const uint32_t roots = uint32_t(std::popcount(mask));
     const auto expected = before.current;
-    const bool saves = !mask ||
-        n + updates >= 1 + roots + Batch::kTailMinimumCallsSaved;
+    const bool saves = mask ? n + updates >= 1 + roots + (n < 5 ? 8u : 6u)
+                            : n >= 5;
+    if (saves) assert((end - start) * 8 >= header_bytes + payload_bytes);
     assert(pending.mask == mask);
     assert(pending.TailWorthPacking(end * 8, published, header_bytes,
                                     payload_bytes) == saves);
@@ -451,15 +453,24 @@ void CheckTails() {
     BoundTriangle::Execute(&after, following, words, true);
     assert(after.current == before.current && after.calls == before.calls);
     if (saves && ready) {
-      assert(reference_calls >= emitted + (mask ? Batch::kTailMinimumCallsSaved
-                                                : Batch::kTail - 1));
+      assert(reference_calls >= emitted + (mask ? (n < 5 ? 8u : 6u) : 4u));
       ++eligible;
+      if (n < 5) {
+        triples += n == 3;
+        quads += n == 4;
+        short_before += reference_calls;
+        short_after += emitted;
+      }
       direct += reference_calls;
       batched += emitted;
       skipped += avoid;
     }
   }
   assert(eligible > trials / 4 && skipped > 0);
+  assert(triples && quads && short_before >= short_after + 8 * (triples + quads));
+  std::printf("PASS dense tails %u triples %u quads, API calls %llu to %llu\n",
+              triples, quads, (unsigned long long)short_before,
+              (unsigned long long)short_after);
   uint64_t bad[] = {42, 259};
   assert(Batch::BoundWrites(bad, 2) == 0);
   assert(Batch::BoundWrites(bad, 0) == 0);
@@ -475,8 +486,8 @@ static void CheckSmall() {
   uint32_t accepted = 0, rejected = 0;
   constexpr uint32_t masks[] = {0, 1, 2, 3, 4, 8, 16};
   for (unsigned trial = 0; trial < 252000; ++trial) {
-    const uint32_t n = 5 + trial % 4;
-    const uint32_t mask = masks[(trial / 4) % 7];
+    const uint32_t n = 3 + trial % 6;
+    const uint32_t mask = masks[(trial / 6) % 7];
     Batch::Pending pending;
     std::array<uint64_t, 72> input;
     input.fill(0xabcddcba10100101ull);
@@ -503,7 +514,7 @@ static void CheckSmall() {
     const uint32_t slot = rand() % 5;
     const uint32_t k = rand() % n;
     const uint32_t draw = uint32_t(pending.offsets[k] / 8 + 1);
-    switch ((trial / 28) % 18) {
+    switch ((trial / 42) % 18) {
       case 0: input[draw] &= ~uint64_t(0xffffffffu); break;
       case 1: input[draw] |= 1u << 16; break;
       case 2: input[draw] |= uint64_t(1) << 61; break;

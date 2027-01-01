@@ -74,7 +74,8 @@ void DeferredCommandList::OfferIndirectTriangles(
   }
   if (!pending_.Add(triangle_tail_.begin, triangle_tail_.end, published,
                     current, changed)) {
-    if (short_runs_ && pending_.count >= IndirectTriangles::kTail) {
+    if (short_runs_ && pending_.count >= IndirectTriangles::kTail &&
+        (pending_.mask || pending_.count >= IndirectTriangles::kNoChanges)) {
       pending_last_ = current;
     }
     return;
@@ -85,10 +86,8 @@ void DeferredCommandList::OfferIndirectTriangles(
 void DeferredCommandList::FinishIndirectTail(
     ID3D12CommandSignature* const (&signatures)[IndirectTriangles::kMasks],
     size_t published) {
-  constexpr size_t header = kCommandHeaderSizeElements * sizeof(uintmax_t);
-  if (short_runs_ && pending_.TailWorthPacking(
-                         recorded_bytes(), published, header,
-                         sizeof(IndirectArguments))) {
+  if (short_runs_ && pending_.count >= IndirectTriangles::kTail &&
+      pending_.mask < IndirectTriangles::kMasks) {
     PackIndirect(signatures[pending_.mask], published, pending_last_, true);
   }
   pending_.count = 0;
@@ -98,8 +97,15 @@ void DeferredCommandList::PackIndirect(
     ID3D12CommandSignature* signature, size_t published,
     const IndirectTriangles::Views& current, bool tail) {
   constexpr size_t header = kCommandHeaderSizeElements * sizeof(uintmax_t);
+  // A full group always fits. For short groups require actual space in
+  // the unpublished records, including their root changes, before packing.
   static_assert(sizeof(IndirectArguments) + header <=
-                IndirectTriangles::kTail * (header + sizeof(uint64_t)));
+                IndirectTriangles::kNoChanges * (header + sizeof(uint64_t)));
+  if (tail && !pending_.TailWorthPacking(
+                  recorded_bytes(), published, header, sizeof(IndirectArguments))) {
+    pending_.count = 0;
+    return;
+  }
   static_assert(sizeof(CommandHeader) == header);
   const uint32_t count = pending_.count;
   const uint32_t mask = pending_.mask;
@@ -166,6 +172,8 @@ void DeferredCommandList::PackIndirect(
       indirect_span_.Commit(0, 0, bytes);
     }
     ++indirect_stats_.tail_groups;
+    indirect_stats_.triples += count == 3;
+    indirect_stats_.quads += count == 4;
     indirect_stats_.tail_draws += count;
   } else {
     command_stream_.resize(begin);

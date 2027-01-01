@@ -97,8 +97,8 @@ DEFINE_bool(waw_stream_context, true,
             "Track fixed context writes and fetch coverage in a validated "
             "WaW D3D12 draw stream.", "GPU");
 DEFINE_bool(waw_indirect_tails, true,
-            "WaW only. Group 5-7 draws without view changes, or when saving "
-            "six D3D12 calls. Requires waw_indirect_draws.", "GPU");
+            "WaW only. Group 5-7 draws with no view changes or six calls saved. "
+            "Require eight calls saved for 3-4. Requires waw_indirect_draws.", "GPU");
 DEFINE_bool(waw_extend_indirect, true,
             "WaW only. Continue adjacent compatible indirect draws within "
             "the unpublished command list. Requires waw_indirect_draws.", "GPU");
@@ -2750,10 +2750,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              copies.decisions, copies.wins, copies.median_old, copies.median_new,
              selected_lengths, copies.skipped);
       XELOGI("WAW_BATCH end={} tails={} tail_draws={} api_saved={} "
-             "skipped_restores={} small_groups={} small_draws={}",
+             "skipped_restores={} small_groups={} small_draws={} "
+             "triples={} quads={}",
              deadline.interval, indirect.tail_groups, indirect.tail_draws,
              indirect.tail_saved, indirect.skipped_restores,
-             indirect.small_groups, indirect.small_draws);
+             indirect.small_groups, indirect.small_draws, indirect.triples,
+             indirect.quads);
       const auto paths = waw_draw_paths_.Consume();
       XELOGI("WAW_PATH end={} "
              "run={},{},{},{} resume={},{},{},{} resident={},{},{},{} "
@@ -3447,8 +3449,8 @@ bool D3D12CommandProcessor::TryResidentTriangle(
   }
   ++resident_attempts_;
   TriangleRunRanges ranges;
-  if (!ranges.Collect(regs, vs->constant_register_map().vertex_fetch_bitmap,
-                      index, cvars::gpu_allow_invalid_fetch_constants) ||
+  if (!ranges.CollectPlanned(regs, vs->constant_register_map().short_vertex_fetches,
+                             index, cvars::gpu_allow_invalid_fetch_constants) ||
       !shared_memory_->TryUseVertexRanges(ranges.addresses, ranges.lengths,
                                          ranges.count) ||
       !TryBoundTriangle(regs, index, vs, ps)) {
@@ -4238,7 +4240,8 @@ bool D3D12CommandProcessor::IssueGeneralDraw(
     uint32_t vfetch_sizes[96];
     uint32_t vfetch_current_queued = 0;
     const auto& plan = constant_map_vertex.short_vertex_fetches;
-    if (plan.Read(regs, cvars::gpu_allow_invalid_fetch_constants,
+    if (packed_triangles_ &&
+        plan.Read(regs, cvars::gpu_allow_invalid_fetch_constants,
                   vfetch_addresses, vfetch_sizes)) {
       vfetch_current_queued = plan.count;
     } else {

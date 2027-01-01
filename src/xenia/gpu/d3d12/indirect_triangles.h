@@ -20,7 +20,9 @@ namespace xe::gpu::d3d12 {
 // Keep the direct records untouched until an entire indirect group is ready.
 struct IndirectTriangles {
   static constexpr uint32_t kDraws = 8;
-  static constexpr uint32_t kTail = 5;
+  static constexpr uint32_t kTail = 3;
+  static constexpr uint32_t kNoChanges = 5;
+  static constexpr uint32_t kShortMinimumCallsSaved = 8;
   static constexpr uint32_t kTailMinimumCallsSaved = 6;
   static constexpr bool ShortSignature(uint32_t mask, bool tail) {
     return mask <= 3 || (mask == 4 && !tail) || mask == 8 || mask == 16;
@@ -205,10 +207,16 @@ struct IndirectTriangles {
       if (extent < base || extent < header + replacement) return false;
       // A zero-view run has no restore calls or CBV payload. Measurements
       // that include packing and upload writes favor even five of these.
-      if (!mask) return extent == base;
+      if (!mask) return count >= kNoChanges && extent == base;
+      if ((extent - base) % sizeof(uint64_t)) return false;
       const size_t updates = (extent - base) / sizeof(uint64_t);
-      return count + updates >= 1u + uint32_t(std::popcount(mask)) +
-                                    kTailMinimumCallsSaved;
+      // A short group must repay both the command and every root restore.
+      // Reject sparse groups even if the replacement happens to fit.
+      const uint32_t roots = uint32_t(std::popcount(mask));
+      if (updates < roots || updates > 5 * count) return false;
+      const uint32_t minimum = count < kNoChanges ? kShortMinimumCallsSaved
+                                                  : kTailMinimumCallsSaved;
+      return count + updates >= 1u + roots + minimum;
     }
 
     // These are the common small signatures. Keep the public memory format

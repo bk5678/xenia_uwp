@@ -175,6 +175,7 @@ class DeferredCommandList {
     uint32_t tail_groups = 0, tail_draws = 0, tail_saved = 0;
     uint32_t skipped_restores = 0;
     uint32_t small_groups = 0, small_draws = 0;
+    uint32_t triples = 0, quads = 0;
   };
   IndirectStats ConsumeIndirectStats() {
     // Do not roll back counters after a measurement window closes.

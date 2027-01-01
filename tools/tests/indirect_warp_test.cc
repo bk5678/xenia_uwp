@@ -20,7 +20,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Batch = xe::gpu::d3d12::IndirectTriangles;
 using xe::gpu::d3d12::CreateTriangleSignature;
-constexpr UINT kRows = 192;
+constexpr UINT kRows = 320;
 constexpr UINT kColumns = Batch::kMaxDraws + 1;
 static_assert(kColumns == 129);  // Matches kShader.
 constexpr UINT kWidth = kColumns * 16;
@@ -37,7 +37,9 @@ constexpr UINT Draws(UINT row) {
   if (row < 32) return Batch::kDraws;
   if (row < 64) return Batch::kDraws + 1 + row % 7;
   if (row < 96) return Batch::kMaxDraws;
-  return 5 + (row - 96) / Batch::kMasks;
+  if (row < 192) return 5 + (row - 96) / Batch::kMasks;
+  // Two patterns on three and four draws, with all 32 signatures.
+  return 3 + ((row / Batch::kMasks) & 1);
 }
 
 // Keep one complete set of CPU-side records for each signature and
@@ -221,7 +223,7 @@ void Run() {
       const size_t start = cursor;
       records[cursor++] = 0;
       records[cursor++] = 3 | (uint64_t(i * 3) << 32);
-      const UINT writes = i == ((r / 32) & 1) * (initial - 1)
+      const UINT writes = (r >= 256 || i == ((r / 32) & 1) * (initial - 1))
                               ? mask : ((r + 3 * i) & mask);
       for (UINT j = 0; j < 5; ++j) {
         if (!i || (writes & (1u << j))) {
@@ -508,7 +510,7 @@ void Run() {
     cmd->RSSetViewports(1, &vp);
     std::array<UINT, Batch::kDraws> writes{};
     for (UINT i = 0; i < draws; ++i) {
-      writes[i] = i == ((r / 32) & 1) * (draws - 1)
+      writes[i] = (r >= 256 || i == ((r / 32) & 1) * (draws - 1))
                       ? mask : ((r + 3 * i) & mask);
     }
     for (UINT j = 0; j < 5; ++j) {
@@ -546,8 +548,8 @@ void Run() {
     return ns;
   };
   // Measure all 32 view masks for each short length and the full eight.
-  for (UINT index = 0; index < 128; ++index) {
-    const UINT row = (96 + index) % 192;
+  for (UINT index = 0; index < 256; ++index) {
+    const UINT row = index < 128 ? (96 + index) % 192 : index + 64;
     std::array<std::array<double, 9>, 4> ns{};
     for (UINT t = 0; t < 9; ++t) {
       for (UINT i = 0; i < 4; ++i) {
@@ -559,6 +561,13 @@ void Run() {
     bool eligible = Draws(row) == Batch::kDraws ||
         sources[row].pending.TailWorthPacking(
             sources[row].pending.offsets[Draws(row)], 0, 8, 72);
+    if (row >= 192) {
+      std::printf("D3D12 short n=%u mask=%u eligible=%u direct=%.2f prepared=%.2f "
+                  "generic=%.2f small=%.2f dense=%u ns\n", Draws(row), row & 31,
+                  UINT(eligible), ns[kDirect][4], ns[kPrepared][4],
+                  ns[kGeneric][4], ns[kSmall][4], UINT(row >= 256));
+      continue;
+    }
     std::printf("D3D12 CPU n=%u mask=%u eligible=%u direct=%.2f prepared=%.2f "
                 "generic=%.2f small=%.2f ns\n", Draws(row), row & 31,
                 UINT(eligible), ns[kDirect][4], ns[kPrepared][4],
@@ -627,7 +636,7 @@ void Run() {
   }
   pages->Unmap(0, nullptr);
   std::printf("PASS indirect D3D12 WARP, %u identical pixels, %u inherited "
-              "draws, 32 signatures, 5 through 15 and 128 draws\n",
+              "draws, 32 signatures, 3 through 15 and 128 draws\n",
               kWidth * kHeight, kRows);
 }
 }  // namespace
