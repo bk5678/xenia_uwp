@@ -32,10 +32,18 @@ if __name__ == "__main__":
     runs = [load(s) for s in sys.argv[1:]]
     if len(runs) != 3:
         raise ValueError("Three runs required")
+    unchanged = []
     for key in sorted(runs[0]):
         if len({r[key][0] for r in runs}) != 1:
             raise ValueError("Inconsistent integer selection")
         times = [median(r[key][1][i] for r in runs) for i in range(2)]
         change=round(100*(times[1]/times[0]-1),2)
+        if not runs[0][key][0][0]:
+            unchanged.append(change)
         print("WORD_CASE",*key,*runs[0][key][0],*times,change)
+    if len(unchanged) != 312:
+        raise ValueError(f"Control coverage changed: {len(unchanged)}")
+    print("PASS integer controls",len(unchanged),"median",median(unchanged),
+          "absolute p95", sorted(map(abs,unchanged))[296],
+          "worst",max(map(abs,unchanged)))
     print("PASS integer timings 864 cases, 3 runs, 4 addresses")

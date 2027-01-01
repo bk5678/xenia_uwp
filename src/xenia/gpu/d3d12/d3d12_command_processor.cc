@@ -2782,10 +2782,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              range_stats.joined_ranges);
       const auto& ib = index_view_.stats;
       XELOGI("WAW_INDEX end={} enabled={} candidates={} copies={} pages={} "
-             "reused={} limited={} unavailable={} retry={} draws={}",
+             "reused={} limited={} unavailable={} retry={} draws={} continued={}",
              deadline.interval, uint32_t(index_view_.enabled()), ib.candidates,
              ib.copies, ib.pages, ib.reused, ib.limited, ib.unavailable,
-             ib.retry, ib.draws);
+             ib.retry, ib.draws, ib.continued);
       XELOGI("WAW_GAPS end={} inputs={} skipped={} refused={} failed={} "
              "retry={} slow={} with_upload={} uploads={} pages={} "
              "moving={} wide={}",
@@ -3717,9 +3717,12 @@ bool D3D12CommandProcessor::IssueDrawCore(
             ok = index_view_.Draw(
                 shared_memory_->GetGPUAddress(), D3D12SharedMemory::kBufferSize,
                 index.start, index.count,
-                [&](uint64_t address, uint32_t size) {
+                [&](uint64_t address, uint32_t size, bool restore) {
                   D3D12_INDEX_BUFFER_VIEW view = {address, size, DXGI_FORMAT_R16_UINT};
-                  deferred_command_list_.D3DIASetIndexBuffer(&view);
+                  if (deferred_command_list_.BindUploadedIndices(
+                          view, restore, replay_published_)) {
+                    ++index_view_.stats.continued;
+                  }
                 },
                 [&](uint32_t start) {
                   const DirectTriangleIndex adjusted{start, index.count, index.endian};

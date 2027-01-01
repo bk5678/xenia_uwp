@@ -435,13 +435,16 @@ struct Measurements {
 
 template <typename Fill>
 static Measurements Paired(const Run& bridge, const Native& baseline,
-                           const Native& candidate, unsigned loops, Fill fill) {
+                           const Native& candidate, unsigned loops, Fill fill,
+                           bool twins = false) {
   constexpr unsigned samples = 11, stride = 65536;
   Xbyak::CodeGenerator slots(2 * stride, Xbyak::DontSetProtectRWE);
   const Native* versions[2] = {&baseline,&candidate};
   State scratch{}, saved{};
   Measurements result;
-  for (unsigned pass = 0; pass < 4; ++pass) {
+  // For very small functions, time both variants at the same low six
+  // address bits in each pair and then swap the two physical pages.
+  for (unsigned pass = 0; pass < (twins ? 8u : 4u); ++pass) {
     const unsigned flip = pass & 1;
     const void* entry[2];
     slots.setProtectModeRW();
@@ -449,7 +452,8 @@ static Measurements Paired(const Run& bridge, const Native& baseline,
       unsigned slot = v ^ flip;
       const auto& emitter = versions[v]->e;
       if (emitter.getSize() > stride-64) std::abort();
-      slots.setSize(slot*stride + (2*(pass/2)+slot)*16);
+      const unsigned offset = twins ? (pass / 2) : (2 * (pass / 2) + slot);
+      slots.setSize(slot * stride + offset * 16);
       entry[v] = slots.getCurr();
       slots.db(emitter.getCode(),emitter.getSize());
     }
@@ -484,9 +488,10 @@ static Measurements Paired(const Run& bridge, const Native& baseline,
     for (unsigned v = 0; v < 2; ++v) {
       auto& row = times[v];
       std::sort(row.begin(),row.end());
-      const unsigned position = 2*(pass/2)+(v^flip);
-      result.site[v][position] = row[samples/2];
-      result.mean[v] += row[samples/2]*0.25;
+      const unsigned position = twins ? pass / 2 : 2 * (pass / 2) + (v ^ flip);
+      const double fraction = row[samples/2] * (twins ? 0.5 : 1.0);
+      result.site[v][position] += fraction;
+      result.mean[v] += fraction * 0.25;
     }
   }
   return result;
@@ -730,6 +735,7 @@ static int ExerciseMixed(const Run& bridge) {
 }
 
 #include "words.inc"
+#include "spread.inc"
 
 int main(int argc, char** argv) {
   const Run bridge;
@@ -737,6 +743,7 @@ int main(int argc, char** argv) {
   plugin = argc < 2 || std::strcmp(argv[1],"full") != 0;
   cvars::elide_e0_check = argc < 2 || std::strcmp(argv[1],"noelide") != 0;
   const bool measure = argc > 1 && !std::strcmp(argv[1],"bench");
+  if (argc > 1 && !std::strcmp(argv[1],"spread")) return spread::Exercise();
   if (argc > 1 && !std::strcmp(argv[1],"bases")) return ExerciseBases(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"mix")) return ExerciseMixed(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"words")) return ExerciseWords(bridge,argc>2);

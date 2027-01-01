@@ -522,8 +522,8 @@ SharedMemory::GeometryFill SharedMemory::FillGeometryGaps(
     // Never set a shared validity bit for private staging data.
     if (index && !batch.extra && index->Stage(
             gaps, offsets, sizes, count, submission, page_epoch_.Start(),
-            [&](uint32_t bytes, uint64_t& address) {
-              return ReserveIndexPages(submission, bytes, address);
+            [&](uint32_t bytes, GeometryIndex::Region& region) {
+              return ReserveIndexPages(submission, bytes, region);
             },
             [&](uint32_t first, uint32_t bytes) {
               memory().ArmPhysicalWriteWatchesLocked(guard, first, bytes);

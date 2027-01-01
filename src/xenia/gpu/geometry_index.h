@@ -2,6 +2,7 @@
 #ifndef XENIA_GPU_GEOMETRY_INDEX_H_
 #define XENIA_GPU_GEOMETRY_INDEX_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -21,6 +22,7 @@ class GeometryIndex {
   struct Stats {
     uint32_t candidates = 0, copies = 0, pages = 0, reused = 0;
     uint32_t limited = 0, unavailable = 0, retry = 0, draws = 0;
+    uint32_t continued = 0;
   } stats;
   void Begin(bool enable) {
     enabled_ = enable;
@@ -32,6 +34,19 @@ class GeometryIndex {
   uint32_t start() const { return first_ * kPage; }
   uint32_t length() const { return pages_ * kPage; }
   uint64_t address() const { return gpu_; }
+  // One binding may cover several slices of a single upload-heap page.
+  // Contains() still limits each draw to its own initialized suballocation.
+  struct Region {
+    uint64_t address = 0;
+    uint32_t size = 0;
+    uint32_t offset = 0;
+
+    bool Valid(uint32_t bytes) const {
+      return address && !(address & 3) && !(offset & 3) &&
+             size && offset < size && bytes <= size - offset &&
+             size <= UINT64_MAX - address;
+    }
+  };
 
   // Reuse only within this submission, with the same vertex inputs and
   // an unchanged publication generation for all pages, including watches.
@@ -85,9 +100,9 @@ class GeometryIndex {
       return false;
     }
     const uint32_t bytes = gaps.pages * kPage;
-    uint64_t gpu = 0;
-    auto* target = reserve(bytes, gpu);
-    if (!target || !gpu || (gpu & 3)) {
+    Region region;
+    auto* target = reserve(bytes, region);
+    if (!target || !region.Valid(bytes)) {
       ++stats.unavailable;
       return false;
     }
@@ -106,7 +121,9 @@ class GeometryIndex {
       offsets_[i] = offsets[i];
       sizes_[i] = sizes[i];
     }
-    gpu_ = gpu;
+    gpu_ = region.address;
+    extent_ = region.size;
+    offset_ = region.offset;
     submission_ = submission;
     stamp_ = stamp;
     available_ -= pages_;
@@ -121,26 +138,54 @@ class GeometryIndex {
            count <= (length() - relative) / 2;
   }
 
-  // Explicit IA binds on both sides separate this draw from any open
-  // indirect group. Restore even on a failed draw. The graphics pipeline
+  // Restore the full view even on a failed draw. An immediately following
+  // identical view can use a still-private restore. The graphics pipeline
   // continues to own the original full shared R16 view.
   template <typename Bind, typename Issue>
   bool Draw(uint64_t shared, uint32_t capacity, uint32_t base, uint32_t count,
             Bind bind, Issue issue) {
     if (!Contains(base, count)) return false;
-    bind(gpu_, length());
-    const bool ok = issue(base - start());
-    bind(shared, capacity);
+    bind(gpu_, extent_, false);
+    const bool ok = issue(offset_ + (base - start()));
+    bind(shared, capacity, true);
     stats.draws += ok;
     return ok;
   }
 
  private:
   bool enabled_ = false;
-  uint32_t available_ = 0;
+  uint32_t available_ = 0, offset_ = 0, extent_ = 0;
   uint32_t first_ = 0, pages_ = 0, count_ = 0;
   uint32_t offsets_[kSlots]{}, sizes_[kSlots]{};
   uint64_t stamp_ = 0, submission_ = 0, gpu_ = 0;
+};
+
+// Producer-only. A restore is removable only if it is the last complete
+// command, not visible to replay, and the new index view is identical.
+// The next draw may then extend a direct or indirect group in the same IA
+// view. No resource barriers, constants or draw records are ever removed.
+class IndexViewTail {
+ public:
+  template <typename Rewind>
+  bool Enter(uint64_t address, uint32_t size, size_t cursor,
+             size_t published, Rewind rewind) {
+    const bool reusable = address && size && address == address_ &&
+        size == size_ && end_ == cursor && start_ < end_ && start_ >= published;
+    if (reusable) rewind(start_);
+    start_ = end_ = 0;
+    address_ = address;
+    size_ = size;
+    return reusable;
+  }
+  void Restore(size_t begin, size_t end) {
+    start_ = begin;
+    end_ = end;
+  }
+
+ private:
+  uint64_t address_ = 0;
+  uint32_t size_ = 0;
+  size_t start_ = 0, end_ = 0;
 };
 
 }  // namespace xe::gpu

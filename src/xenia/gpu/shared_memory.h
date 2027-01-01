@@ -218,7 +218,7 @@ class SharedMemory {
 
   // No change in lock scope. Only lend a lock the caller would otherwise
   // hold through this entire upload. The default backend keeps its path.
-  virtual uint8_t* ReserveIndexPages(uint64_t, uint32_t, uint64_t&) {
+  virtual uint8_t* ReserveIndexPages(uint64_t, uint32_t, GeometryIndex::Region&) {
     return nullptr;
   }
   enum class UploadAccess { kCheckEndpoints, kAllPagesChecked };

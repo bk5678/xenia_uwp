@@ -21,6 +21,7 @@
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
 #include "xenia/gpu/d3d12/bound_triangle.h"
+#include "xenia/gpu/geometry_index.h"
 #include "xenia/gpu/d3d12/indirect_triangles.h"
 #include "xenia/ui/d3d12/d3d12_api.h"
 namespace xe {
@@ -271,6 +272,20 @@ class DeferredCommandList {
     args.query_count = query_count;
     args.destination_buffer = destination_buffer;
     args.destination_offset = destination_offset;
+  }
+
+  bool BindUploadedIndices(const D3D12_INDEX_BUFFER_VIEW& view,
+                           bool restore, size_t published) {
+    assert_true(view.Format == DXGI_FORMAT_R16_UINT);
+    const size_t cursor = recorded_bytes();
+    if (!restore && index_tail_.Enter(
+            view.BufferLocation, view.SizeInBytes, cursor, published,
+            [this](size_t offset) { command_stream_.resize(offset); })) {
+      return true;
+    }
+    D3DIASetIndexBuffer(&view);
+    if (restore) index_tail_.Restore(cursor, recorded_bytes());
+    return false;
   }
 
   void D3DIASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) {
@@ -755,6 +770,7 @@ class DeferredCommandList {
   size_t indirect_base_ = 0;
   bool extend_indirect_ = false;
   BoundTriangle::Tail triangle_tail_;
+  IndexViewTail index_tail_;
   FixedVMemVector<MAX_SIZEOF_COMMANDLIST> command_stream_;
 };
 

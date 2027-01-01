@@ -186,7 +186,8 @@ static int ExerciseWords(const Run& bridge,bool bench) {
               }
             }
             if (bench && base!=13) {
-              auto t=Paired(bridge,stock,fast,8192,[&](State& s){SeedWord(s,base,5);});
+              auto t = Paired(bridge, stock, fast, 32768,
+                  [&](State& s) { SeedWord(s, base, 5); }, true);
               std::printf("word %u %u %d %d %d %d %zu %zu %.5f %.5f\n",base,
                          unsigned(movbe),kind,n,layout,different,stock.e.getSize(),fast.e.getSize(),
                          t.mean[0],t.mean[1]);

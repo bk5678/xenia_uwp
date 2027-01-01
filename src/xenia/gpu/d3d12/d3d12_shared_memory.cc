@@ -317,15 +317,23 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(
 }
 
 uint8_t* D3D12SharedMemory::ReserveIndexPages(
-    uint64_t submission, uint32_t size, uint64_t& address) {
+    uint64_t submission, uint32_t size, GeometryIndex::Region& region) {
   if (!upload_buffer_pool_ ||
       submission != command_processor_.GetCurrentSubmission()) return nullptr;
   // The same upload pool, in GENERIC_READ, can be read directly as an IB.
   // Its allocation is fenced using this draw's actual submission.
   D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+  size_t offset = 0;
   auto* cpu = upload_buffer_pool_->Request(
-      submission, size, 4096, nullptr, nullptr, &gpu);
-  address = gpu;
+      submission, size, 4096, nullptr, &offset, &gpu);
+  // Created with at least kDefaultPageSize above. Reuse its full view,
+  // but validate the exact requested bytes within it before every draw.
+  constexpr uint32_t extent = ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize;
+  if (cpu && gpu > offset && offset < extent && size <= extent - offset) {
+    region = {gpu - offset, extent, uint32_t(offset)};
+  } else {
+    region = {gpu, size, 0};
+  }
   return cpu;
 }
 

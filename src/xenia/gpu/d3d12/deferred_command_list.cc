@@ -31,6 +31,7 @@ void DeferredCommandList::Reset() {
   indirect_buffer_ = nullptr;
   indirect_base_ = 0;
   triangle_tail_ = {};
+  index_tail_ = {};
   pending_.count = 0;
 }
 

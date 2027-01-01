@@ -12,6 +12,8 @@
 
 using xe::gpu::GeometryGaps;
 using xe::gpu::GeometryIndex;
+using xe::gpu::IndexViewTail;
+using Region = GeometryIndex::Region;
 constexpr uint32_t pool = GeometryGaps::kPages;
 
 int main() {
@@ -63,10 +65,10 @@ int main() {
     unsigned calls = 0;
     const uint32_t len = 4096 * pages;
     std::memset(destination.data(), 0xad, destination.size());
-    auto allocate = [&](uint32_t bytes, uint64_t& gpu) {
+    auto allocate = [&](uint32_t bytes, Region& region) {
       assert(!calls && bytes == len);
       ++calls;
-      gpu = 0x456780000ULL;
+      region = {0x456780000ULL, 0x200000, 0x14000};
       return destination.data() + 16;
     };
     auto protect = [&](uint32_t start, uint32_t size) {
@@ -111,14 +113,15 @@ int main() {
     for (unsigned p : {0u,2u,len-6,len-4,len-2}) {
       for (bool success : {false,true}) {
         unsigned step=0;
-        auto bind=[&](uint64_t addr, uint32_t extent) {
-          if (!step) assert(addr==0x456780000ULL && extent==len);
+        auto bind=[&](uint64_t addr, uint32_t extent, bool restore) {
+          assert(restore == (step == 2));
+          if (!step) assert(addr==0x456780000ULL && extent==0x200000);
           else assert(step==2 && addr==0x10000 && extent==4096*pool);
           ++step;
         };
         uint32_t count=(len-p)/2;
         assert(index.Draw(0x10000,4096*pool,start+p,count,bind,[&](uint32_t local) {
-          assert(step==1 && local==p);
+          assert(step==1 && local==0x14000+p);
           ++step;
           return success;
         })==success);
@@ -134,11 +137,11 @@ int main() {
   gap.spans[0] = {1,1};
   gap.count = gap.pages = 1;
   uint32_t offsets[2] = {1024,0}, sizes[2]={2,20};
-  auto reserve = [&](uint32_t, uint64_t& gpu) { gpu=0x10000; return destination.data(); };
+  auto reserve = [&](uint32_t length, Region& v) { v={0x10000,length,0}; return destination.data(); };
   auto read = [&](uint32_t, uint32_t) { return source.data(); };
   index.Begin(true);
   assert(!index.Stage(gap,offsets,sizes,2,1,2,
-      [](uint32_t,uint64_t&)->uint8_t*{return nullptr;},read));
+      [](uint32_t,Region&)->uint8_t*{return nullptr;},read));
   assert(!index.Stage(gap,offsets,sizes,2,1,2,reserve,
       [](uint32_t,uint32_t)->uint8_t*{return nullptr;}));
   for (uint32_t i=0; i<=GeometryIndex::kFramePages; ++i) {
@@ -147,6 +150,49 @@ int main() {
     assert(index.Stage(gap,offsets,sizes,2,1,2,reserve,read)==
            (i<GeometryIndex::kFramePages));
   }
+  for (auto invalid : {Region{0,4096,0},Region{0x10001,4096,0},
+           Region{0x10000,4096,4},Region{0x10000,4096,UINT32_MAX-3},
+           Region{0x10000,8192,3},Region{UINT64_MAX-3,4096,0}}) {
+    assert(!invalid.Valid(4096));
+    index.Begin(true);
+    assert(!index.Stage(gap,offsets,sizes,2,1,2,
+        [&](uint32_t,Region& r){r=invalid;return destination.data();},read));
+  }
+  // Model published prefixes, interrupts, pool rollover and a list reset
+  // at the very same cursor. Only the recorded restore may be withdrawn.
+  unsigned shortened = 0;
+  for (unsigned i=0; i<100000; ++i) {
+    IndexViewTail tail;
+    constexpr uint64_t view = 0x101000000ULL;
+    const uint32_t size = 0x200000;
+    const size_t start = (1 + gen()%4000) * 8, end = start + 24;
+    auto never = [](size_t) { std::abort(); };
+    assert(!tail.Enter(view,size,0,0,never));
+    tail.Restore(start,end);
+    const unsigned scenario = i%10;
+    size_t cursor = end, published = 0;
+    uint64_t next = view;
+    uint32_t extent = size;
+    switch (scenario) {
+      case 0: next += 4096; break;
+      case 1: extent -= 4096; break;
+      case 2: cursor += 8; break;
+      case 3: cursor -= 8; break;
+      case 4: published = start + 8; break;
+      case 5: published = end; break;
+      case 6: tail = {}; break;
+      case 7: published = start; break;
+      case 8: published = start - 8; break;
+    }
+    bool cut = tail.Enter(next,extent,cursor,published,[&](size_t before) {
+      assert(before == start && before >= published);
+      ++shortened;
+    });
+    assert(cut == (scenario>=7));
+    assert(!tail.Enter(next,extent,cursor,published,never));
+  }
+  assert(shortened == 30000);
+  std::printf("PASS index restore guards 100000 boundaries %u continued\n",shortened);
   assert(refused + staged == 65536 && staged > 7000);
   std::printf("PASS geometry index staged=%llu refused=%llu ordered=%llu budget=%u\n",
               staged,refused,verified,GeometryIndex::kFramePages);
