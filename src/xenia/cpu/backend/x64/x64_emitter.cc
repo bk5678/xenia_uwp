@@ -227,14 +227,38 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // resolves the same callee, and passes the same value at the same call.
   // Only the private x64 outgoing stack slot can be removed.
   bool no_outgoing_readers = false;
-  const bool local_paths =
+  const bool local_enabled =
       guest_math && !cvars::enable_host_guest_stack_synchronization;
+  // In compact leaves the extra alignment and fallback branches may cost
+  // more than a few scalar instructions. Keep the original layout for tiny
+  // scalar leaves and short mixed single-precision / vector sequences.
+  // This never affects the required protection of guest state.
+  bool tiny_scalar = false;
+  bool compact_mixed = false;
+  const auto* entry = builder->first_block();
+  if (guest_math && entry && !entry->next) {
+    uint32_t sources = 0;
+    bool vector = false, single = false;
+    for (const auto* i = entry->instr_head; i; i = i->next) {
+      if (i->opcode->num == hir::OPCODE_SOURCE_OFFSET && ++sources > 12) break;
+      if (i->dest && i->dest->type == hir::VEC128_TYPE) vector = true;
+      if (i->opcode->num == hir::OPCODE_CONVERT &&
+          (i->dest->type == hir::FLOAT32_TYPE ||
+           i->src1.value->type == hir::FLOAT32_TYPE)) {
+        single = true;
+      }
+    }
+    tiny_scalar = sources < 5 && !vector && !single;
+    compact_mixed = sources <= 12 && vector && single;
+  }
+  const bool local_paths = local_enabled && !compact_mixed;
   const uint32_t direct_links =
       local_paths && cvars::waw_guest_links
           ? guest_links::Count(builder->first_block(), &no_outgoing_readers)
           : 0;
   direct_links_ = direct_links != 0;
-  const bool skip_outgoing_setup = direct_links_ || no_outgoing_readers;
+  const bool skip_outgoing_setup =
+      direct_links_ || (no_outgoing_readers && !tiny_scalar);
   // Resolving a mode from the finalized incoming HIR edges changes no
   // guest state. It never follows a guest call or reads mutable guest code.
   mode_paths_ = local_paths && cvars::waw_mode_paths;
@@ -356,18 +380,21 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // Numeric runs are confined to one already-decoded block. They retain
   // the source markers, individual memory operations, conversions, writes
   // and boundary fallback. No register liveness or callee assumption.
-  const bool numeric_streams = guest_math && cvars::waw_numeric_streams;
-  const bool dot_streams = guest_math && cvars::waw_dot_streams;
+  const bool numeric_streams =
+      guest_math && !compact_mixed && cvars::waw_numeric_streams;
+  const bool dot_streams =
+      guest_math && !compact_mixed && cvars::waw_dot_streams;
   if (guest_math) {
     const bool full = ppc_builder->optimize_integer_branches();
     static std::atomic_flag reported[2]{};
     if (!reported[full].test_and_set(std::memory_order_relaxed)) {
       XELOGI("WAW_JIT local={} trim_stores={} skip_vr_store={} numeric={} "
              "single={} links={} modes={} dots={}",
-             int(!full), int(full), int(join_vmx), int(numeric_streams),
-             int(numeric_streams && cvars::waw_single_streams),
-             int(local_paths && cvars::waw_guest_links),
-             int(local_paths && cvars::waw_mode_paths), int(dot_streams));
+             int(!full), int(full), int(join_vmx), int(cvars::waw_numeric_streams),
+             int(cvars::waw_numeric_streams && cvars::waw_single_streams),
+             int(local_enabled && cvars::waw_guest_links),
+             int(local_enabled && cvars::waw_mode_paths),
+             int(cvars::waw_dot_streams));
     }
   }
   uint32_t dot_reuses = 0;

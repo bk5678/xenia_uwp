@@ -539,7 +539,7 @@ static int ExerciseVectors(const Run& bridge) {
       Native fast(kVectorStress,n,shape,true,true);
       const bool different = !base.SameCode(fast);
       int v = shape & 7;
-      if (different != (v < 5) || (different && fast.e.getSize() >= base.e.getSize())) {
+      if (different != (v < 5 && v != 3 && n >= 5) || (different && fast.e.getSize() >= base.e.getSize())) {
         std::fprintf(stderr,"vector selection mismatch n=%d shape=%d old=%zu new=%zu\n",
                      n,shape,base.e.getSize(),fast.e.getSize());
         return 1;
@@ -610,8 +610,8 @@ static int ExerciseVectors(const Run& bridge) {
                   samples[0][trials/2],samples[1][trials/2]);
     }
   }
-  if (changed != 80 || !saved) return 1;
-  std::printf("PASS plugin vector inputs 80 shorter, 48 unchanged, 16384 states, 2048 references, %u bytes saved\n",saved);
+  if (changed != 48 || !saved) return 1;
+  std::printf("PASS plugin vector inputs 48 shorter, 80 unchanged, 16384 states, 2048 references, %u bytes saved\n",saved);
   return 0;
 }
 
@@ -639,6 +639,13 @@ int main(int argc, char** argv) {
         for(int variant=0;variant<4;++variant) {
           Native base(Kernel(group),width,variant,movbe,false);
           Native candidate(Kernel(group),width,variant,movbe,true);
+          const bool original = width < 5 &&
+              (group == kReads || group == kWrites || group == kSingle);
+          if (candidate.SameCode(base) != original) {
+            std::fprintf(stderr,"short policy mismatch %s %d %d %d\n",
+                         names[group],width,variant,movbe);
+            return 1;
+          }
           if (group == kReads || group == kWrites ||
               group == kLoad32 || group == kStore32) {
             Native no_memory(Kernel(group),width,variant,movbe,true,false);
@@ -709,5 +716,5 @@ int main(int argc, char** argv) {
   std::printf("PASS memory policy 32 short groups byte-identical, 64 double and 96 single optimized\n");
   std::printf("PASS Xenia Emit %u code pairs, %u changed, %u full state comparisons\n",pairs,changed,inputs);
   std::printf("PASS %u independent reference cases, both builds\n",oracle);
-  return changed==pairs ? 0 : 2;
+  return pairs == 480 && changed == 432 ? 0 : 2;
 }

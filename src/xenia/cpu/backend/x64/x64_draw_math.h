@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "xenia/cpu/backend/x64/x64_condition_branch.h"
+#include "xenia/cpu/hir/block.h"
 
 namespace xe::cpu::backend::x64::draw_math {
 
@@ -70,6 +71,31 @@ bool TryStoreConditions(Emitter& e, const Instr* first, const Instr** after) {
 // full VR write and its source marker in this block. No intervening call,
 // branch, partial write, spill, instrumentation or guest memory operation.
 struct AdjacentInput {
+  // This is a profitability check, not a substitute for the exact adjacent
+  // use test. A short block or clobbering the shared input can erase the
+  // benefit of keeping XMM0 live. Inspect a block only on its first match.
+  bool Stable(const Block* block, uint32_t offset) {
+    constexpr size_t start = offsetof(ppc::PPCContext, v);
+    static_assert(sizeof(ppc::PPCContext::v) == 128 * 16);
+    if (!block || offset - start >= 128 * 16 || (offset & 15)) return false;
+    if (block != examined) {
+      written.fill(0);
+      examined = block;
+      sources = 0;
+      for (const auto* i = block->instr_head; i; i = i->next) {
+        if (i->opcode->num == OPCODE_SOURCE_OFFSET) ++sources;
+        if (i->opcode->num != OPCODE_STORE_CONTEXT) continue;
+        const auto slot = (i->src1.offset - start) / 16;
+        if (slot < 128) written[slot / 64] |= uint64_t(1) << (slot & 63);
+      }
+    }
+    const auto slot = (offset - start) / 16;
+    return sources >= 5 &&
+           !(written[slot / 64] & (uint64_t(1) << (slot & 63)));
+  }
+  const Block* examined = nullptr;
+  std::array<uint64_t, 2> written{};
+  uint32_t sources = 0;
   const Instr* expected = nullptr;
   uint32_t slot = 0;
   uint32_t reused = 0;
@@ -223,7 +249,8 @@ class Vectors {
             marker->opcode->num == OPCODE_SOURCE_OFFSET && !marker->flags &&
             !marker->backend_flags && marker->next &&
             marker->next->block == op->block &&
-            marker->next->opcode->num == OPCODE_LOAD_CONTEXT) {
+            marker->next->opcode->num == OPCODE_LOAD_CONTEXT &&
+            input->Stable(op->block, keys[0])) {
           input->expected = marker->next;
           input->slot = keys[0];
         }

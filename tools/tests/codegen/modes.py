@@ -9,7 +9,7 @@ def read(path, vectors):
     text = Path(path).read_text()
     expected = "PASS Xenia mode stress 32 code pairs, 4096 full states, 512 reference cases"
     if vectors:
-        if "PASS plugin vector inputs 80 shorter, 48 unchanged, 16384 states, 2048 references, " not in text:
+        if "PASS plugin vector inputs 48 shorter, 80 unchanged, 16384 states, 2048 references, " not in text:
             raise ValueError("Vector checks did not finish")
     elif expected not in text or "PASS mode policy 28 mixed functions byte-identical, 4 uniform optimized" not in text:
         raise ValueError("Mode checks did not finish")
@@ -21,7 +21,7 @@ def read(path, vectors):
                 raise ValueError("Duplicate case or invalid time")
             results[key] = float(before), float(after)
     if vectors:
-        cases = {(i, v, n) for i in range(4) for v in range(5) for n in (4, 8, 12, 16)}
+        cases = {(i, v, n) for i in range(4) for v in (0, 1, 2, 4) for n in (8, 12, 16)}
     else:
         cases = {(i, v, r) for i in range(8) for v in range(4) for r in (0, 5, 10, 15)}
     if results.keys() != cases:
@@ -39,7 +39,7 @@ if __name__ == "__main__":
         before, after = (statistics.median(run[key][i] for run in runs) for i in (0, 1))
         print("VECTOR_CASE" if vectors else "MODE_CASE", *key, before, after, round(100 * (after/before - 1), 2))
     if vectors:
-        print("PASS plugin vector inputs 80 shorter, 48 unchanged, 16384 states, 2048 references")
+        print("PASS plugin vector inputs 48 shorter, 80 unchanged, 16384 states, 2048 references")
         sys.exit(0)
     print("PASS mode policy 28 mixed functions byte-identical, 4 uniform optimized")
     print("PASS Xenia mode stress 32 code pairs, 4096 full states, 512 reference cases")
