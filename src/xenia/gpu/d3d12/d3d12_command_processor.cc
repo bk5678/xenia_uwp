@@ -10,6 +10,7 @@
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 
 #include "xenia/gpu/d3d12/indirect_command.h"
+#include "xenia/gpu/d3d12/register_patch.h"
 
 #include "xenia/gpu/pm4_draw_stream.h"
 
@@ -2145,14 +2146,27 @@ void D3D12CommandProcessor::WriteShaderConstantsFromMem(
       start_index < RegisterFile::kRegisterCount &&
       num_registers <= RegisterFile::kRegisterCount - start_index) {
     auto* dest = &register_file_->values[start_index];
-    const auto update = draw_stream_enabled_
-                            ? DrawStream::Replace(dest, base, num_registers)
-                            : DrawStream::Update::kUnsupported;
-    installed = update == DrawStream::Update::kChanged;
-    if (!installed && (update == DrawStream::Update::kSame ||
-                       RepeatedShaderWords(dest, base, num_registers))) {
-      ++repeated_constants_;
-      return;
+    if (stream_context_ && num_registers <= RegisterPatch::kMaximum &&
+        (num_registers >= 9 || num_registers == 5 || num_registers == 7)) {
+      const auto patch = RegisterPatch::Apply(dest, base, num_registers);
+      if (!patch.count) {
+        ++repeated_constants_;
+        return;
+      }
+      installed = true;
+      trimmed_shader_words_ += num_registers - patch.count;
+      start_index += patch.first;
+      num_registers = patch.count;
+    } else {
+      const auto update = draw_stream_enabled_
+                              ? DrawStream::Replace(dest, base, num_registers)
+                              : DrawStream::Update::kUnsupported;
+      installed = update == DrawStream::Update::kChanged;
+      if (!installed && (update == DrawStream::Update::kSame ||
+                         RepeatedShaderWords(dest, base, num_registers))) {
+        ++repeated_constants_;
+        return;
+      }
     }
   }
   if (frame_open_ && num_registers) {
@@ -2179,6 +2193,19 @@ XE_FORCEINLINE
 void D3D12CommandProcessor::WriteBoolLoopFromMem(uint32_t start_index,
                                                  uint32_t* base,
                                                  uint32_t num_registers) {
+  if (stream_context_ && num_registers &&
+      num_registers <= RegisterPatch::kMaximum &&
+      start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+      start_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31 + 1 - num_registers) {
+    const auto patch = RegisterPatch::Apply(
+        &register_file_->values[start_index], base, num_registers);
+    if (patch.count) {
+      cbuffer_binding_bool_loop_.up_to_date = false;
+    } else {
+      ++repeated_controls_;
+    }
+    return;
+  }
   cbuffer_binding_bool_loop_.up_to_date = false;
   copy_and_swap_32_unaligned(&register_file_->values[start_index], base,
                              num_registers);
@@ -2209,14 +2236,27 @@ void D3D12CommandProcessor::WriteFetchFromMem(uint32_t start_index,
       start_index < RegisterFile::kRegisterCount &&
       num_registers <= RegisterFile::kRegisterCount - start_index) {
     auto* dest = &register_file_->values[start_index];
-    const auto update = draw_stream_enabled_
-                            ? DrawStream::Replace(dest, base, num_registers)
-                            : DrawStream::Update::kUnsupported;
-    installed = update == DrawStream::Update::kChanged;
-    if (!installed && (update == DrawStream::Update::kSame ||
-                       RepeatedShaderWords(dest, base, num_registers))) {
-      ++repeated_fetches_;
-      return;
+    if (stream_context_ && num_registers <= RegisterPatch::kMaximum &&
+        num_registers > 6) {
+      const auto patch = RegisterPatch::Apply(dest, base, num_registers);
+      if (!patch.count) {
+        ++repeated_fetches_;
+        return;
+      }
+      installed = true;
+      trimmed_shader_words_ += num_registers - patch.count;
+      start_index += patch.first;
+      num_registers = patch.count;
+    } else {
+      const auto update = draw_stream_enabled_
+                              ? DrawStream::Replace(dest, base, num_registers)
+                              : DrawStream::Update::kUnsupported;
+      installed = update == DrawStream::Update::kChanged;
+      if (!installed && (update == DrawStream::Update::kSame ||
+                         RepeatedShaderWords(dest, base, num_registers))) {
+        ++repeated_fetches_;
+        return;
+      }
     }
   }
   InvalidateFetchWords(start_index, num_registers);
@@ -2387,10 +2427,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (session != waw_session_ || report != waw_reporting_) {
     waw_session_ = session;
     waw_window_ = {};
+    waw_edges_ = {};
     waw_work_.Reset();
     frame_activity::Take();
     inherited_contexts_ = audited_contexts_ = 0;
     preserved_fetches_ = avoided_uploads_ = 0;
+    retained_contexts_ = trimmed_shader_words_ = repeated_controls_ = 0;
     waw_cadence_.Reset();
     display::Feedback().Set(session, 0, display::kTick);
     deferred_command_list_.ConsumeIndirectStats();
@@ -2484,6 +2526,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     const bool complete = waw_window_.AddTimedSwap(
         now, per_swap.uploads, per_swap.uploaded_pages);
     const auto& deadline = waw_window_.deadline;
+    waw_edges_.Record(deadline.report.count);
     waw_work_.Record(deadline.report.count, waw_window_.draws,
                      frame_activity::Take());
     auto& feedback = display::Feedback();
@@ -2685,14 +2728,19 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              copies.decisions, copies.wins, copies.median_old, copies.median_new,
              selected_lengths, copies.skipped);
       XELOGI("WAW_CONTEXT end={} enabled={} inherited={} checked={} disabled={} "
-             "mmio={} untouched_writes={} avoided_fetches={}",
+             "mmio={} untouched_writes={} avoided_fetches={} "
+             "retained={} trimmed_words={} control_repeats={}",
              deadline.interval, uint32_t(stream_context_), inherited_contexts_,
              audited_contexts_, uint32_t(stream_context_failed_),
              uint32_t(graphics_system_->has_context_mmio()),
-             preserved_fetches_, avoided_uploads_);
+             preserved_fetches_, avoided_uploads_, retained_contexts_,
+             trimmed_shader_words_, repeated_controls_);
       inherited_contexts_ = audited_contexts_ = 0;
       preserved_fetches_ = avoided_uploads_ = 0;
+      retained_contexts_ = trimmed_shader_words_ = repeated_controls_ = 0;
       const auto& strict = deadline.report;
+      XELOGI("WAW_EDGE end={} width={} height={} mask={}", deadline.interval,
+             frontbuffer_width, frontbuffer_height, waw_edges_.Mask());
       XELOGI("WAW_WORK end={} activity={} draws={}", deadline.interval,
              waw_work_.Activity(), waw_work_.Draws());
       waw_work_.Reset();
@@ -5333,6 +5381,10 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   scissor_rect.top = LONG(scissor.offset[1]);
   scissor_rect.right = LONG(scissor.offset[0] + scissor.extent[0]);
   scissor_rect.bottom = LONG(scissor.offset[1] + scissor.extent[1]);
+  if (waw_reporting_) {
+    waw_edges_.current.Clip(viewport.TopLeftX, viewport.Width, viewport.Height,
+                            scissor_rect.left, scissor_rect.right);
+  }
   SetScissorRect(scissor_rect);
 
   if (render_target_cache_->GetPath() ==
@@ -7406,8 +7458,15 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
         // Decode has already rejected cross-bank and special writes.
         LogRegisterSets(first, data, words);
         if (first < 0x4000) {
-          context.Write(first, words);
           auto* dest = &register_file_->values[first];
+          if (stream_context_ && words <= RegisterPatch::kMaximum &&
+              context.Watching(first, words)) {
+            const auto patch = RegisterPatch::Apply(dest, data, words);
+            if (patch.count) context.Write(first + patch.first, patch.count);
+            retained_contexts_ += !patch.count;
+            return;
+          }
+          context.Write(first, words);
           if (words == 1) {
             dest[0] = xe::byte_swap(data[0]);
           } else if (words == 2) {

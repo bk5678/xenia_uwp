@@ -1360,6 +1360,13 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
     return false;
   }
 
+  if (resolve_info.copy_dest_extent_length) {
+    if (auto* sample = command_processor_.GetFrameEdges()) {
+      sample->Copy(resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 * 32u,
+                   resolve_info.coordinate_info.width_div_8 * 8u,
+                   resolve_info.height_div_8 * 8u);
+    }
+  }
   if (copy_dest_info_out) {
     // The destination format in it is normalized by GetResolveInfo to the
     // xenos::TextureFormat actually used for the copy (in particular, the
@@ -6607,6 +6614,10 @@ void D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base,
 
   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows,
                                  dump_pitch, dump_rectangles_);
+  auto* edges = (dump_row_length_used >= 16 && dump_rows >= 8 &&
+                 !(dump_row_length_used % 16) && dump_pitch >= dump_row_length_used)
+                    ? command_processor_.GetFrameEdges() : nullptr;
+  FrameEdges::Tiles columns(dump_row_length_used, dump_pitch);
   if (dump_rectangles_.empty()) {
     return;
   }
@@ -6782,6 +6793,8 @@ void D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base,
         rectangle.GetDispatches(dump_pitch, dump_row_length_used, dispatches);
     for (uint32_t i = 0; i < dispatch_count; ++i) {
       const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
+      if (edges) columns.Add(dispatch.offset, dispatch.width_tiles,
+                             dispatch.height_tiles);
       offsets.dispatch_first_tile = dump_base + dispatch.offset;
       if (last_offsets != offsets) {
         last_offsets = offsets;
@@ -6807,6 +6820,7 @@ void D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base,
     }
     MarkEdramBufferModified();
   }
+  if (edges) edges->Count(columns);
 }
 
 }  // namespace d3d12

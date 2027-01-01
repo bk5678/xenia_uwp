@@ -81,6 +81,10 @@ jobs:
           draw_constant_copy_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DXBYAK_ENABLE_OMITTED_OPERAND /I. /Isrc /Ithird_party\llvm\include tools\tests\x64_float_conditions_test.cc /Fe:x64_float_conditions_test.exe || exit /b 1
           x64_float_conditions_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DXBYAK_ENABLE_OMITTED_OPERAND /I. /Isrc /Ithird_party\llvm\include tools\tests\x64_draw_math_test.cc /Fe:x64_draw_math_test.exe || exit /b 1
+          x64_draw_math_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DXBYAK_ENABLE_OMITTED_OPERAND /I. /Isrc /Ithird_party\llvm\include tools\tests\x64_accumulator_test.cc /Fe:x64_accumulator_test.exe || exit /b 1
+          x64_accumulator_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\stream_upload_window_test.cc /Fe:stream_upload_window_test.exe || exit /b 1
           stream_upload_window_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\upload_watch_test.cc /Fe:upload_watch_test.exe || exit /b 1
@@ -89,6 +93,8 @@ jobs:
           guest_frame_budget_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc /Ithird_party\llvm\include tools\tests\stream_context_test.cc /Fe:stream_context_test.exe || exit /b 1
           stream_context_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc /Ithird_party\llvm\include tools\tests\register_patch_test.cc /Fe:register_patch_test.exe || exit /b 1
+          register_patch_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\geometry_upload_test.cc /Fe:geometry_upload_test.exe || exit /b 1
           geometry_upload_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\bound_triangle_test.cc /Fe:bound_triangle_test.exe || exit /b 1

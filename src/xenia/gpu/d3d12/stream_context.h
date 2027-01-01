@@ -45,6 +45,9 @@ class StreamContext {
     if (count > 64 - bits) return true;
     return ((watched_[i >> 6] >> bits) & (~uint64_t(0) >> (64 - count))) != 0;
   }
+  bool Watching(uint32_t first, uint32_t count) const {
+    return valid_ && Relevant(first, count);
+  }
   void Write(uint32_t first, uint32_t count) {
     if (valid_ && Relevant(first, count)) valid_ = false;
   }

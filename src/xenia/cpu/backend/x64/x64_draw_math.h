@@ -63,7 +63,8 @@ bool TryStoreConditions(Emitter& e, const Instr* first, const Instr** after) {
 
 // The x64 allocator assigns XMM4..XMM15 to values. Track only sequences
 // known to leave each other allocated XMM intact. Do not change HIR, spill
-// decisions, source offsets, context stores or guest address accesses.
+// decisions, source offsets or guest address accesses. The accumulator
+// path may omit an unobservable intermediate context store in full mode.
 class Vectors {
  public:
   void Clear() {
@@ -71,6 +72,64 @@ class Vectors {
       saved_.fill({});
       active_ = false;
     }
+  }
+
+  // PPC vector accumulators frequently write the result and then immediately
+  // read it back for the next multiply or add. Elide the first store only
+  // when the entire operation and the replacing store are already known.
+  // The next STORE_CONTEXT is left for the regular emitter or another match.
+  // No memory access except whole VR slots, branches, calls, debug hooks,
+  // additional consumers of the loads or cross-block forwarding.
+  template <typename Emitter, typename Prepare>
+  bool TryAccumulator(Emitter& e, const Instr* store, const Instr** after,
+                      Prepare prepare) {
+    if (store->opcode->num != OPCODE_STORE_CONTEXT || store->flags ||
+        store->backend_flags || !IsVectorSlot(store) ||
+        !Reg(store->src2.value)) {
+      return false;
+    }
+    const auto* begin = store->next;
+    const Instr* marker = nullptr;
+    if (begin && begin->opcode->num == OPCODE_SOURCE_OFFSET) {
+      if (begin->block != store->block || begin->flags || begin->backend_flags) {
+        return false;
+      }
+      marker = begin;
+      begin = begin->next;
+    }
+    const Instr* op = begin;
+    bool reads_previous = false;
+    unsigned loads = 0;
+    while (op && op->opcode->num == OPCODE_LOAD_CONTEXT && loads < 3) {
+      reads_previous |= op->src1.offset == store->src1.offset;
+      ++loads;
+      op = op->next;
+    }
+    if (!reads_previous || loads < 2 || !op || op->block != store->block ||
+        !begin || begin->block != store->block) {
+      return false;
+    }
+    const auto* next_store = op->next;
+    if (!next_store || next_store->block != store->block ||
+        next_store->opcode->num != OPCODE_STORE_CONTEXT ||
+        next_store->flags || next_store->backend_flags ||
+        next_store->src1.offset != store->src1.offset ||
+        next_store->src2.value != op->dest) {
+      return false;
+    }
+
+    // Keep the actual tracker untouched until the arithmetic matcher has
+    // validated every operand, use, type and source slot. Track invalidates
+    // every old alias of this slot, even if the result reuses a source XMM.
+    Vectors candidate = *this;
+    candidate.Track(store, store->next);
+    if (!candidate.TryArithmetic(e, begin, after, [&](bool mul_add) {
+          return prepare(mul_add, marker);
+        })) {
+      return false;
+    }
+    *this = candidate;
+    return true;
   }
 
   // Fold complete VR reads immediately followed by one arithmetic operation.

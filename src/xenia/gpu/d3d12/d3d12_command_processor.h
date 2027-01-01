@@ -23,6 +23,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/display_cadence.h"
 #include "xenia/base/frame_activity.h"
+#include "xenia/gpu/d3d12/frame_edges.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
 #include "xenia/gpu/d3d12/d3d12_primitive_processor.h"
@@ -75,6 +76,10 @@ class D3D12CommandProcessor final : public CommandProcessor {
   explicit D3D12CommandProcessor(D3D12GraphicsSystem* graphics_system,
                                  kernel::KernelState* kernel_state);
   ~D3D12CommandProcessor();
+
+  FrameEdges* GetFrameEdges() {
+    return waw_reporting_ ? &waw_edges_.current : nullptr;
+  }
 
   void ClearCaches() override;
 
@@ -254,6 +259,9 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t audited_contexts_ = 0;
   uint64_t preserved_fetches_ = 0;
   uint64_t avoided_uploads_ = 0;
+  uint64_t retained_contexts_ = 0;
+  uint64_t trimmed_shader_words_ = 0;
+  uint64_t repeated_controls_ = 0;
   bool fetch_written_ = false;
   bool draw_stream_enabled_ = false;
   uint64_t stream_draws_read_ = 0;
@@ -608,6 +616,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t waw_session_ = 0;
   GuestSwapWindow waw_window_;
   frame_activity::Work<GuestSwapWindow::kIntervals> waw_work_;
+  EdgeWindow<GuestSwapWindow::kIntervals> waw_edges_;
   display::Cadence waw_cadence_;
   bool waw_reporting_ = false;
   bool waw_cpu_baseline_valid_ = false;

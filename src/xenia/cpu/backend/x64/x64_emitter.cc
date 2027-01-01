@@ -51,6 +51,9 @@ DECLARE_bool(no_round_to_single);
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
             "War. Requires waw_cpu_branches. Restart to change.", "CPU");
+DEFINE_bool(waw_vector_chains, true,
+            "Forward adjacent VMX accumulators in WaW full guest math mode. "
+            "Restart to change.", "CPU");
 DEFINE_bool(debugprint_trap_log, false,
             "Log debugprint traps to the active debugger", "CPU");
 DEFINE_bool(ignore_undefined_externs, true,
@@ -296,6 +299,9 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 #endif
   address_sum_ = nullptr;
   fast_mode_checks_ = guest_math;
+  const bool join_vmx = guest_math && ppc_builder->optimize_integer_branches() &&
+                        cvars::waw_vector_chains;
+  uint32_t joined_vmx = 0;
   uint32_t word_sites = 0, fcmp_sites = 0;
   draw_math::Vectors vectors;
   uint32_t scalar_sites = 0, narrow_sites = 0;
@@ -389,6 +395,19 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
           instr = new_tail;
           continue;
         }
+        if (join_vmx && instr->opcode->num == hir::OPCODE_STORE_CONTEXT &&
+            vectors.TryAccumulator(*this, instr, &new_tail,
+                [this](bool mul_add, const Instr* marker) {
+                  if (mul_add && IsFeatureEnabled(kX64EmitFMA)) return false;
+                  if (marker) MarkSourceOffset(marker);
+                  ChangeMxcsrMode(MXCSRMode::Vmx);
+                  return true;
+                })) {
+          ++joined_vmx;
+          ++arithmetic_sites;
+          instr = new_tail;
+          continue;
+        }
         if (vectors.TryArithmetic(*this, instr, &new_tail, [this](bool mul_add) {
               if (mul_add && IsFeatureEnabled(kX64EmitFMA)) return false;
               ChangeMxcsrMode(MXCSRMode::Vmx);
@@ -447,6 +466,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     const auto n = total.fetch_add(fcmp_sites, std::memory_order_relaxed);
     if (!n || (n >> 12) != ((n + fcmp_sites) >> 12)) {
       XELOGI("PPC: combined FP conditions={}", n + fcmp_sites);
+    }
+  }
+  if (joined_vmx) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(joined_vmx, std::memory_order_relaxed);
+    if (!n || (n >> 12) != ((n + joined_vmx) >> 12)) {
+      XELOGI("PPC: VMX accumulator sites={}", n + joined_vmx);
     }
   }
   if (arithmetic_sites) {
