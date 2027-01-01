@@ -17,6 +17,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
+#include "xenia/cpu/backend/x64/x64_numeric_stream.h"
 #include "xenia/cpu/backend/x64/x64_op.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
@@ -1148,6 +1149,38 @@ static bool IsPossibleMMIOInstruction(X64Emitter& e, const hir::Instr* i) {
   auto flags = guest_module->GetInstructionAddressFlags(guestaddr);
 
   return flags && flags->accessed_mmio;
+}
+
+uint32_t X64Emitter::TryNumericStream(const hir::Instr* first,
+                                      const hir::Instr** after) {
+  switch (first->opcode->num) {
+    case hir::OPCODE_ADD:
+    case hir::OPCODE_SUB:
+      if (!first->dest || first->dest->type != hir::INT64_TYPE ||
+          !first->src2.value || !first->src2.value->IsConstant()) return 0;
+      break;
+    case hir::OPCODE_LOAD_CONTEXT:
+      if (!first->dest || first->dest->type != hir::FLOAT64_TYPE) return 0;
+      break;
+    case hir::OPCODE_LOAD:
+    case hir::OPCODE_CAST:
+    case hir::OPCODE_CONVERT:
+      break;
+    default:
+      return 0;
+  }
+  if (cvars::emit_inline_mmio_checks || IsTracingData() ||
+      cvars::elide_e0_check || xe::memory::allocation_granularity() <= 4096)
+    return 0;
+  numeric_stream::Run run;
+  if (!run.Plan(first, GPR_COUNT, XMM_COUNT, [&](const hir::Instr* mem) {
+        return IsPossibleMMIOInstruction(*this, mem);
+      })) return 0;
+  if (run.lanes[0].single) ChangeMxcsrMode(MXCSRMode::Fpu);
+  numeric_stream::Emit(*this, run, IsFeatureEnabled(kX64EmitMovbe),
+                       [](X64Emitter& e) { Do0x1000Add(e, e.edx); });
+  *after = run.after;
+  return run.count;
 }
 
 bool X64Emitter::TryAddressAdd(const hir::Instr* add) {

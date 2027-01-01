@@ -51,6 +51,14 @@ DECLARE_bool(no_round_to_single);
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
             "War. Requires waw_cpu_branches. Restart to change.", "CPU");
+DEFINE_bool(waw_dot_streams, true,
+            "Reuse VMX inputs shared by adjacent WaW dot products without "
+            "changing precision. Requires waw_guest_math. Restart to change.",
+            "CPU");
+DEFINE_bool(waw_numeric_streams, true,
+            "Share checked effective addresses across WaW floating-point "
+            "loads and stores. Requires waw_guest_math. Restart to change.",
+            "CPU");
 DEFINE_bool(waw_vector_chains, true,
             "Forward adjacent VMX accumulators in WaW full guest math mode. "
             "Restart to change.", "CPU");
@@ -301,6 +309,12 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   fast_mode_checks_ = guest_math;
   const bool join_vmx = guest_math && ppc_builder->optimize_integer_branches() &&
                         cvars::waw_vector_chains;
+  const bool numeric_streams = guest_math &&
+                               ppc_builder->optimize_integer_branches() &&
+                               cvars::waw_numeric_streams;
+  const bool dot_streams = guest_math && cvars::waw_dot_streams;
+  uint32_t dot_reuses = 0;
+  uint32_t numeric_sites = 0;
   uint32_t joined_vmx = 0;
   uint32_t word_sites = 0, fcmp_sites = 0;
   draw_math::Vectors vectors;
@@ -365,6 +379,16 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
           instr = new_tail;
           continue;
         }
+        if (numeric_streams && numeric_sites < 256 && instr->prev &&
+            (instr->prev->opcode->num == hir::OPCODE_SOURCE_OFFSET ||
+             instr->prev->opcode->num == hir::OPCODE_LOAD_CONTEXT)) {
+          if (auto n = TryNumericStream(instr, &new_tail)) {
+            numeric_sites += n;
+            vectors.Clear();
+            instr = new_tail;
+            continue;
+          }
+        }
         if ((instr->opcode->num == hir::OPCODE_ADD ||
              instr->opcode->num == hir::OPCODE_SUB) && TryAddressAdd(instr)) {
           ++word_sites;
@@ -408,6 +432,16 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
           instr = new_tail;
           continue;
         }
+        if (dot_streams && instr->opcode->num == hir::OPCODE_LOAD_CONTEXT &&
+            instr->dest && instr->dest->type == hir::VEC128_TYPE &&
+            instr->next && instr->next->next &&
+            (instr->next->next->opcode->num == hir::OPCODE_DOT_PRODUCT_3 ||
+             instr->next->next->opcode->num == hir::OPCODE_DOT_PRODUCT_4) &&
+            TryDotStream(instr, &new_tail, dot_reuses)) {
+          vectors.Clear();
+          instr = new_tail;
+          continue;
+        }
         if (vectors.TryArithmetic(*this, instr, &new_tail, [this](bool mul_add) {
               if (mul_add && IsFeatureEnabled(kX64EmitFMA)) return false;
               ChangeMxcsrMode(MXCSRMode::Vmx);
@@ -444,6 +478,20 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (dot_reuses) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(dot_reuses, std::memory_order_relaxed);
+    if (!n || (n >> 9) != ((n + dot_reuses) >> 9)) {
+      XELOGI("PPC: reused VMX dot operands={}", n + dot_reuses);
+    }
+  }
+  if (numeric_sites) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(numeric_sites, std::memory_order_relaxed);
+    if (!n || (n >> 10) != ((n + numeric_sites) >> 10)) {
+      XELOGI("PPC: grouped floating memory sites={}", n + numeric_sites);
+    }
+  }
   if (word_sites) {
     static std::atomic<uint32_t> total{0};
     const auto n = total.fetch_add(word_sites, std::memory_order_relaxed);

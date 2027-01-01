@@ -30,6 +30,7 @@
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/threading.h"
+#include "xenia/cpu/backend/x64/x64_dot_stream.h"
 #include "xenia/cpu/backend/x64/x64_emitter.h"
 #include "xenia/cpu/backend/x64/x64_op.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
@@ -2387,6 +2388,24 @@ static void EmitDotProductResult(X64Emitter& e, const EmitArgType& i) {
   e.jae(exceptional_result, X64Emitter::T_NEAR);
   e.vshufps(i.dest, e.xmm1, e.xmm1, 0);
   e.L(done);
+}
+
+bool X64Emitter::TryDotStream(const hir::Instr* first, const hir::Instr** after,
+                               uint32_t& reuses) {
+  dot_stream::Run run;
+  if (!run.Plan(first)) return false;
+  ChangeMxcsrMode(MXCSRMode::Vmx);
+  struct Output {
+    Xbyak::Xmm dest;
+  };
+  reuses += dot_stream::Emit(
+      *this, run,
+      [](X64Emitter& e) { return e.GetXmmConstPtr(XMMThreeFloatMask); },
+      [](X64Emitter& e, Xbyak::Xmm dest) {
+        EmitDotProductResult(e, Output{dest});
+      });
+  *after = run.after;
+  return true;
 }
 
 struct DOT_PRODUCT_3_V128

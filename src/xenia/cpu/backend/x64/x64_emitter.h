@@ -314,6 +314,9 @@ class X64Emitter : public Xbyak::CodeGenerator {
   size_t stack_size() const { return stack_size_; }
   SimdDomain DeduceSimdDomain(const hir::Value* for_value);
 
+  bool TryDotStream(const hir::Instr* first, const hir::Instr** after,
+                    uint32_t& reuses);
+  uint32_t TryNumericStream(const hir::Instr* first, const hir::Instr** after);
   bool TryWordAccess(const hir::Instr* first, const hir::Instr** after);
   bool TryAddressAdd(const hir::Instr* add);
   bool IsAddressSum(const hir::Value* value) const {
