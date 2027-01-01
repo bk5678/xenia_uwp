@@ -326,6 +326,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
   uint32_t partial_vector_tables() const { return partial_vector_tables_; }
   void RecordPartialVector() { ++partial_vector_sites_; }
   bool fast_mode_checks() const { return fast_mode_checks_; }
+  bool mode_paths() const { return mode_paths_; }
   void ForgetMxcsrMode() { mxcsr_mode_ = MXCSRMode::Unknown; }
   /*
         returns true if had to load mxcsr. DOT_PRODUCT can use this to skip
@@ -441,6 +442,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
   MXCSRMode mxcsr_mode_ = MXCSRMode::Unknown;
   const hir::Value* address_sum_ = nullptr;
   bool fast_mode_checks_ = false;
+  bool mode_paths_ = false;
   bool direct_links_ = false;
   uint32_t partial_vector_tables_ = 0;
   uint32_t partial_vector_sites_ = 0;

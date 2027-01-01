@@ -434,9 +434,9 @@ void Run() {
     CHECK_HR(cmd->Close());
     return ns;
   };
-  for (UINT row : {96u, 97u, 98u, 99u, 100u, 127u, 128u, 129u, 130u, 131u,
-                   132u, 159u, 160u, 161u, 162u, 163u, 164u, 191u,
-                   0u, 1u, 2u, 3u, 4u, 31u}) {
+  // Measure all 32 view masks for each short length and the full eight.
+  for (UINT index = 0; index < 128; ++index) {
+    const UINT row = (96 + index) % 192;
     std::array<std::array<double, 9>, 4> ns{};
     for (UINT t = 0; t < 9; ++t) {
       for (UINT i = 0; i < 4; ++i) {

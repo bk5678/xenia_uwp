@@ -94,7 +94,7 @@ DEFINE_bool(waw_stream_context, true,
             "Track fixed context writes and fetch coverage in a validated "
             "WaW D3D12 draw stream.", "GPU");
 DEFINE_bool(waw_indirect_tails, true,
-            "WaW only. Seal compatible short runs when this removes at least "
+            "WaW only. Group 5-7 draws without view changes, or when saving "
             "six D3D12 calls. Requires waw_indirect_draws.", "GPU");
 DEFINE_bool(waw_extend_indirect, true,
             "WaW only. Continue adjacent compatible indirect draws within "
@@ -2603,7 +2603,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       const auto range_stats = shared_memory_->ConsumeRangeRequestStats();
       const auto windows = shared_memory_->ConsumeUploadWindowCounts();
       const auto indirect = deferred_command_list_.ConsumeIndirectStats();
-      XELOGI("WAW_FRAME n={} swap_fps={:.2f} p50_ms={:.2f} "
+      XELOGI("WAW_FRAME n={} end={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
              "pending_pipeline_draws={} submission_fence_wait_ms={:.2f} "
              "submission_fence_waits={} query_pool_wait_ms={:.2f} "
@@ -2654,7 +2654,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              "indirect_direct={} indirect_replaced={} indirect_restores={} "
              "indirect_appended={} indirect_bytes={} indirect_spans={} "
              "stream_handoffs={} stream_forwarded={} stream_padding={}",
-             sorted.size(), sorted.size() * 1000.0 /
+             sorted.size(), deadline.interval, sorted.size() * 1000.0 /
              std::max(total, 0.001), (sorted[59] + sorted[60]) * 0.5,
              sorted[113], sorted.back(), waw_window_.draws,
              waw_window_.pending_pipeline_draws,

@@ -47,6 +47,16 @@ struct Site {
 };
 
 static void Reject() {
+  Site tail(0x8000000C, OPCODE_CALL_INDIRECT);
+  tail.b.instr_head = &tail.tail;
+  tail.tail.prev = nullptr;
+  bool no_readers = false;
+  assert(!links::Count(&tail.b, &no_readers) && no_readers);
+  tail.tail.flags = 0;
+  assert(!links::Count(&tail.b, &no_readers) && !no_readers);
+  tail.tail.flags = CALL_TAIL;
+  assert(!links::Count(&tail.b, &no_readers) && no_readers);
+  assert(!links::Count(nullptr, &no_readers) && !no_readers);
   for (Opcode op : {OPCODE_CALL, OPCODE_CALL_TRUE, OPCODE_CALL_INDIRECT,
                     OPCODE_CALL_INDIRECT_TRUE}) {
     for (unsigned v = 0; v < 18; ++v) {
@@ -54,7 +64,8 @@ static void Reject() {
       Site test(0x8FFFFF04, op);
       first.b.next = &test.b;
       test.b.prev = &first.b;
-      assert(links::Count(&first.b) == 2);
+      bool leaf = true;
+      assert(links::Count(&first.b, &leaf) == 2 && !leaf);
       switch (v) {
         case 0: test.tail.flags = 0; break;
         case 1: test.call.flags = CALL_TAIL; break;
@@ -76,7 +87,8 @@ static void Reject() {
                  test.copy.set_constant(UINT64_MAX); break;
         case 17: test.set.backend_flags = 1; break;
       }
-      assert(!links::Count(&first.b));
+      leaf = true;
+      assert(!links::Count(&first.b, &leaf) && !leaf);
     }
   }
 }

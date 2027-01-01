@@ -22,6 +22,9 @@ struct IndirectTriangles {
   static constexpr uint32_t kDraws = 8;
   static constexpr uint32_t kTail = 5;
   static constexpr uint32_t kTailMinimumCallsSaved = 6;
+  static constexpr bool ShortSignature(uint32_t mask, bool tail) {
+    return mask <= 3 || (mask == 4 && !tail) || mask == 8 || mask == 16;
+  }
   static constexpr uint32_t kSlots[] = {0, 1, 2, 5, 6};
   using Views = std::array<uint64_t, 5>;
 
@@ -200,6 +203,9 @@ struct IndirectTriangles {
       const size_t extent = offsets[count] - offsets[0];
       const size_t base = count * (header + sizeof(uint64_t));
       if (extent < base || extent < header + replacement) return false;
+      // A zero-view run has no restore calls or CBV payload. Measurements
+      // that include packing and upload writes favor even five of these.
+      if (!mask) return extent == base;
       const size_t updates = (extent - base) / sizeof(uint64_t);
       return count + updates >= 1u + uint32_t(std::popcount(mask)) +
                                     kTailMinimumCallsSaved;
@@ -212,7 +218,7 @@ struct IndirectTriangles {
     bool PackSmall(const uint8_t* stream, size_t bytes, size_t published,
                    size_t header, const Views& current, Arguments& out,
                    uint32_t& updates, bool tail) const {
-      static_assert(Bits <= 4 && std::popcount(Bits) <= 2);
+      static_assert(Bits < kMasks && (std::popcount(Bits) <= 1 || Bits == 3));
       constexpr auto width = std::popcount(Bits);
       constexpr uint32_t a = Bits ? uint32_t(std::countr_zero(Bits)) : 0u;
       constexpr uint32_t b = Bits == 3 ? 1u : 0u;
@@ -292,8 +298,18 @@ struct IndirectTriangles {
           return PackSmall<3>(stream, bytes, published, header, current, out,
                               updates, tail);
         case 4:
+          // With five to seven pixel-only draws, the generic packer was
+          // faster in all three packing + recording comparisons.
+          if (tail) return Pack(stream, bytes, published, header, current, out,
+                                updates, true);
           return PackSmall<4>(stream, bytes, published, header, current, out,
+                              updates, false);
+        case 8:
+          return PackSmall<8>(stream, bytes, published, header, current, out,
                               updates, tail);
+        case 16:
+          return PackSmall<16>(stream, bytes, published, header, current, out,
+                               updates, tail);
         default:
           return Pack(stream, bytes, published, header, current, out, updates,
                       tail);

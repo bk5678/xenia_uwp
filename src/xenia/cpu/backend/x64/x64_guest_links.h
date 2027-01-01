@@ -47,7 +47,8 @@ inline bool Match(const Instr* set) {
 // slot when every possible reader has its own unconditional definition in
 // the same basic block. No propagation across labels, branches or calls.
 // Tail/return checks still use the incoming link and the original frame.
-inline uint32_t Count(const Block* first) {
+inline uint32_t Count(const Block* first, bool* no_readers = nullptr) {
+  if (no_readers) *no_readers = false;
   uint32_t pairs = 0;
   for (const auto* block = first; block; block = block->next) {
     for (const auto* i = block->instr_head; i; i = i->next) {
@@ -60,6 +61,9 @@ inline uint32_t Count(const Block* first) {
       }
     }
   }
+  // Even an entirely leaf function used to clear the outgoing slot. This
+  // never affects the incoming caller link, non-local returns or unwinding.
+  if (no_readers) *no_readers = first && pairs == 0;
   return pairs;
 }
 

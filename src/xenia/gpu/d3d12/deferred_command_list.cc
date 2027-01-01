@@ -177,7 +177,7 @@ void DeferredCommandList::PackIndirect(
   }
   indirect_stats_.bytes += bytes;
   ++indirect_stats_.groups;
-  if (mask <= 4) {
+  if (IndirectTriangles::ShortSignature(mask, tail)) {
     ++indirect_stats_.small_groups;
     indirect_stats_.small_draws += count;
   }

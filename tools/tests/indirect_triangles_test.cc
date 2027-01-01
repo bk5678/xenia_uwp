@@ -404,7 +404,8 @@ void CheckTails() {
     const uint32_t updates = before.updates;
     const uint32_t roots = uint32_t(std::popcount(mask));
     const auto expected = before.current;
-    const bool saves = n + updates >= 1 + roots + Batch::kTailMinimumCallsSaved;
+    const bool saves = !mask ||
+        n + updates >= 1 + roots + Batch::kTailMinimumCallsSaved;
     assert(pending.mask == mask);
     assert(pending.TailWorthPacking(end * 8, published, header_bytes,
                                     payload_bytes) == saves);
@@ -450,7 +451,8 @@ void CheckTails() {
     BoundTriangle::Execute(&after, following, words, true);
     assert(after.current == before.current && after.calls == before.calls);
     if (saves && ready) {
-      assert(reference_calls >= emitted + Batch::kTailMinimumCallsSaved);
+      assert(reference_calls >= emitted + (mask ? Batch::kTailMinimumCallsSaved
+                                                : Batch::kTail - 1));
       ++eligible;
       direct += reference_calls;
       batched += emitted;
@@ -471,9 +473,10 @@ void CheckTails() {
 static void CheckSmall() {
   std::mt19937_64 rand(90);
   uint32_t accepted = 0, rejected = 0;
-  for (unsigned trial = 0; trial < 180000; ++trial) {
+  constexpr uint32_t masks[] = {0, 1, 2, 3, 4, 8, 16};
+  for (unsigned trial = 0; trial < 252000; ++trial) {
     const uint32_t n = 5 + trial % 4;
-    const uint32_t mask = (trial / 4) % 5;
+    const uint32_t mask = masks[(trial / 4) % 7];
     Batch::Pending pending;
     std::array<uint64_t, 72> input;
     input.fill(0xabcddcba10100101ull);
@@ -485,7 +488,7 @@ static void CheckSmall() {
       input[cursor++] = 0;
       input[cursor++] = BoundTriangle::Draw(1 + rand() % 65535,
                                              rand() % 900000);
-      for (uint32_t j = 0; j < 3; ++j) {
+      for (uint32_t j = 0; j < 5; ++j) {
         if (!(changed & (1u << j))) continue;
         for (uint32_t duplicates = 1u + (rand() % 7u == 1); duplicates; --duplicates) {
           final[j] = (uint64_t(rand() & 0xffffffffu) + 1u) << 8;
@@ -500,7 +503,7 @@ static void CheckSmall() {
     const uint32_t slot = rand() % 5;
     const uint32_t k = rand() % n;
     const uint32_t draw = uint32_t(pending.offsets[k] / 8 + 1);
-    switch ((trial / 20) % 18) {
+    switch ((trial / 28) % 18) {
       case 0: input[draw] &= ~uint64_t(0xffffffffu); break;
       case 1: input[draw] |= 1u << 16; break;
       case 2: input[draw] |= uint64_t(1) << 61; break;

@@ -34,6 +34,7 @@
 #include "xenia/cpu/backend/x64/x64_scalar_folds.h"
 #include "xenia/cpu/backend/x64/x64_function.h"
 #include "xenia/cpu/backend/x64/x64_guest_links.h"
+#include "xenia/cpu/backend/x64/x64_mode_path.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
@@ -53,6 +54,10 @@ DECLARE_bool(no_round_to_single);
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
             "War. Requires waw_cpu_branches. Restart to change.", "CPU");
+DEFINE_bool(waw_mode_paths, true,
+            "WaW only. Reuse the floating-point mode at verified joins "
+            "and test its bit directly. Requires waw_guest_math. Restart to change.",
+            "CPU");
 DEFINE_bool(waw_guest_links, true,
             "WaW only. Pass proven guest call links directly. Requires "
             "waw_guest_math. Restart to change.", "CPU");
@@ -216,13 +221,20 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 #if XE_X64_PROFILER_AVAILABLE == 1
   guest_math = guest_math && !cvars::instrument_call_times;
 #endif
+  bool no_outgoing_readers = false;
   const uint32_t direct_links =
       guest_math && cvars::waw_guest_links &&
               ppc_builder->optimize_integer_branches() &&
               !cvars::enable_host_guest_stack_synchronization
-          ? guest_links::Count(builder->first_block())
+          ? guest_links::Count(builder->first_block(), &no_outgoing_readers)
           : 0;
   direct_links_ = direct_links != 0;
+  const bool skip_outgoing_setup = direct_links_ || no_outgoing_readers;
+  mode_paths_ = guest_math && cvars::waw_mode_paths &&
+                ppc_builder->optimize_integer_branches() &&
+                !cvars::enable_host_guest_stack_synchronization;
+  mode_path::Targets mode_targets;
+  if (mode_paths_) mode_targets.Analyze(builder->first_block());
 
   // Calculate stack size. We need to align things to their natural sizes.
   // This could be much better (sort by type/etc).
@@ -269,7 +281,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 
   code_offsets.prolog_stack_alloc = getSize();
   code_offsets.body = getSize();
-  if (!direct_links_) xor_(eax, eax);
+  if (!skip_outgoing_setup) xor_(eax, eax);
   /*
   * chrispy: removed this, it serves no purpose
   mov(qword[rsp + StackLayout::GUEST_CTX_HOME], GetContextReg());
@@ -277,7 +289,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 
   mov(qword[rsp + StackLayout::GUEST_RET_ADDR], rcx);
 
-  if (!direct_links_) {
+  if (!skip_outgoing_setup) {
     mov(qword[rsp + StackLayout::GUEST_CALL_RET_ADDR], rax);  // 0
   }
 
@@ -347,9 +359,16 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // Body.
   auto block = builder->first_block();
   synchronize_stack_on_next_instruction_ = false;
+  static_assert(unsigned(MXCSRMode::Unknown) == 0 &&
+                unsigned(MXCSRMode::Fpu) == 1 && unsigned(MXCSRMode::Vmx) == 2);
+  uint32_t carried_modes = 0;
   while (block) {
     vectors.Clear();
-    ForgetMxcsrMode();  // at start of block, mxcsr mode is undefined
+    if (mode_paths_ && mode_targets.Agrees(block, unsigned(mxcsr_mode_))) {
+      ++carried_modes;
+    } else {
+      ForgetMxcsrMode();
+    }
 
     // Mark block labels.
     auto label = block->label_head;
@@ -382,6 +401,10 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
       const Instr* new_tail = instr;
       if (fuse_conditions && condition_branch::IsCompare(instr) &&
           condition_branch::TryEmit(*this, instr, &new_tail)) {
+        if (mode_paths_) {
+          mode_targets.Branch(new_tail ? new_tail->prev : block->instr_tail,
+                              unsigned(mxcsr_mode_));
+        }
         // Translation-time coverage only. No counters on the guest path.
         static std::atomic<uint32_t> fused_sites{0};
         const auto count =
@@ -398,6 +421,10 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
             float_conditions::TryEmit(*this, instr, &new_tail, [this]() {
               ChangeMxcsrMode(MXCSRMode::Fpu);
             })) {
+          if (mode_paths_) {
+            mode_targets.Branch(new_tail ? new_tail->prev : block->instr_tail,
+                                unsigned(mxcsr_mode_));
+          }
           ++fcmp_sites;
           vectors.Clear();
           instr = new_tail;
@@ -502,6 +529,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         XELOGE("Unable to process HIR opcode {}", GetOpcodeName(instr->opcode));
         break;
       }
+      if (mode_paths_) mode_targets.Branch(instr, unsigned(mxcsr_mode_));
       if (guest_math) vectors.Track(instr, new_tail);
       instr = new_tail;
     }
@@ -509,6 +537,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (carried_modes) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(carried_modes, std::memory_order_relaxed);
+    if (!n || (n >> 12) != ((n + carried_modes) >> 12)) {
+      XELOGI("PPC: verified FP joins={}", n + carried_modes);
+    }
+  }
   if (direct_links) {
     static std::atomic<uint32_t> total{0};
     const auto n = total.fetch_add(direct_links, std::memory_order_relaxed);
@@ -1928,13 +1963,15 @@ template <bool switching_to_fpu>
 static void ChangeMxcsrModeDynamicHelper(X64Emitter& e) {
   auto flags = e.GetBackendFlagsPtr();
   const bool defer_write = e.fast_mode_checks();
-  if (defer_write) {
+  static_assert(kX64BackendMXCSRModeBit == 0);
+  const bool byte_guard = defer_write && e.mode_paths();
+  if (defer_write && !byte_guard) {
     // BT produces the same carry as BTR/BTS without rewriting the
     // thread's flags on every block that is already in the right mode.
     e.bt(flags, kX64BackendMXCSRModeBit);
-  } else if (switching_to_fpu) {
+  } else if (!defer_write && switching_to_fpu) {
     e.btr(flags, 0);  // bit 0 set to 0 = is fpu mode
-  } else {
+  } else if (!defer_write) {
     e.bts(flags, 0);  // bit 0 set to 1 = is vmx mode
   }
   Xbyak::Label& come_back = e.NewCachedLabel();
@@ -1957,7 +1994,9 @@ static void ChangeMxcsrModeDynamicHelper(X64Emitter& e) {
         }
         e.jmp(come_back, X64Emitter::T_NEAR);
       });
-  if (switching_to_fpu) {
+  if (byte_guard) {
+    mode_path::BranchIfDifferent<switching_to_fpu>(e, flags, reload_bailout);
+  } else if (switching_to_fpu) {
     e.jc(reload_bailout,
          X64Emitter::T_NEAR);  // if carry flag was set, we were VMX mxcsr mode.
   } else {
