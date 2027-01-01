@@ -26,6 +26,7 @@
 #include "xenia/base/profiling.h"
 #include "xenia/base/vec128.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
+#include "xenia/cpu/backend/x64/x64_partial_vectors.h"
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
 #include "xenia/cpu/backend/x64/x64_condition_branch.h"
 #include "xenia/cpu/backend/x64/x64_draw_math.h"
@@ -51,6 +52,9 @@ DECLARE_bool(no_round_to_single);
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
             "War. Requires waw_cpu_branches. Restart to change.", "CPU");
+DEFINE_bool(waw_partial_vectors, true,
+            "WaW only. Use precomputed byte masks for partial VMX transfers. "
+            "Requires waw_guest_math. Restart to change.", "CPU");
 DEFINE_bool(waw_dot_streams, true,
             "Reuse VMX inputs shared by adjacent WaW dot products without "
             "changing precision. Requires waw_guest_math. Restart to change.",
@@ -307,6 +311,11 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 #endif
   address_sum_ = nullptr;
   fast_mode_checks_ = guest_math;
+  partial_vector_sites_ = 0;
+  partial_vector_tables_ = guest_math && cvars::waw_partial_vectors
+                               ? backend_->LookupXMMConstantAddress32(
+                                     XMMVRsqrteTableBase + 1)
+                               : 0;
   const bool join_vmx = guest_math && ppc_builder->optimize_integer_branches() &&
                         cvars::waw_vector_chains;
   const bool numeric_streams = guest_math &&
@@ -478,6 +487,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (partial_vector_sites_) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(partial_vector_sites_, std::memory_order_relaxed);
+    if (!n || (n >> 10) != ((n + partial_vector_sites_) >> 10)) {
+      XELOGI("PPC: table VMX transfers={}", n + partial_vector_sites_);
+    }
+  }
   if (dot_reuses) {
     static std::atomic<uint32_t> total{0};
     const auto n = total.fetch_add(dot_reuses, std::memory_order_relaxed);
@@ -1463,7 +1479,10 @@ void* X64Emitter::FindQwordConstantOffset(uint64_t qwordvalue) {
 }
 // First location to try and place constants.
 static constexpr uintptr_t kConstDataLocation = 0x20000000;
-static constexpr uintptr_t kConstDataSize = sizeof(xmm_consts);
+static_assert(sizeof(xmm_consts) == (XMMVRsqrteTableBase + 1) * 16);
+static constexpr partial_vectors::Tables kPartialVectorTables;
+static constexpr uintptr_t kConstDataSize =
+    sizeof(xmm_consts) + sizeof(kPartialVectorTables);
 
 // Increment the location by this amount for every allocation failure.
 static constexpr uintptr_t kConstDataIncrement = 0x00001000;
@@ -1489,6 +1508,8 @@ uintptr_t X64Emitter::PlaceConstData() {
   assert_zero(reinterpret_cast<uintptr_t>(mem) & ~0x7FFFFFFF);
 
   std::memcpy(mem, xmm_consts, sizeof(xmm_consts));
+  std::memcpy(static_cast<uint8_t*>(mem) + sizeof(xmm_consts),
+              &kPartialVectorTables, sizeof(kPartialVectorTables));
   /*
     set each 32-bit element of the constant XMMVRsqrteTableBase to be the
     address of the start of the constant XMMVRsqrteTableStart this

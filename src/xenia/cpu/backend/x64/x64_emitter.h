@@ -322,6 +322,8 @@ class X64Emitter : public Xbyak::CodeGenerator {
   bool IsAddressSum(const hir::Value* value) const {
     return address_sum_ && value == address_sum_;
   }
+  uint32_t partial_vector_tables() const { return partial_vector_tables_; }
+  void RecordPartialVector() { ++partial_vector_sites_; }
   bool fast_mode_checks() const { return fast_mode_checks_; }
   void ForgetMxcsrMode() { mxcsr_mode_ = MXCSRMode::Unknown; }
   /*
@@ -438,6 +440,8 @@ class X64Emitter : public Xbyak::CodeGenerator {
   MXCSRMode mxcsr_mode_ = MXCSRMode::Unknown;
   const hir::Value* address_sum_ = nullptr;
   bool fast_mode_checks_ = false;
+  uint32_t partial_vector_tables_ = 0;
+  uint32_t partial_vector_sites_ = 0;
 };
 
 }  // namespace x64

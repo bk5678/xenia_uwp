@@ -17,6 +17,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
+#include "xenia/cpu/backend/x64/x64_partial_vectors.h"
 #include "xenia/cpu/backend/x64/x64_numeric_stream.h"
 #include "xenia/cpu/backend/x64/x64_op.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
@@ -299,6 +300,12 @@ RegExp ComputeMemoryAddressOffset(X64Emitter& e, const T& guest,
 
 struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    if (auto table = e.partial_vector_tables()) {
+      e.RecordPartialVector();
+      e.lea(e.rcx, e.ptr[ComputeMemoryAddress(e, i.src1)]);
+      partial_vectors::Load<false>(e, i.dest.reg(), table);
+      return;
+    }
     e.mov(e.edx, 0xf);
 
     e.lea(e.rcx, e.ptr[ComputeMemoryAddress(e, i.src1)]);
@@ -326,6 +333,12 @@ EMITTER_OPCODE_TABLE(OPCODE_LVL, LVL_V128);
 
 struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    if (auto table = e.partial_vector_tables()) {
+      e.RecordPartialVector();
+      e.lea(e.rcx, e.ptr[ComputeMemoryAddress(e, i.src1)]);
+      partial_vectors::Load<true>(e, i.dest.reg(), table);
+      return;
+    }
     Xbyak::Label endpoint{};
     // todo: bailout instead? dont know how frequently the zero skip happens
     e.vpxor(i.dest, i.dest);
@@ -356,38 +369,6 @@ struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
 };
 EMITTER_OPCODE_TABLE(OPCODE_LVR, LVR_V128);
 
-// Stores ecx bytes from xmm0 to [rax] without touching adjacent bytes.
-static void EmitPartialVectorStore(X64Emitter& e) {
-  Xbyak::Label skip_8, skip_4, skip_2, done;
-
-  e.vmovq(e.r8, e.xmm0);
-  e.test(e.ecx, 8);
-  e.jz(skip_8);
-  e.mov(e.qword[e.rax], e.r8);
-  e.add(e.rax, 8);
-  e.vpextrq(e.r8, e.xmm0, 1);
-  e.L(skip_8);
-
-  e.test(e.ecx, 4);
-  e.jz(skip_4);
-  e.mov(e.dword[e.rax], e.r8d);
-  e.add(e.rax, 4);
-  e.shr(e.r8, 32);
-  e.L(skip_4);
-
-  e.test(e.ecx, 2);
-  e.jz(skip_2);
-  e.mov(e.word[e.rax], e.r8w);
-  e.add(e.rax, 2);
-  e.shr(e.r8, 16);
-  e.L(skip_2);
-
-  e.test(e.ecx, 1);
-  e.jz(done);
-  e.mov(e.byte[e.rax], e.r8b);
-  e.L(done);
-}
-
 struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     e.lea(e.rax, e.ptr[ComputeMemoryAddress(e, i.src1)]);
@@ -406,7 +387,7 @@ struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
     e.L(partial);
     e.neg(e.ecx);
     e.add(e.ecx, 16);
-    EmitPartialVectorStore(e);
+    partial_vectors::WriteBytes(e);
     e.L(done);
   }
 };
@@ -414,6 +395,12 @@ EMITTER_OPCODE_TABLE(OPCODE_STVL, STVL_V128);
 
 struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    if (e.partial_vector_tables() && !i.src2.is_constant) {
+      e.RecordPartialVector();
+      e.lea(e.rax, e.ptr[ComputeMemoryAddress(e, i.src1)]);
+      partial_vectors::StoreRight(e, i.src2.reg(), e.partial_vector_tables());
+      return;
+    }
     Xbyak::Label skipper{};
     e.mov(e.ecx, 15);
     e.lea(e.rax, e.ptr[ComputeMemoryAddress(e, i.src1)]);
@@ -434,7 +421,7 @@ struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
 
     Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm0);
     e.vpshufb(e.xmm0, src2, e.xmm1);
-    EmitPartialVectorStore(e);
+    partial_vectors::WriteBytes(e);
     e.L(skipper);
   }
 };
@@ -1176,7 +1163,10 @@ uint32_t X64Emitter::TryNumericStream(const hir::Instr* first,
   if (!run.Plan(first, GPR_COUNT, XMM_COUNT, [&](const hir::Instr* mem) {
         return IsPossibleMMIOInstruction(*this, mem);
       })) return 0;
-  if (run.lanes[0].single) ChangeMxcsrMode(MXCSRMode::Fpu);
+  // Single-precision conversions add a second cold path per lane.
+  // The x64 differential benchmark covers both widths, but only the
+  // double path has shown consistent reductions. Keep normal LFS/STFS.
+  if (run.lanes[0].single) return 0;
   numeric_stream::Emit(*this, run, IsFeatureEnabled(kX64EmitMovbe),
                        [](X64Emitter& e) { Do0x1000Add(e, e.edx); });
   *after = run.after;

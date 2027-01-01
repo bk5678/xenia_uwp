@@ -224,12 +224,14 @@ template <bool Mixed, typename Emitter>
 void Convert(Emitter& e, Xbyak::Xmm fp, bool writing) {
   if (writing) {
     e.vucomisd(fp, fp);
-    e.vcvtsd2ss(e.xmm0, fp);
+    // The omitted AVX merge input would depend on the last use of XMM0.
+    // The private result only needs its low dword. Merge from the source.
+    e.vcvtsd2ss(e.xmm0, fp, fp);
     e.vmovd(e.eax, e.xmm0);
   } else {
     e.vmovd(e.xmm0, e.eax);
     e.vucomiss(e.xmm0, e.xmm0);
-    e.vcvtss2sd(fp, e.xmm0);
+    e.vcvtss2sd(fp, e.xmm0, e.xmm0);
   }
   // CVT and MOV preserve the comparison flags. The mixed-address path is
   // itself emitted in the tail, so never enqueue more work from there.
