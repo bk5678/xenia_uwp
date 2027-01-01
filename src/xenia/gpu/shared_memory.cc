@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/shared_memory.h"
+#include "xenia/gpu/geometry_gaps.h"
 #include "xenia/gpu/shared_page_validity.h"
 
 #include "xenia/base/assert.h"
@@ -32,6 +33,7 @@ SharedMemory::~SharedMemory() { ShutdownCommon(); }
 bool SharedMemory::InitializeCommon() {
   geometry_upload_.Reset();
   validated_range_cache_.Clear();
+  footprint_.Begin(false);
   range_request_stats_ = {};
   size_t num_system_page_flags_entries =
       ((kBufferSize >> page_size_log2_) + 63) / 64;
@@ -115,6 +117,7 @@ void SharedMemory::ShutdownCommon() {
   system_page_flags_valid_and_gpu_written_ = nullptr;
   num_system_page_flags_ = 0;
   validated_range_cache_.Clear();
+  footprint_.Begin(false);
   range_request_stats_ = {};
 }
 
@@ -411,31 +414,43 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
 bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
                                       const uint32_t* sizes_dwords,
                                       uint32_t count) {
-  if (!stream_checks_ || count < 2 || count > 8) return false;
+  if (!stream_checks_ || count < 2 || count > GeometryFootprint::kSlots)
+    return false;
   const uint64_t stamp = page_epoch_.Start();
   if (stamp & 1) return false;
-  for (uint32_t i = 0; i < count; ++i) {
-    const uint32_t offset = addresses_dwords[i];
-    const uint32_t size = sizes_dwords[i];
-    if (!size || offset >= kBufferSize / 4 || size > kBufferSize / 4 - offset)
-      return false;
-    const uint32_t start = offset * 4;
-    const uint32_t length = size * 4;
-    const uint32_t first = start >> page_size_log2_;
-    const uint32_t last = (start + length - 1) >> page_size_log2_;
-    if (last - first >= 2048) return false;
-    if (host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX &&
-        !ResidentInOneWord(host_gpu_memory_sparse_allocated_.data(),
-                           first << page_size_log2_ >>
-                               host_gpu_memory_sparse_granularity_log2_,
-                           last << page_size_log2_ >>
-                               host_gpu_memory_sparse_granularity_log2_)) {
+  if (footprint_.enabled()) {
+    static_assert(kBufferSize / 4 == GeometryFootprint::kWords);
+    if (!footprint_.Validate(addresses_dwords, sizes_dwords, count, stamp,
+                             system_page_flags_valid_, geometry_upload_,
+                             range_request_stats_.footprints,
+                             host_gpu_memory_sparse_allocated_.data(),
+                             host_gpu_memory_sparse_granularity_log2_)) {
       return false;
     }
-    // A failed probe still describes real geometry demand, never residency.
-    geometry_upload_.Observe(first, last);
-    if (!SharedPageValidity::CoversSpan(system_page_flags_valid_, first, last)) {
-      return false;
+  } else {
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t offset = addresses_dwords[i];
+      const uint32_t size = sizes_dwords[i];
+      if (!size || offset >= kBufferSize / 4 || size > kBufferSize / 4 - offset)
+        return false;
+      const uint32_t start = offset * 4;
+      const uint32_t length = size * 4;
+      const uint32_t first = start >> page_size_log2_;
+      const uint32_t last = (start + length - 1) >> page_size_log2_;
+      if (last - first >= 2048) return false;
+      if (host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX &&
+          !ResidentInOneWord(host_gpu_memory_sparse_allocated_.data(),
+                             first << page_size_log2_ >>
+                                 host_gpu_memory_sparse_granularity_log2_,
+                             last << page_size_log2_ >>
+                                 host_gpu_memory_sparse_granularity_log2_)) {
+        return false;
+      }
+      // A failed probe still describes real geometry demand, never residency.
+      geometry_upload_.Observe(first, last);
+      if (!SharedPageValidity::CoversSpan(system_page_flags_valid_, first, last)) {
+        return false;
+      }
     }
   }
   if (!page_epoch_.Unchanged(stamp)) return false;
@@ -443,6 +458,63 @@ bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
   range_request_stats_.cache_hits += count;
   range_request_stats_.batch_hits += count;
   return true;
+}
+
+SharedMemory::GeometryFill SharedMemory::FillGeometryGaps(
+    const uint32_t* offsets, const uint32_t* sizes, uint32_t count) {
+  static_assert(GeometryGaps::kPages == kBufferSize / 4096);
+  if (!stream_uploads_ || !stream_checks_ || !reuse_upload_lock_ ||
+      !memory_invalidation_callback_handle_ || page_size_log2_ != 12 ||
+      host_gpu_memory_sparse_granularity_log2_ < 12) {
+    return GeometryFill::kRefused;
+  }
+  auto guard = global_critical_region_.Acquire();
+  GeometryGaps gaps;
+  const auto sparse = host_gpu_memory_sparse_granularity_log2_;
+  auto allocated = [&](uint32_t first, uint32_t last) {
+    return sparse == UINT32_MAX ||
+           (sparse < 32 && ResidentInOneWord(
+               host_gpu_memory_sparse_allocated_.data(),
+               (first << 12) >> sparse, (last << 12) >> sparse));
+  };
+  auto valid = [&](uint32_t block) {
+    return SharedPageValidity::Load(system_page_flags_valid_[block]);
+  };
+  auto readable = [&](uint32_t first, uint32_t last) {
+    for (uint32_t i = first; i <= last; ++i) {
+      if (system_page_flags_valid_and_gpu_written_[i >> 6] &
+          (uint64_t(1) << (i & 63))) return false;
+    }
+    auto access = memory().GetPhysicalHeap()->QueryRangeAccessLocked(
+        guard, first << 12, ((last + 1) << 12) - 1);
+    return access == xe::memory::PageAccess::kReadOnly ||
+           access == xe::memory::PageAccess::kReadWrite;
+  };
+  if (!gaps.Plan(offsets, sizes, count, allocated, valid, readable)) {
+    return GeometryFill::kRefused;
+  }
+  // All original pages are resident. Only copy missing CPU pages. A large
+  // predicted group can still use the existing guarded prefetch path.
+  if (gaps.count == 1 && geometry_upload_.enabled()) {
+    const auto [first, length] = gaps.spans[0];
+    const GeometryUpload::Span span{first, first + length - 1};
+    const uint32_t b = first >> 6;
+    if (geometry_upload_.Plan(span, valid(b),
+                              system_page_flags_valid_and_gpu_written_[b]) !=
+        span) return GeometryFill::kRefused;
+  }
+  ++range_request_stats_.locked_scans;
+  range_request_stats_.requests += count;
+  if (gaps.count) {
+    ++range_request_stats_.uploads;
+    range_request_stats_.uploaded_pages += gaps.pages;
+    // Use the same protection, trace, staging and command ordering as
+    // RequestRange. Never retry as a second draw after an upload error.
+    if (!UploadWithLock(gaps.spans, gaps.count, guard)) {
+      return GeometryFill::kFailed;
+    }
+  }
+  return GeometryFill::kReady;
 }
 
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length,

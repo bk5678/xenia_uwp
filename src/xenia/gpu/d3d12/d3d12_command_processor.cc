@@ -83,6 +83,12 @@ DEFINE_uint32(waw_resident_draws, 0,
 DEFINE_uint32(waw_indirect_draws, 1,
               "WaW only. Group compatible bindless triangle draws on D3D12. "
               "Requires waw_packed_triangles. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_bool(waw_geometry_footprints, true,
+            "WaW only. Reuse proven geometry pages during a stable memory "
+            "generation, with a low-locality fallback.", "GPU");
+DEFINE_bool(waw_geometry_resume, true,
+            "WaW only. Fill small missing geometry ranges on verified indexed "
+            "draws without restarting pipeline preparation.", "GPU");
 DEFINE_bool(waw_stream_context, true,
             "Track fixed context writes and fetch coverage in a validated "
             "WaW D3D12 draw stream.", "GPU");
@@ -2447,6 +2453,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     run_budget_ = {};
     joined_primaries_ = 0;
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
+    geometry_misses_ = geometry_resumed_ = 0;
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
     run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
     stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
@@ -2729,12 +2736,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              selected_lengths, copies.skipped);
       XELOGI("WAW_CONTEXT end={} enabled={} inherited={} checked={} disabled={} "
              "mmio={} untouched_writes={} avoided_fetches={} "
-             "retained={} trimmed_words={} control_repeats={}",
+             "retained={} trimmed_words={} control_repeats={} "
+             "geometry_misses={} geometry_resumed={} footprint_probes={} "
+             "footprint_reused={} footprint_bypassed={}",
              deadline.interval, uint32_t(stream_context_), inherited_contexts_,
              audited_contexts_, uint32_t(stream_context_failed_),
              uint32_t(graphics_system_->has_context_mmio()),
              preserved_fetches_, avoided_uploads_, retained_contexts_,
-             trimmed_shader_words_, repeated_controls_);
+             trimmed_shader_words_, repeated_controls_,
+             geometry_misses_, geometry_resumed_, range_stats.footprints.probes,
+             range_stats.footprints.reused, range_stats.footprints.bypassed);
       inherited_contexts_ = audited_contexts_ = 0;
       preserved_fetches_ = avoided_uploads_ = 0;
       retained_contexts_ = trimmed_shader_words_ = repeated_controls_ = 0;
@@ -2755,6 +2766,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       resident_attempts_ = resident_packets_ = 0;
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
+      geometry_misses_ = geometry_resumed_ = 0;
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
       run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
       stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
@@ -3546,8 +3558,36 @@ bool D3D12CommandProcessor::IssueTrackedDraw(
         if (waw_reporting_ && (++run_serial_ & 255) == 1) {
           audit_run = true;
           ++run_checks_;
-        } else if (shared_memory_->TryUseVertexRanges(
-                       ranges.addresses, ranges.lengths, ranges.count)) {
+        } else {
+          const auto ready = [&] {
+            return shared_memory_->TryUseVertexRanges(
+                ranges.addresses, ranges.lengths, ranges.count);
+          };
+          if (!ready()) {
+            ++geometry_misses_;
+            auto filled = SharedMemory::GeometryFill::kRefused;
+            if (resume_geometry_ && shared_memory_->ReadyForReading() &&
+                barriers_.empty() && !pix_capturing_ &&
+                trace_state_ == TraceState::kDisabled &&
+                !trace_writer_.is_open()) {
+              filled = shared_memory_->FillGeometryGaps(
+                  ranges.addresses, ranges.lengths, ranges.count);
+            }
+            if (filled == SharedMemory::GeometryFill::kFailed) return false;
+            if (filled == SharedMemory::GeometryFill::kReady) {
+              // COPY_DEST must be closed before using the shared index view.
+              // Recheck resources and geometry after releasing the lock.
+              shared_memory_->UseForReading();
+              SubmitBarriers();
+            }
+            if (filled != SharedMemory::GeometryFill::kReady ||
+                !shared_memory_->ReadyForReading() || !barriers_.empty() ||
+                !MatchTriangleRun(regs, index, vs, ps, false) || !ready()) {
+              return IssueGeneralDraw(primitive_type, previous_fixed,
+                                      previous_triangle, false, sample_draw);
+            }
+            ++geometry_resumed_;
+          }
           ++run_budget_.hits;
           if (check_depth && !ps) ++depth_run_hits_;
           const bool ok = DrawTriangleRun(regs, index, vs, ps);
@@ -5003,6 +5043,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // Mixed streams need not contain consecutive register packets. A
     // single write between two indexed draws is common in a depth pass.
     draw_stream_enabled_ = resident_draws_ && cvars::waw_packet_runs == 1;
+    resume_geometry_ = resident_draws_ && triangle_runs_ &&
+                       cvars::waw_geometry_resume;
     stream_context_ = packed_triangles_ && draw_stream_enabled_ &&
                       cvars::waw_stream_context && !stream_context_failed_;
     fetch_written_ = false;
@@ -5077,7 +5119,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
             !cvars::gpu_allow_invalid_upload_range &&
             (cvars::waw_geometry_uploads == 1 ||
              (cvars::waw_geometry_uploads == 2 && waw_reporting_ &&
-              replay_compare_enabled_)));
+              replay_compare_enabled_)),
+        cvars::waw_geometry_footprints && !pix_capturing_);
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {

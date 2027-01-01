@@ -13,6 +13,8 @@
 #include <bit>
 #include <cstdint>
 
+#include "xenia/base/platform.h"
+
 namespace xe::gpu {
 
 // Only consider previously demanded, CPU-invalidated geometry for an adjacent
@@ -53,7 +55,30 @@ class GeometryUpload {
     Record(first, last);
   }
 
+  // The draw batch already checked the buffer bounds. Keep the common
+  // single-sector update local without entering the frame-change code.
+  XE_FORCEINLINE void ObserveChecked(uint32_t first, uint32_t last) {
+    if (!enabled_) return;
+    if ((first >> 4) != (last >> 4)) {
+      Observe(first, last);
+      return;
+    }
+    auto& h = history_[first >> 4];
+    if (h.frame != frame_) {
+      Record(first, last);
+      return;
+    }
+    RecordMask(h.current, h.split, SectorMask(first, last));
+  }
+
  private:
+  static void RecordMask(uint16_t& current, bool& split, uint16_t requested) {
+    // A single three-page request is already one upload. Only learn a
+    // short run when separate requests actually extend its footprint.
+    if (current && (requested & ~current)) split = true;
+    current |= requested;
+  }
+
   // A four-way ring can fill four sectors in the same 64-page word.
   // Demand in a different sector must not erase the other three histories.
   void Record(uint32_t first, uint32_t last) {
@@ -90,11 +115,7 @@ class GeometryUpload {
       h.predicted = h.current = 0;
       h.frame = frame_;
     }
-    const uint16_t requested = SectorMask(first, last);
-    // A single three-page request is already one upload. Only learn a
-    // short run when separate requests actually extend its footprint.
-    if (h.current && (requested & ~h.current)) h.split = true;
-    h.current |= requested;
+    RecordMask(h.current, h.split, SectorMask(first, last));
   }
 
  public:

@@ -12,6 +12,7 @@
 
 #include "xenia/memory.h"
 #include "xenia/gpu/draw_stream.h"
+#include "xenia/gpu/geometry_footprint.h"
 #include "xenia/gpu/geometry_upload.h"
 #include "xenia/gpu/stream_upload_window.h"
 #include "xenia/gpu/validated_range_cache.h"
@@ -85,7 +86,17 @@ class SharedMemory {
   void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
-  void BeginStreamUploadFrame(bool enabled, bool geometry = false) {
+  enum class GeometryFill { kRefused, kReady, kFailed };
+  GeometryFill FillGeometryGaps(const uint32_t* addresses_dwords,
+                                const uint32_t* sizes_dwords, uint32_t count);
+  void BeginStreamUploadFrame(bool enabled, bool geometry = false,
+                              bool footprints = false) {
+    footprint_.Begin(enabled && footprints && stream_checks_ && geometry &&
+                     memory_invalidation_callback_handle_ &&
+                     page_size_log2_ == 12 &&
+                     host_gpu_memory_sparse_granularity_log2_ >= 12 &&
+                     (host_gpu_memory_sparse_granularity_log2_ < 32 ||
+                      host_gpu_memory_sparse_granularity_log2_ == UINT32_MAX));
     if (!enabled && !stream_uploads_) return;
     auto lock = global_critical_region_.Acquire();
     stream_uploads_ = enabled;
@@ -117,6 +128,7 @@ class SharedMemory {
     uint64_t geometry_extra = 0;
     uint64_t geometry_refused = 0;
     uint64_t locked_scans = 0;
+    GeometryFootprint::Counts footprints;
   };
   // Called only on the GPU command processor thread, like RequestRange.
   const RangeRequestStats& PeekRangeRequestStats() const {
@@ -290,6 +302,7 @@ class SharedMemory {
   bool reuse_upload_lock_ = false;
   bool reuse_upload_lock_for_stats_ = false;
   StreamUploadWindow stream_window_;
+  GeometryFootprint footprint_;
   GeometryUpload geometry_upload_;
   PageReadEpoch page_epoch_;
   ValidatedRangeCache validated_range_cache_;
