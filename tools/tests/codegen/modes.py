@@ -8,7 +8,7 @@ def read(path):
     results = {}
     text = Path(path).read_text()
     expected = "PASS Xenia mode stress 32 code pairs, 4096 full states, 512 reference cases"
-    if expected not in text:
+    if expected not in text or "PASS mode policy 28 mixed functions byte-identical, 4 uniform optimized" not in text:
         raise ValueError("Mode checks did not finish")
     for line in text.splitlines():
         if line.startswith("mode "):
@@ -30,4 +30,5 @@ if __name__ == "__main__":
     for key in sorted(runs[0]):
         before, after = (statistics.median(run[key][i] for run in runs) for i in (0, 1))
         print("MODE_CASE", *key, before, after, round(100 * (after/before - 1), 2))
+    print("PASS mode policy 28 mixed functions byte-identical, 4 uniform optimized")
     print("PASS Xenia mode stress 32 code pairs, 4096 full states, 512 reference cases")

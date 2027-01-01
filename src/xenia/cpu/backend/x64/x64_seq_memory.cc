@@ -1170,6 +1170,11 @@ uint32_t X64Emitter::TryNumericStream(const hir::Instr* first,
   if (!run.Plan(first, GPR_COUNT, XMM_COUNT, [&](const hir::Instr* mem) {
         return IsPossibleMMIOInstruction(*this, mem);
       })) return 0;
+  // Setting up a full address window costs more than the scalar code for
+  // short double-precision groups on some x64 hosts. Keep every original
+  // access in those groups. The single-precision conversion has a different
+  // crossover and is independently selectable.
+  if (!run.lanes[0].single && run.count < 5) return 0;
   if (run.lanes[0].single) {
     if (!cvars::waw_single_streams) return 0;
     // The matched run consists exclusively of scalar FP accesses. Keep

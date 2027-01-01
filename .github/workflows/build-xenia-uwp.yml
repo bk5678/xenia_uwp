@@ -121,7 +121,7 @@ jobs:
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\stream_upload_window_test.cc /Fe:stream_upload_window_test.exe || exit /b 1
           stream_upload_window_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\upload_watch_test.cc /Fe:upload_watch_test.exe || exit /b 1
-          upload_watch_test.exe || exit /b 1
+          upload_watch_test.exe bench || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\guest_frame_budget_test.cc /Fe:guest_frame_budget_test.exe || exit /b 1
           guest_frame_budget_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc /Ithird_party\llvm\include tools\tests\stream_context_test.cc /Fe:stream_context_test.exe || exit /b 1

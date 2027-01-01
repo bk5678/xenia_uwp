@@ -18,12 +18,16 @@ extern "C" const void* HostTestXmmTable();
 using Context=ppc::PPCContext;
 using Header=host::X64BackendContext;
 
-struct alignas(64) State {
+// The real context and guest memory start on page boundaries. Preserve
+// that relationship and place the backend immediately before the context.
+struct alignas(4096) State {
+  uint8_t padding[4096 - sizeof(Header)];
   Header header;
   Context cpu;
-  alignas(64) uint8_t memory[8192];
+  alignas(4096) uint8_t memory[8192];
 };
-static_assert(offsetof(State,cpu) == sizeof(Header));
+static_assert(offsetof(State,cpu) == 4096);
+static_assert(offsetof(State,cpu) - offsetof(State,header) == sizeof(Header));
 
 struct Run : Xbyak::CodeGenerator {
   using Fn=void(*)(void*,void*,const void*,unsigned);
@@ -181,7 +185,8 @@ static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant) {
 struct Native {
   host::X64Emitter e;
   backend::EmitFunctionInfo info{};
-  Native(Kernel kernel,int n,int variant,bool movbe,bool speed)
+  Native(Kernel kernel,int n,int variant,bool movbe,bool speed,
+         bool allow_memory = true)
       : e(nullptr,nullptr) {
     ppc::PPCHIRBuilder b(nullptr);
     b.MakeCurrent();
@@ -191,7 +196,7 @@ struct Native {
     // individually. No low address table for partial VMX in this test.
     cvars::waw_guest_math=true;
     cvars::waw_partial_vectors=false;
-    cvars::waw_numeric_streams=speed && kernel!=kModeStress;
+    cvars::waw_numeric_streams=speed && allow_memory && kernel!=kModeStress;
     cvars::waw_single_streams=speed && kernel!=kModeStress;
     cvars::waw_dot_streams=speed && kernel!=kModeStress;
     cvars::waw_guest_links=speed && kernel!=kModeStress;
@@ -200,6 +205,10 @@ struct Native {
     if (!e.Emit(&b,info)) std::abort();
     e.ready();
     b.RemoveCurrent();
+  }
+  bool SameCode(const Native& other) const {
+    return e.getSize() == other.e.getSize() &&
+           !std::memcmp(e.getCode(),other.e.getCode(),e.getSize());
   }
   ~Native() {
     e.tail_code_.clear();
@@ -328,19 +337,23 @@ void time_pair(const Run& bridge,Native& a,Native& b,Kernel k,int width,
                int variant,unsigned movbe) {
   constexpr unsigned samples=11,loops=8192;
   std::array<double,samples> measured[2]{};
-  State s[2]{};
+  // Both versions run on precisely the same bytes at the same address.
+  // Comparing different buffers can turn a split-page load into a false
+  // speedup or a false regression. Copy for verification OUTSIDE timing.
+  State scratch{}, saved{};
   for(int round=-1;round<int(samples);++round) {
     for(unsigned i=0;i<2;++i) {
       unsigned j=(i+round+1)&1;
-      fixture(s[j],k,width,variant,5);
+      fixture(scratch,k,width,variant,5);
       const auto& code=j?b:a;
       auto start=std::chrono::steady_clock::now();
-      execute(bridge,code,s[j],loops);
+      execute(bridge,code,scratch,loops);
       auto elapsed=std::chrono::steady_clock::now()-start;
       if(round>=0) measured[j][round]=
           std::chrono::duration<double,std::nano>(elapsed).count()/loops;
+      if(!i) std::memcpy(&saved,&scratch,sizeof(State));
+      else if(std::memcmp(&saved,&scratch,sizeof(State))) std::abort();
     }
-    if(!same(s[0],s[1]))std::abort();
   }
   for(auto& v:measured)std::sort(v.begin(),v.end());
   std::printf("timing %s %u %d %d %.4f %.4f\n",names[k],movbe,width,variant,
@@ -369,11 +382,18 @@ static int ExerciseModes(const Run& bridge) {
   constexpr unsigned trials = 11, loops = 4096;
   std::mt19937 rng(82225);
   State a{}, b{}, oracle{};
-  unsigned pairs = 0, inputs = 0;
+  unsigned pairs = 0, inputs = 0, unchanged = 0;
   for (int i = 0; i < 8; ++i) {
     for (int v = 0; v < 4; ++v) {
       Native baseline(kModeStress,i,v,true,false);
       Native candidate(kModeStress,i,v,true,true);
+      const bool uniform = i < 2 && v < 2;
+      if (candidate.e.mode_paths() != uniform ||
+          candidate.SameCode(baseline) == uniform) {
+        std::fprintf(stderr,"wrong mode policy or generated code %d %d\n",i,v);
+        return 1;
+      }
+      if (!uniform) ++unchanged;
       ++pairs;
       for (unsigned j = 0; j < 16; ++j) {
         fixture(a,kScalarJoin,8,0,j);
@@ -403,7 +423,7 @@ static int ExerciseModes(const Run& bridge) {
         for (int r = -1; r < int(trials); ++r) {
           for (int k = 0; k < 2; ++k) {
             unsigned pick = (r + 1 + k) & 1;
-            State& s = pick ? b : a;
+            State& s = a;
             fixture(s,kScalarJoin,8,0,branch);
             const auto& code = pick ? candidate : baseline;
             auto start = std::chrono::steady_clock::now();
@@ -411,8 +431,9 @@ static int ExerciseModes(const Run& bridge) {
             auto elapsed = std::chrono::steady_clock::now() - start;
             if (r >= 0) samples[pick][r] =
                 std::chrono::duration<double,std::nano>(elapsed).count()/loops;
+            if (!k) std::memcpy(&b,&a,sizeof(a));
+            else if (std::memcmp(&a,&b,sizeof(a))) std::abort();
           }
-          if (std::memcmp(&a,&b,sizeof(a))) std::abort();
         }
         for (auto& row : samples) std::sort(row.begin(),row.end());
         std::printf("mode %d %d %u %.4f %.4f\n",i,v,branch,
@@ -420,6 +441,8 @@ static int ExerciseModes(const Run& bridge) {
       }
     }
   }
+  if (unchanged != 28) return 1;
+  std::printf("PASS mode policy 28 mixed functions byte-identical, 4 uniform optimized\n");
   std::printf("PASS Xenia mode stress %u code pairs, %u full states, %u reference cases\n",
               pairs,inputs,pairs*16);
   return 0;
@@ -436,7 +459,7 @@ int main(int argc, char** argv) {
   // synthetic high-address boundary, even if a host ASLR slide is unusual.
   if (uint32_t(uintptr_t(&before.cpu)) < 65536 ||
       uint32_t(uintptr_t(&after.cpu)) < 65536) return 3;
-  unsigned oracle=0;
+  unsigned oracle=0, singles=0, doubles=0, scalar=0;
   for(bool movbe:{false,true}) {
     for(int group=0;group<=kStore32;++group) {
       uint64_t old_size=0,new_size=0,old_total=0,new_total=0;
@@ -445,6 +468,19 @@ int main(int argc, char** argv) {
         for(int variant=0;variant<4;++variant) {
           Native base(Kernel(group),width,variant,movbe,false);
           Native candidate(Kernel(group),width,variant,movbe,true);
+          if (group == kReads || group == kWrites ||
+              group == kLoad32 || group == kStore32) {
+            Native no_memory(Kernel(group),width,variant,movbe,true,false);
+            const bool small = (group == kReads || group == kWrites) && width < 5;
+            if (candidate.SameCode(no_memory) != small) {
+              std::fprintf(stderr,"wrong memory policy %s %d %d\n",
+                           names[group],width,variant);
+              return 1;
+            }
+            if (small) ++scalar;
+            else if (group == kReads || group == kWrites) ++doubles;
+            else ++singles;
+          }
           ++pairs;
           old_size+=base.info.code_size.body;
           new_size+=candidate.info.code_size.body;
@@ -496,6 +532,8 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     }
   }
+  if (scalar != 32 || singles != 96 || doubles != 64) return 1;
+  std::printf("PASS memory policy 32 short groups byte-identical, 64 double and 96 single optimized\n");
   std::printf("PASS Xenia Emit %u code pairs, %u changed, %u full state comparisons\n",pairs,changed,inputs);
   std::printf("PASS %u independent reference cases, both builds\n",oracle);
   return changed==pairs ? 0 : 2;

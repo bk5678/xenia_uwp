@@ -65,6 +65,36 @@ struct Graph {
   }
 };
 
+void MixedFilter() {
+  Graph graph;
+  mode::Targets targets;
+  Value fp{}, vec{};
+  fp.type = FLOAT64_TYPE;
+  vec.type = VEC128_TYPE;
+  graph.ops[0].dest = &fp;
+  targets.Analyze(graph.blocks);
+  assert(targets.allowed());
+  for (unsigned s = 0; s < 3; ++s) {
+    auto& op = graph.ops[10];
+    auto& opcode = graph.opcodes[10];
+    opcode.num = OPCODE_ADD;
+    opcode.signature = OPCODE_SIG_TYPE_V << (3 * (1 + s));
+    op.srcs[s].value = &vec;
+    targets.Analyze(graph.blocks);
+    assert(!targets.allowed());
+    op.srcs[s].value = &fp;
+    targets.Analyze(graph.blocks);
+    assert(targets.allowed());
+  }
+  graph.ops[8].dest = &vec;
+  fp.type = FLOAT32_TYPE;
+  targets.Analyze(graph.blocks);
+  assert(!targets.allowed());
+  fp.type = INT64_TYPE;
+  targets.Analyze(graph.blocks);
+  assert(targets.allowed());
+}
+
 void ControlFlow() {
   std::mt19937 random(98741);
   Graph g;
@@ -404,6 +434,7 @@ void Measure(uint32_t pattern, uint32_t edges, const char* label) {
               samples[3][rounds/2]);
 }
 int main(int argc, char**) {
+  MixedFilter();
   ControlFlow();
   Correctness();
   TakenBranches();

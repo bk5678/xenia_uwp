@@ -24,16 +24,32 @@ class Targets {
  public:
   static constexpr uint32_t kLimit = 256;
 
+  bool allowed() const { return valid_; }
+
   void Analyze(const Block* first) {
     valid_ = false;
-    if (!first || !first->next) return;
+    if (!first) return;
     uint32_t count = 0;
     for (auto* b = first; b; b = b->next) {
       if (count == kLimit || b->ordinal != count) return;
       entries_[count++] = {};
     }
+    // Fast guards in functions mixing scalar and vector operands were
+    // sensitive to branch history and code layout on native x64. Preserve
+    // the original mode handling for the entire function in this case.
+    // Inspect typed sources too, including constants and compare inputs.
+    // This is a profitability filter, not a proof about the dynamic mode.
+    bool scalar = false, vector = false;
+    auto mark = [&](const Value* value) {
+      if (!value) return;
+      scalar |= value->type == FLOAT32_TYPE || value->type == FLOAT64_TYPE;
+      vector |= value->type == VEC128_TYPE;
+    };
     for (auto* b = first; b; b = b->next) {
-      for (const auto* i = b->instr_head; i; i = i->next) {
+      for (auto* i = b->instr_head; i; i = i->next) {
+        mark(i->dest);
+        i->VisitValueOperands([&](const Value* v, uint32_t) { mark(v); });
+        if (scalar && vector) return;
         const Label* target;
         switch (i->opcode->num) {
           case OPCODE_SET_ROUNDING_MODE:

@@ -59,5 +59,90 @@ inline bool TryArmUploadWatch(uint32_t first, uint32_t last,
   return true;
 }
 
+// Keep short uploads on the existing page walk. The extra bitmap and
+// boundary work only pays off with enough pages to amortize it.
+inline bool UseUploadSpan(uint32_t first, uint32_t last) {
+  return last >= first && last - first >= 15;
+}
+
+// Called only after the single-guest-page check declined an upload.
+// Every host page must fit wholly inside one guest page. Look up a guest
+// permission once, only if one of its write watches is missing. Keep the
+// exact protection runs, including a single run across a bitmap boundary.
+// The caller holds the heap lock for this entire operation. On refusal,
+// the page bitmap and all protections are still untouched.
+template <typename Block, typename Writable, typename Protect>
+inline bool TryArmUploadSpan(uint32_t first, uint32_t last,
+                             uint32_t system_shift, uint32_t guest_shift,
+                             uint32_t offset, Block* blocks,
+                             uint32_t guest_count, Writable writable,
+                             Protect protect) {
+  if (system_shift != 12 || guest_shift < system_shift || guest_shift >= 32 ||
+      (offset & 4095) || first > last || last > (UINT32_MAX >> 12)) {
+    return false;
+  }
+  const uint32_t skip = offset >> 12;
+  const uint32_t scale = guest_shift - 12;
+  if (first < skip || ((last - skip) >> scale) >= guest_count) return false;
+  const uint32_t per_guest = 1u << scale;
+  uint32_t open = UINT32_MAX;
+  auto finish = [&](uint32_t at) {
+    if (open != UINT32_MAX) {
+      protect(open, at - open);
+      open = UINT32_MAX;
+    }
+  };
+  uint32_t previous = UINT32_MAX;
+  bool access = false;
+  for (uint32_t n = first >> 6; n <= (last >> 6); ++n) {
+    Block& block = blocks[n];
+    const uint32_t base = n << 6;
+    const uint32_t lo = first > base ? first - base : 0;
+    const uint32_t hi = last - base < 63 ? last - base : 63;
+    const uint64_t mask = (UINT64_MAX << lo) & (UINT64_MAX >> (63 - hi));
+    uint64_t missing = mask & ~block.notify_on_invalidation;
+    if (!missing) {
+      finish(base);
+      continue;
+    }
+    uint64_t accepted = 0;
+    if (!scale) {
+      // One-to-one 4 KiB mapping. No repeated host-to-guest range math.
+      while (missing) {
+        const uint32_t bit = uint32_t(std::countr_zero(missing));
+        if (writable(base + bit - skip)) accepted |= uint64_t(1) << bit;
+        missing &= missing - 1;
+      }
+    } else {
+      while (missing) {
+        const uint32_t page = base + uint32_t(std::countr_zero(missing));
+        const uint32_t guest = (page - skip) >> scale;
+        if (guest != previous) {
+          access = writable(guest);
+          previous = guest;
+        }
+        const uint32_t end = ((guest + 1) * per_guest) + skip - base;
+        const uint64_t part = end >= 64 ? missing :
+                              missing & ((uint64_t(1) << end) - 1);
+        if (access) accepted |= part;
+        missing &= ~part;
+      }
+    }
+    block.notify_on_invalidation |= accepted;
+    uint64_t fresh = accepted & ~block.notify_on_read;
+    if (!(fresh & 1)) finish(base);
+    while (fresh) {
+      const uint32_t begin = uint32_t(std::countr_zero(fresh));
+      const uint32_t count = uint32_t(std::countr_one(fresh >> begin));
+      if (open == UINT32_MAX) open = base + begin;
+      if (begin + count == 64) break;
+      finish(base + begin + count);
+      fresh &= UINT64_MAX << (begin + count);
+    }
+  }
+  finish(last + 1);
+  return true;
+}
+
 }  // namespace xe::memory
 #endif  // XENIA_BASE_UPLOAD_WATCH_H_

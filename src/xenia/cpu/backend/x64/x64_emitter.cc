@@ -234,7 +234,10 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
                 ppc_builder->optimize_integer_branches() &&
                 !cvars::enable_host_guest_stack_synchronization;
   mode_path::Targets mode_targets;
-  if (mode_paths_) mode_targets.Analyze(builder->first_block());
+  if (mode_paths_) {
+    mode_targets.Analyze(builder->first_block());
+    mode_paths_ = mode_targets.allowed();
+  }
 
   // Calculate stack size. We need to align things to their natural sizes.
   // This could be much better (sort by type/etc).

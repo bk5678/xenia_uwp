@@ -2073,6 +2073,10 @@ void PhysicalHeap::EnableAccessCallbacksLocked(
   if (stream_write && enable_invalidation_notifications &&
       !enable_data_providers) {
     auto& flags = system_page_flags_[system_page_first >> 6];
+    auto protect = [this](uint32_t first, uint32_t count) {
+      memory::Protect(membase_ + heap_base_ + (first << system_page_shift_),
+                      count << system_page_shift_, memory::PageAccess::kReadOnly);
+    };
     if (memory::TryArmUploadWatch(
             system_page_first, system_page_last, system_page_shift_,
             page_size_shift_, host_address_offset(),
@@ -2080,13 +2084,18 @@ void PhysicalHeap::EnableAccessCallbacksLocked(
             [this](uint32_t page) {
               return SystemPageGuestAccess(page) ==
                      memory::PageAccess::kReadWrite;
-            },
-            [this](uint32_t first, uint32_t count) {
-              memory::Protect(membase_ + heap_base_ +
-                                  (first << system_page_shift_),
-                              count << system_page_shift_,
-                              memory::PageAccess::kReadOnly);
-            })) {
+            }, protect)) {
+      return;
+    }
+    if (memory::UseUploadSpan(system_page_first, system_page_last) &&
+        memory::TryArmUploadSpan(
+            system_page_first, system_page_last, system_page_shift_,
+            page_size_shift_, host_address_offset(), system_page_flags_.data(),
+            uint32_t(page_table_.size()),
+            [this](uint32_t guest) {
+              return ToPageAccess(page_table_[guest].current_protect) ==
+                     memory::PageAccess::kReadWrite;
+            }, protect)) {
       return;
     }
   }
