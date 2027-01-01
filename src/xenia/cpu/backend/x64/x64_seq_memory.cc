@@ -25,6 +25,9 @@
 #include "xenia/cpu/backend/x64/x64_word_access.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
+DEFINE_bool(waw_word_streams, false,
+            "WaW only. Share checked addresses in compact integer memory "
+            "sequences. Requires waw_guest_math. Restart to change.", "CPU");
 DEFINE_bool(waw_single_streams, false,
             "WaW only. Include consecutive single-precision memory "
             "operations in waw_numeric_streams. Restart to change.", "CPU");
@@ -1211,6 +1214,7 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
                         bool movbe, const hir::Instr** after) {
   using namespace xe::cpu::hir;
   if (base.is_constant) return false;
+  const bool compact = cvars::waw_word_streams;
   const bool writes = initial.store;
   const auto* base_value = initial.memory->src1.value;
   // A load may put its result in the register holding the base on its
@@ -1229,11 +1233,11 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
     return slot < 32 * 8 && !(slot & 7) ? s : nullptr;
   };
   const auto* initial_commit = writes ? nullptr : commit(initial);
-  if (!writes && (!initial_commit || replaces_base(initial) ||
+  if (!writes && ((!initial_commit && !compact) || replaces_base(initial) ||
                   IsPossibleMMIOInstruction(e, initial.memory))) {
     return false;
   }
-  const auto* next = (writes ? initial.end : initial_commit)->next;
+  const auto* next = (initial_commit ? initial_commit : initial.end)->next;
   if (!next || next->opcode->num != OPCODE_SOURCE_OFFSET) return false;
   struct Operation {
     const Instr* location;
@@ -1256,6 +1260,9 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
     return false;
   }
   auto offset = [](const word_access::Access& a) {
+    // The HIR builder may canonicalize a zero displacement as LOAD/STORE.
+    const auto code = a.memory->opcode->num;
+    if (code == OPCODE_LOAD || code == OPCODE_STORE) return int32_t(0);
     return int32_t(a.memory->src2.value->constant.i64);
   };
   int32_t lo = offset(initial), hi = lo;
@@ -1287,7 +1294,7 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
       }
     }
     if (a.store != writes ||
-        a.memory->opcode->num != initial.memory->opcode->num ||
+        (!compact && a.memory->opcode->num != initial.memory->opcode->num) ||
         a.memory->src1.value != base_value ||
         a.memory->block != first->block ||
         ((!writes || a.width == INT32_TYPE) &&
@@ -1295,18 +1302,23 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
       break;
     }
     const auto* writeback = writes ? nullptr : commit(a);
-    if (!writes && !writeback) break;
+    // A promoted result can stay live in the allocated register. The
+    // exact load, extension and any real writeback are emitted in place.
+    if (!writes && !writeback && !compact) break;
     int32_t disp = offset(a);
     if (disp < -32768 || disp > 32767) break;
     lo = std::min(lo, disp);
     hi = std::max(hi, disp);
     run.items[run.count++] = {next, load, writeback, a, disp};
-    next = (writes ? a.end : writeback)->next;
+    next = (writeback ? writeback : a.end)->next;
     if (replaces_base(a)) break;
   }
-  // The mixed-address fallback also has to carry the GPR stores for
-  // reads. Restrict it to longer sequences to cover that extra code cost.
-  if (run.count < (writes ? 3u : 6u)) return false;
+  // Two checked operations don't justify the footprint of another
+  // boundary path. An unchecked stack/TLS pair needs no cold path at all.
+  const bool direct = xe::memory::allocation_granularity() <= 0x1000 ||
+                      is_definitely_not_eo(base);
+  const auto minimum = compact ? (direct ? 2u : 3u) : (writes ? 3u : 6u);
+  if (run.count < minimum) return false;
   auto emit_access = [](X64Emitter& host, const Operation& s, int32_t offset,
                         bool use_movbe) {
     if (s.load) {
@@ -1325,11 +1337,52 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
   };
   const auto src = base.reg();
   auto& resume = e.NewCachedLabel();
-  if (xe::memory::allocation_granularity() <= 0x1000 ||
-      is_definitely_not_eo(base)) {
+  if (direct) {
     // Match the original zero-extended base + signed 64-bit displacement.
     e.mov(e.edx, src.cvt32());
     hi = 0;
+  } else if (compact) {
+    // Context allocation guarantees the low word of RSI is E0000000.
+    // For the lowest effective address A, A < E0 - span proves the entire
+    // set fits in the unadjusted region, including a potential wrap at 0.
+    // Keep high, mixed and correction-wrap handling off the common path.
+    const uint32_t span = uint32_t(hi - lo);
+    auto& ready = e.NewCachedLabel();
+    auto& boundary = e.AddToTail(
+        [run, src, span, movbe, emit_access, &ready, &resume](
+            X64Emitter& t, Xbyak::Label& label) {
+          t.L(label);
+          Xbyak::Label mixed;
+          t.cmp(t.edx, t.GetContextReg().cvt32());
+          t.jb(mixed, t.T_SHORT);
+          t.cmp(t.edx, UINT32_MAX - 0x1000u - span);
+          t.ja(mixed, t.T_SHORT);
+          Do0x1000Add(t, t.edx);
+          t.jmp(ready, t.T_NEAR);
+          t.L(mixed);
+          for (uint32_t i = 0; i != run.count; ++i) {
+            const auto& s = run.items[i];
+            t.MarkSourceOffset(s.location);
+            t.lea(t.edx, t.ptr[src + s.displacement]);
+            t.cmp(t.edx, t.GetContextReg().cvt32());
+            Xbyak::Label low;
+            t.jb(low, t.T_SHORT);
+            Do0x1000Add(t, t.edx);
+            t.L(low);
+            emit_access(t, s, 0, movbe);
+          }
+          t.jmp(resume, t.T_NEAR);
+        });
+    e.lea(e.edx, e.ptr[src + lo]);
+    if (span) {
+      e.lea(e.eax, e.ptr[e.GetContextReg() - int32_t(span)]);
+      e.cmp(e.edx, e.eax);
+    } else {
+      e.cmp(e.edx, e.GetContextReg().cvt32());
+    }
+    e.jae(boundary, e.T_NEAR);
+    e.L(ready);
+    hi = lo;
   } else {
     // The low word of the largest address must be at least the span,
     // otherwise the group straddles address zero. All lower displacements
@@ -1378,6 +1431,13 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
   }
   e.L(resume);
   *after = next;
+  if (compact) {
+    static std::atomic<uint32_t> emitted{0};
+    const auto n = emitted.fetch_add(run.count, std::memory_order_relaxed);
+    if (!n || (n >> 11) != ((n + run.count) >> 11)) {
+      XELOGI("PPC: compact integer memory sites={}", n + run.count);
+    }
+  }
   if (!writes) {
     // This counter only runs during translation, never in guest machine code.
     static std::atomic<uint32_t> reads{0};
@@ -1402,7 +1462,8 @@ bool X64Emitter::TryWordAccess(const hir::Instr* first,
   base.Load(access.memory->src1);
   const auto opcode = access.memory->opcode->num;
   const bool movbe = IsFeatureEnabled(kX64EmitMovbe);
-  if ((opcode == OPCODE_STORE_OFFSET || opcode == OPCODE_LOAD_OFFSET) &&
+  if ((cvars::waw_word_streams || opcode == OPCODE_STORE_OFFSET ||
+       opcode == OPCODE_LOAD_OFFSET) &&
       TryOffsetRun(*this, first, access, base, movbe, after)) {
     return true;
   }

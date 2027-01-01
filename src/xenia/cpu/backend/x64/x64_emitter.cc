@@ -51,6 +51,7 @@
 
 DECLARE_bool(no_round_to_single);
 DECLARE_bool(waw_single_streams);
+DECLARE_bool(waw_word_streams);
 DECLARE_bool(elide_e0_check);
 DECLARE_bool(emit_inline_mmio_checks);
 
@@ -397,14 +398,15 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     if (!reported[full].test_and_set(std::memory_order_relaxed)) {
       XELOGI("WAW_JIT local={} trim_stores={} skip_vr_store={} numeric={} "
              "single={} links={} modes={} dots={} elide_e0={} "
-             "inline_mmio={} granularity={}",
+             "inline_mmio={} granularity={} words={}",
              int(!full), int(full), int(join_vmx), int(numeric_enabled),
              int(numeric_enabled && cvars::waw_single_streams),
              int(local_enabled && cvars::waw_guest_links),
              int(local_enabled && cvars::waw_mode_paths),
              int(cvars::waw_dot_streams), int(cvars::elide_e0_check),
              int(cvars::emit_inline_mmio_checks),
-             xe::memory::allocation_granularity());
+             xe::memory::allocation_granularity(),
+             int(cvars::waw_word_streams && !cvars::emit_inline_mmio_checks));
     }
   }
   uint32_t dot_reuses = 0;

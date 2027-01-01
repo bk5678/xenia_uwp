@@ -12,6 +12,7 @@ for pass in 1 2 3; do
   "$output/x64/jit" modes >"$output/x64/modes-$pass.txt"
   "$output/x64/jit" vectors >"$output/x64/vectors-$pass.txt"
   "$output/x64/jit" mix >"$output/x64/mix-$pass.txt"
+  "$output/x64/jit" words bench >"$output/x64/words-$pass.txt"
 done
 python3 -I -B "$here/report.py" "$output/x64/summary.csv" \
   "$output"/x64/pass-{1,2,3}.txt | tee "$output/x64/summary.txt"
@@ -20,3 +21,4 @@ awk -F, 'NR > 1 {print "JIT_CASE", $1, $2, $3, $4, $5, $6, $7}' "$output/x64/sum
 python3 -I -B "$here/modes.py" "$output"/x64/modes-{1,2,3}.txt | tee "$output/x64/modes.txt"
 python3 -I -B "$here/modes.py" --vectors "$output"/x64/vectors-{1,2,3}.txt | tee "$output/x64/vectors.txt"
 python3 -I -B "$here/mixed.py" "$output"/x64/mix-{1,2,3}.txt | tee "$output/x64/mix.txt"
+python3 -I -B "$here/words.py" "$output"/x64/words-{1,2,3}.txt | tee "$output/x64/words.txt"

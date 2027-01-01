@@ -11,7 +11,7 @@
 
 namespace xe { extern size_t lab_granularity; }
 namespace cvars {
-extern bool elide_e0_check, emit_inline_mmio_checks;
+extern bool elide_e0_check, emit_inline_mmio_checks, waw_word_streams;
 extern bool waw_guest_math, waw_partial_vectors, waw_numeric_streams, waw_single_streams,
             waw_mode_paths, waw_dot_streams, waw_guest_links, waw_vector_chains;
 }
@@ -71,7 +71,7 @@ static void CheckPolicy() {
   }
 }
 
-enum Kernel { kReads, kWrites, kXYZ, kXYZW, kScalarJoin, kMixed, kMixedBranch, kSingle, kLoad32, kStore32, kModeStress, kVectorStress };
+enum Kernel { kReads, kWrites, kXYZ, kXYZW, kScalarJoin, kMixed, kMixedBranch, kSingle, kLoad32, kStore32, kModeStress, kVectorStress, kWords };
 const char* names[] = {"lfd","stfd","dot3","dot4","join","mixed","mixed-join","single","lfs","stfs"};
 // Mode stress is separate from the paired numeric and dot tests. Isolate
 // only the mode switch. Always execute the main operation, and branch over
@@ -171,6 +171,7 @@ static void BuildVectors(ppc::PPCHIRBuilder& b, int n, int shape) {
   }
 }
 
+static void WordInstructions(ppc::PPCHIRBuilder& b, int n, int shape, unsigned base);
 static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant,
                   unsigned address_base) {
   b.ConfigureWaWMath(plugin,plugin);
@@ -231,6 +232,7 @@ static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant,
     add(0);
   };
   switch(group) {
+    case kWords: WordInstructions(b,n,variant,address_base); break;
     case kVectorStress: BuildVectors(b,n,variant); break;
     case kModeStress: BuildModes(b,n,variant); break;
     case kReads: fields(false,false); break;
@@ -261,7 +263,7 @@ struct Native {
   backend::EmitFunctionInfo info{};
   Native(Kernel kernel,int n,int variant,bool movbe,bool speed,
          bool allow_memory = true, unsigned address_base = 0,
-         unsigned switches = 7)
+         unsigned switches = 7, bool compact_words = true)
       : e(nullptr,nullptr) {
     ppc::PPCHIRBuilder b(nullptr);
     b.MakeCurrent();
@@ -270,6 +272,7 @@ struct Native {
     // Same guest_math baseline in both. The new switches are controlled
     // individually. No low address table for partial VMX in this test.
     cvars::waw_guest_math=true;
+    cvars::waw_word_streams=speed && compact_words;
     cvars::waw_partial_vectors=false;
     cvars::waw_numeric_streams=speed && (switches & 1) && allow_memory && kernel!=kModeStress;
     cvars::waw_single_streams=speed && kernel!=kModeStress;
@@ -726,6 +729,8 @@ static int ExerciseMixed(const Run& bridge) {
   return checked == 672 ? 0 : 1;
 }
 
+#include "words.inc"
+
 int main(int argc, char** argv) {
   const Run bridge;
   CheckPolicy();
@@ -734,6 +739,7 @@ int main(int argc, char** argv) {
   const bool measure = argc > 1 && !std::strcmp(argv[1],"bench");
   if (argc > 1 && !std::strcmp(argv[1],"bases")) return ExerciseBases(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"mix")) return ExerciseMixed(bridge);
+  if (argc > 1 && !std::strcmp(argv[1],"words")) return ExerciseWords(bridge,argc>2);
   if (argc > 1 && !std::strcmp(argv[1],"vectors")) return ExerciseVectors(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"modes")) return ExerciseModes(bridge);
   static_assert(std::is_trivially_copyable_v<State>);
