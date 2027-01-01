@@ -38,7 +38,7 @@ struct Recorded {
   template <typename Buffer>
   void ExecuteIndirect(uint32_t* sig, uint32_t count, Buffer* buffer,
                        uint64_t offset, void* limit, uint64_t limit_offset) {
-    assert(*sig < 32 && count >= Batch::kDraws && count <= Batch::kMaxDraws);
+    assert(*sig < 32 && count >= Batch::kTail && count <= Batch::kMaxDraws);
     assert(!limit && !limit_offset);
     ++executions;
     // Decode from the documented D3D argument layout, independently of Pack.
@@ -369,4 +369,103 @@ void CheckPartial() {
 }
 
 }  // namespace
-int main() { Check(); CheckExtended(); CheckPartial(); }
+void CheckTails() {
+  constexpr uint32_t trials = 49152;
+  constexpr size_t header_bytes = 8, payload_bytes = 72;
+  std::mt19937 random(141733);
+  uint64_t direct = 0, batched = 0, skipped = 0;
+  uint32_t eligible = 0;
+  for (uint32_t trial = 0; trial < trials; ++trial) {
+    const uint32_t n = 5 + trial % 3;
+    uint32_t mask = (trial / 3) & 31;
+    const bool ready = (trial / 96) & 1;
+    const uint32_t next_mask = (trial / 192) & 31;
+    Recorded before, after;
+    before.current = after.current = {256, 512, 768, 1024, 1280};
+    std::vector<uint64_t> seq{1, 2, 3, 4};
+    Batch::Pending pending;
+    const size_t start = seq.size(), published = start * 8;
+    for (unsigned i = 0; i < n; ++i) {
+      const size_t offset = seq.size();
+      const uint32_t changed = i == (trial / 6144) % n ? mask : random() & mask;
+      seq.push_back(0xBEEFu);
+      seq.push_back(BoundTriangle::Draw(3 + (random() % 1000),
+                                        random() % 20000));
+      for (unsigned b = 0; b < 5; ++b) {
+        if (changed & (1u << b))
+          seq.push_back(((uint64_t(random()) + 1) << 8) | Batch::kSlots[b]);
+      }
+      BoundTriangle::Execute(&before, seq.data() + offset + 1,
+                             uint32_t(seq.size() - offset - 1), ready);
+      assert(!pending.Add(offset * 8, seq.size() * 8, published,
+                          before.current, changed));
+    }
+    const size_t end = seq.size();
+    const uint32_t updates = before.updates;
+    const uint32_t roots = uint32_t(std::popcount(mask));
+    const auto expected = before.current;
+    const bool saves = n + updates >= 1 + roots + Batch::kTailMinimumCallsSaved;
+    assert(pending.mask == mask);
+    assert(pending.TailWorthPacking(end * 8, published, header_bytes,
+                                    payload_bytes) == saves);
+    assert(!pending.TailWorthPacking(end * 8, published + 8, header_bytes,
+                                     payload_bytes));
+    assert(!pending.TailWorthPacking(end * 8 - 8, published, header_bytes,
+                                     payload_bytes));
+    assert(!pending.TailWorthPacking(end * 8, published, header_bytes, 4096));
+    // The next draw is already recorded. A tail must not consume or move
+    // any part of its header, indices or view data.
+    seq.push_back(0xABCD);
+    seq.push_back(BoundTriangle::Draw(45, 77));
+    for (uint32_t j = 0; j < 5; ++j) {
+      if (next_mask & (1u << j))
+        seq.push_back(((uint64_t(random()) + 1) << 8) | Batch::kSlots[j]);
+    }
+    auto* stream = reinterpret_cast<const uint8_t*>(seq.data());
+    auto original = seq;
+    Batch::Arguments args;
+    uint32_t writes;
+    assert(!pending.Pack(stream, end * 8, published, 8, expected, args, writes));
+    assert(!pending.Pack(stream, seq.size() * 8, published, 8, expected, args,
+                         writes, true));
+    assert(!pending.Pack(stream, end * 8, published + 8, 8, expected, args,
+                         writes, true));
+    assert(pending.Pack(stream, end * 8, published, 8, expected, args, writes,
+                        true));
+    assert(writes == updates && original == seq);
+    std::array<uint8_t, 1024> storage{};
+    std::memcpy(storage.data() + 64, args.data(), Batch::Stride(mask) * n);
+    auto* following = seq.data() + end + 1;
+    const uint32_t words = uint32_t(seq.size() - end - 1);
+    const auto covered = Batch::BoundWrites(following, words);
+    assert(covered == next_mask);
+    Batch::Replay(&after, &mask, &storage, 64u, expected, mask & ~covered,
+                  ready, n);
+    const uint32_t reference_calls = (ready ? n : 0) + before.updates;
+    const uint32_t emitted = after.executions + after.updates;
+    const uint32_t avoid = uint32_t(std::popcount(mask & covered));
+    assert(Batch::TailCallsSaved(end - start, 1, n, mask, ready) + avoid ==
+           reference_calls - emitted);
+    BoundTriangle::Execute(&before, following, words, true);
+    BoundTriangle::Execute(&after, following, words, true);
+    assert(after.current == before.current && after.calls == before.calls);
+    if (saves && ready) {
+      assert(reference_calls >= emitted + Batch::kTailMinimumCallsSaved);
+      ++eligible;
+      direct += reference_calls;
+      batched += emitted;
+      skipped += avoid;
+    }
+  }
+  assert(eligible > trials / 4 && skipped > 0);
+  uint64_t bad[] = {42, 259};
+  assert(Batch::BoundWrites(bad, 2) == 0);
+  assert(Batch::BoundWrites(bad, 0) == 0);
+  assert(Batch::BoundWrites(bad, 7) == 0);
+  std::printf("PASS tails %u runs, %u eligible with PSO, API calls %llu to %llu"
+              " including %llu skipped restores\n",
+              trials, eligible, (unsigned long long)direct,
+              (unsigned long long)batched, (unsigned long long)skipped);
+}
+
+int main() { Check(); CheckExtended(); CheckPartial(); CheckTails(); }

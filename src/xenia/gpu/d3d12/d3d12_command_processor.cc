@@ -92,6 +92,9 @@ DEFINE_bool(waw_geometry_resume, true,
 DEFINE_bool(waw_stream_context, true,
             "Track fixed context writes and fetch coverage in a validated "
             "WaW D3D12 draw stream.", "GPU");
+DEFINE_bool(waw_indirect_tails, true,
+            "WaW only. Seal compatible short runs when this removes at least "
+            "six D3D12 calls. Requires waw_indirect_draws.", "GPU");
 DEFINE_bool(waw_extend_indirect, true,
             "WaW only. Continue adjacent compatible indirect draws within "
             "the unpublished command list. Requires waw_indirect_draws.", "GPU");
@@ -2704,8 +2707,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              joined_draws_, kept_targets_, kept_scales_,
              waw_window_.modes.batches, uint32_t(use_indirect_),
              indirect.groups, indirect.updates, indirect.fallbacks,
-             uint64_t(indirect.groups) * IndirectTriangles::kDraws +
-                 indirect.appended,
+             uint64_t(indirect.groups - indirect.tail_groups) *
+                     IndirectTriangles::kDraws +
+                 indirect.appended + indirect.tail_draws,
              indirect.restores, indirect.appended, indirect.bytes,
              indirect.spans, stream_handoffs_, stream_forwarded_,
              stream_padding_);
@@ -2734,6 +2738,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              copies.sampled[1], copies.timed_pages[1], copies.ns[1],
              copies.decisions, copies.wins, copies.median_old, copies.median_new,
              selected_lengths, copies.skipped);
+      XELOGI("WAW_BATCH end={} tails={} tail_draws={} api_saved={} "
+             "skipped_restores={}",
+             deadline.interval, indirect.tail_groups, indirect.tail_draws,
+             indirect.tail_saved, indirect.skipped_restores);
       XELOGI("WAW_CONTEXT end={} enabled={} inherited={} checked={} disabled={} "
              "mmio={} untouched_writes={} avoided_fetches={} "
              "retained={} trimmed_words={} control_repeats={} "
@@ -4472,6 +4480,10 @@ void D3D12CommandProcessor::PublishReplayPrefix() {
     }
     replay_pipeline_ = nullptr;
   }
+  if (use_indirect_) {
+    deferred_command_list_.FinishIndirectTail(indirect_triangles_,
+                                               replay_published_);
+  }
   replay_published_ = deferred_command_list_.recorded_bytes();
   replay_worker_->Publish(replay_published_);
 }
@@ -5034,7 +5046,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
       use_indirect_ = indirect_available_;
     }
     deferred_command_list_.EnableIndirectExtension(
-        use_indirect_ && cvars::waw_extend_indirect);
+        use_indirect_ && cvars::waw_extend_indirect,
+        use_indirect_ && cvars::waw_indirect_tails);
     resident_draws_ =
         packed_triangles_ && (cvars::waw_resident_draws == 1 ||
                               (cvars::waw_resident_draws == 2 &&
@@ -5240,6 +5253,10 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       RecordZPDResolveBatch();
     }
 
+    if (use_indirect_ && frame_open_) {
+      deferred_command_list_.FinishIndirectTail(indirect_triangles_,
+                                                 replay_published_);
+    }
     pipeline_cache_->EndSubmission();
 
     // Submit barriers now because resources with the queued barriers may be

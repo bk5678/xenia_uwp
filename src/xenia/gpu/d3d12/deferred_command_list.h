@@ -11,6 +11,7 @@
 #define XENIA_GPU_D3D12_DEFERRED_COMMAND_LIST_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -170,17 +171,26 @@ class DeferredCommandList {
   struct IndirectStats {
     uint32_t groups = 0, updates = 0, fallbacks = 0, restores = 0;
     uint32_t appended = 0, bytes = 0, spans = 0;
+    uint32_t tail_groups = 0, tail_draws = 0, tail_saved = 0;
+    uint32_t skipped_restores = 0;
   };
   IndirectStats ConsumeIndirectStats() {
     // Do not roll back counters after a measurement window closes.
     indirect_span_.end = 0;
-    const auto result = indirect_stats_;
+    auto result = indirect_stats_;
+    result.tail_saved = tail_saved_.exchange(0, std::memory_order_relaxed);
+    result.skipped_restores =
+        skipped_restores_.exchange(0, std::memory_order_relaxed);
     indirect_stats_ = {};
     return result;
   }
-  void EnableIndirectExtension(bool active) {
+  void EnableIndirectExtension(bool active, bool short_runs = false) {
     extend_indirect_ = active;
+    short_runs_ = short_runs;
   }
+  void FinishIndirectTail(
+      ID3D12CommandSignature* const (&signatures)[IndirectTriangles::kMasks],
+      size_t published);
   bool TryAppendIndirect(size_t published, const IndirectTriangles::Views& current,
                          uint32_t changed, uint32_t n, uint32_t first);
   void OfferIndirectTriangles(
@@ -731,6 +741,11 @@ class DeferredCommandList {
   // std::vector<uintmax_t> command_stream_;
   // Any other command changes the size, invalidating this tail. Reset
   // also forgets it even if the next list happens to have the same size.
+  void PackIndirect(ID3D12CommandSignature* signature, size_t published,
+                    const IndirectTriangles::Views& current, bool tail);
+  bool short_runs_ = false;
+  IndirectTriangles::Views pending_last_{};
+  std::atomic<uint32_t> skipped_restores_{0}, tail_saved_{0};
   IndirectStats indirect_stats_;
   IndirectTriangles::Pending pending_;
   IndirectTriangles::Span indirect_span_;

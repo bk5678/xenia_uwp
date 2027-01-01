@@ -20,6 +20,8 @@ namespace xe::gpu::d3d12 {
 // Keep the direct records untouched until an entire indirect group is ready.
 struct IndirectTriangles {
   static constexpr uint32_t kDraws = 8;
+  static constexpr uint32_t kTail = 5;
+  static constexpr uint32_t kTailMinimumCallsSaved = 6;
   static constexpr uint32_t kSlots[] = {0, 1, 2, 5, 6};
   using Views = std::array<uint64_t, 5>;
 
@@ -188,14 +190,30 @@ struct IndirectTriangles {
       return count == kDraws;
     }
 
+    // Only at a proven break in adjacency. Never shorten an existing run
+    // of eight to speculate on where the next state change might be.
+    bool TailWorthPacking(size_t bytes, size_t published, size_t header,
+                          size_t replacement) const {
+      if (count < kTail || count >= kDraws || mask >= kMasks ||
+          offsets[0] < published || offsets[count] > bytes ||
+          offsets[0] >= offsets[count]) return false;
+      const size_t extent = offsets[count] - offsets[0];
+      const size_t base = count * (header + sizeof(uint64_t));
+      if (extent < base || extent < header + replacement) return false;
+      const size_t updates = (extent - base) / sizeof(uint64_t);
+      return count + updates >= 1u + uint32_t(std::popcount(mask)) +
+                                    kTailMinimumCallsSaved;
+    }
+
     // Read the original command data, never the GPU upload mapping. A
     // neighboring draw may have extended an index count in place. Every
     // binding touched in a record is applied before that draw.
     bool Pack(const uint8_t* stream, size_t bytes, size_t published,
               size_t header, const Views& current, Arguments& out,
-              uint32_t& updates) const {
-      if (count != kDraws || mask >= kMasks || offsets[0] < published ||
-          offsets[kDraws] != bytes) return false;
+              uint32_t& updates, bool tail = false) const {
+      if ((tail ? count < kTail || count >= kDraws : count != kDraws) ||
+          mask >= kMasks || offsets[0] < published ||
+          offsets[count] != bytes) return false;
       Views views = initial;
       // A depth-only draw can leave the pixel constants dirty. If the
       // group never binds them, no address is required or sent to D3D.
@@ -206,7 +224,7 @@ struct IndirectTriangles {
       uint64_t* dest = out.data();
       uint32_t used = 0;
       updates = 0;
-      for (uint32_t i = 0; i < kDraws; ++i) {
+      for (uint32_t i = 0; i < count; ++i) {
         size_t begin = offsets[i], end = offsets[i + 1];
         if (end > bytes || begin >= end || end - begin <= header) return false;
         const size_t length = end - begin - header;
@@ -248,6 +266,36 @@ struct IndirectTriangles {
       return true;
     }
   };
+
+  // The replacement keeps the original record length. Every word after
+  // all headers and draw arguments was a direct SetGraphicsRootCBV call.
+  // With no PSO the reference still restores bindings, but neither path
+  // issues a draw. Account for that at actual command-list replay.
+  static uint32_t TailCallsSaved(size_t words, size_t header_words,
+                                 uint32_t count, uint32_t mask, bool ready) {
+    if (count < kTail || count >= kDraws || mask >= kMasks) return 0;
+    const size_t fixed = (1 + header_words) * count;
+    if (words < fixed || words - fixed > count * 5) return 0;
+    const uint32_t writes = uint32_t(words - fixed);
+    const uint32_t restores = uint32_t(std::popcount(mask));
+    if (writes < restores) return 0;
+    return writes - restores + (ready ? count - 1 : 0);
+  }
+
+  // A following bound triangle updates these roots before any draw, even
+  // with an unresolved PSO. Only inspect the already published range.
+  static uint32_t BoundWrites(const uint64_t* record, uint32_t words) {
+    if (!words || words > 6) return 0;
+    uint32_t written = 0;
+    for (uint32_t i = 1; i < words; ++i) {
+      const uint32_t root = uint32_t(record[i] & 255);
+      const uint32_t slot = root <= 2 ? root : root - 2;
+      if (slot >= 5 || kSlots[slot] != root ||
+          !(record[i] & ~uint64_t(255))) return 0;
+      written |= 1u << slot;
+    }
+    return written;
+  }
 
   template <typename List, typename Signature, typename Buffer>
   static void Replay(List* list, Signature* signature, Buffer* buffer,

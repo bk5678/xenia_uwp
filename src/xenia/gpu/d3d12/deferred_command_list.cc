@@ -67,20 +67,47 @@ void DeferredCommandList::OfferIndirectTriangles(
     ID3D12CommandSignature* const (&signatures)[IndirectTriangles::kMasks],
     size_t published, const IndirectTriangles::Views& current,
     uint32_t changed) {
+  if (short_runs_ && pending_.count >= IndirectTriangles::kTail &&
+      pending_.offsets[pending_.count] != triangle_tail_.begin) {
+    FinishIndirectTail(signatures, published);
+  }
   if (!pending_.Add(triangle_tail_.begin, triangle_tail_.end, published,
                     current, changed)) {
+    if (short_runs_ && pending_.count >= IndirectTriangles::kTail) {
+      pending_last_ = current;
+    }
     return;
   }
+  PackIndirect(signatures[pending_.mask], published, current, false);
+}
+
+void DeferredCommandList::FinishIndirectTail(
+    ID3D12CommandSignature* const (&signatures)[IndirectTriangles::kMasks],
+    size_t published) {
+  constexpr size_t header = kCommandHeaderSizeElements * sizeof(uintmax_t);
+  if (short_runs_ && pending_.TailWorthPacking(
+                         recorded_bytes(), published, header,
+                         sizeof(IndirectArguments))) {
+    PackIndirect(signatures[pending_.mask], published, pending_last_, true);
+  }
+  pending_.count = 0;
+}
+
+void DeferredCommandList::PackIndirect(
+    ID3D12CommandSignature* signature, size_t published,
+    const IndirectTriangles::Views& current, bool tail) {
   constexpr size_t header = kCommandHeaderSizeElements * sizeof(uintmax_t);
   static_assert(sizeof(IndirectArguments) + header <=
-                IndirectTriangles::kDraws * (header + sizeof(uint64_t)));
+                IndirectTriangles::kTail * (header + sizeof(uint64_t)));
+  static_assert(sizeof(CommandHeader) == header);
+  const uint32_t count = pending_.count;
   const uint32_t mask = pending_.mask;
-  ID3D12CommandSignature* signature = signatures[mask];
+  const size_t end = tail ? pending_.offsets[count] : recorded_bytes();
   IndirectTriangles::Arguments commands;
   uint32_t views = 0;
   const bool valid = signature && pending_.Pack(
-      command_stream_.data(), recorded_bytes(), published, header, current,
-      commands, views);
+      command_stream_.data(), end, published, header, current, commands, views,
+      tail);
   const size_t begin = pending_.offsets[0];
   pending_.count = 0;
   if (!valid) {
@@ -92,7 +119,7 @@ void DeferredCommandList::OfferIndirectTriangles(
   // and is reclaimed only after this frame's fence, just like the CBVs.
   ID3D12Resource* buffer = nullptr;
   size_t offset = 0;
-  const uint32_t bytes = IndirectTriangles::Size(mask);
+  const uint32_t bytes = IndirectTriangles::Stride(mask) * count;
   uint8_t* mapped = nullptr;
   if (extend_indirect_) {
     if (!indirect_span_.Fits(bytes)) {
@@ -119,16 +146,34 @@ void DeferredCommandList::OfferIndirectTriangles(
   }
   std::memcpy(mapped, commands.data(), bytes);
 
-  // No earlier command, published byte or reference in the new command
-  // depends on this suffix. The direct stream remained usable until now.
-  command_stream_.resize(begin);
-  triangle_tail_ = {};
+  // The direct stream remains intact until the upload has succeeded.
   IndirectArguments args{signature, buffer, uint64_t(offset), current, mask,
-                         IndirectTriangles::kDraws};
-  std::memcpy(WriteCommand(Command::kIndirectTriangles, sizeof(args)), &args,
-              sizeof(args));
-  if (extend_indirect_ && indirect_span_.data) {
-    indirect_span_.Commit(begin, recorded_bytes(), bytes);
+                         count};
+  if (tail) {
+    // A barrier, another state change, or even a new triangle may follow.
+    // Retain exactly the old extent as a padded record. Do not move the
+    // following bytes or change any worker offsets.
+    const uint32_t words =
+        uint32_t((end - begin - header) / sizeof(uintmax_t));
+    CommandHeader record{Command::kIndirectTriangles, words};
+    auto* dst = command_stream_.data() + begin;
+    std::memcpy(dst, &record, header);
+    std::memcpy(dst + header, &args, sizeof(args));
+    if (triangle_tail_.end <= end) triangle_tail_ = {};
+    if (extend_indirect_ && indirect_span_.data) {
+      // A sealed tail can never be extended or rewound.
+      indirect_span_.Commit(0, 0, bytes);
+    }
+    ++indirect_stats_.tail_groups;
+    indirect_stats_.tail_draws += count;
+  } else {
+    command_stream_.resize(begin);
+    triangle_tail_ = {};
+    std::memcpy(WriteCommand(Command::kIndirectTriangles, sizeof(args)), &args,
+                sizeof(args));
+    if (extend_indirect_ && indirect_span_.data) {
+      indirect_span_.Commit(begin, recorded_bytes(), bytes);
+    }
   }
   indirect_stats_.bytes += bytes;
   ++indirect_stats_.groups;
@@ -149,6 +194,7 @@ void DeferredCommandList::ExecuteRange(
   const uintmax_t* stream =
       reinterpret_cast<const uintmax_t*>(command_stream_.data() + begin);
   size_t stream_remaining = (end - begin) / sizeof(uintmax_t);
+  uint32_t skipped_restores = 0, tail_saved = 0;
   while (stream_remaining != 0) {
     const CommandHeader& header =
         *reinterpret_cast<const CommandHeader*>(stream);
@@ -213,10 +259,38 @@ void DeferredCommandList::ExecuteRange(
       } break;
       case Command::kIndirectTriangles: {
         const auto& args = *reinterpret_cast<const IndirectArguments*>(stream);
+        // ExecuteIndirect clears the affected roots. A following record in
+        // this same replay range may replace them before their first use.
+        // Never inspect an unpublished byte or step across a command.
+        uint32_t replace = 0;
+        const size_t size = header.arguments_size_elements;
+        if (args.mask && stream_remaining >= size + kCommandHeaderSizeElements) {
+          const auto* next =
+              reinterpret_cast<const CommandHeader*>(stream + size);
+          const size_t at = size + kCommandHeaderSizeElements;
+          if (next->arguments_size_elements <= stream_remaining - at) {
+            if (next->command == Command::kBoundTriangle) {
+              replace = IndirectTriangles::BoundWrites(
+                  reinterpret_cast<const uint64_t*>(stream + at),
+                  next->arguments_size_elements);
+            } else if (next->command == Command::kIndirectTriangles &&
+                       next->arguments_size_elements * sizeof(uintmax_t) >=
+                           sizeof(IndirectArguments)) {
+              const auto* following =
+                  reinterpret_cast<const IndirectArguments*>(stream + at);
+              replace = following->mask;
+            }
+          }
+        }
+        if (args.draws < IndirectTriangles::kDraws) {
+          tail_saved += IndirectTriangles::TailCallsSaved(
+              size + kCommandHeaderSizeElements, kCommandHeaderSizeElements,
+              args.draws, args.mask, current_pipeline_state != nullptr);
+        }
+        skipped_restores += uint32_t(std::popcount(args.mask & replace));
         IndirectTriangles::Replay(command_list, args.signature, args.buffer,
-                                  args.offset, args.last, args.mask,
-                                  current_pipeline_state != nullptr,
-                                  args.draws);
+                                  args.offset, args.last, args.mask & ~replace,
+                                  current_pipeline_state != nullptr, args.draws);
       } break;
       case Command::kBoundTriangle: {
         static_assert(sizeof(uintmax_t) == sizeof(uint64_t));
@@ -443,6 +517,12 @@ void DeferredCommandList::ExecuteRange(
     }
     stream += header.arguments_size_elements;
     stream_remaining -= header.arguments_size_elements;
+  }
+  if (tail_saved) {
+    tail_saved_.fetch_add(tail_saved, std::memory_order_relaxed);
+  }
+  if (skipped_restores) {
+    skipped_restores_.fetch_add(skipped_restores, std::memory_order_relaxed);
   }
 }
 
