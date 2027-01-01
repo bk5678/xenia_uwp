@@ -64,6 +64,9 @@ class GraphicsSystem {
   void OnHostGpuLossFromAnyThread(bool is_responsible);
 
   RegisterFile* register_file() { return register_file_; }
+  bool has_context_mmio() const {
+    return context_mmio_.load(std::memory_order_acquire);
+  }
   CommandProcessor* command_processor() const {
     return command_processor_.get();
   }
@@ -129,6 +132,9 @@ class GraphicsSystem {
   std::atomic<bool> frame_limiter_worker_running_;
   kernel::object_ref<kernel::XHostThread> frame_limiter_worker_thread_;
 
+  // A CPU MMIO write bypasses the PM4 reader. Once observed, use the
+  // conservative register comparison for this graphics system's lifetime.
+  std::atomic<bool> context_mmio_{false};
   RegisterFile* register_file_;
   std::unique_ptr<CommandProcessor> command_processor_;
 

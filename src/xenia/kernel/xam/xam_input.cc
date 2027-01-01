@@ -19,6 +19,9 @@
 #if XE_PLATFORM_WINRT
 #include "xenia-canary-uwp/UWPUtil.h"
 #include "xenia-canary-uwp/MenuTest.h"
+#include "xenia/base/cvar.h"
+#include "xenia/base/frame_activity.h"
+DECLARE_bool(waw_frame_report);
 #endif
 
 DECLARE_bool(allow_mic_initialization);
@@ -152,6 +155,12 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
   }
 
 #if XE_PLATFORM_WINRT
+  if (input_state && result == X_ERROR_SUCCESS && cvars::waw_frame_report &&
+      (!flags || (flags & X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD)) &&
+      kernel_state()->title_id() == 0x4156081C &&
+      frame_activity::Active(input_state->gamepad)) {
+    frame_activity::Mark();
+  }
   // Guest polling only, never the host UI. Respect real input and never
   // affect another game, user, keyboard or the sign-in dialog.
   if (user_index == 0 && (!flags || (flags & X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD)) &&

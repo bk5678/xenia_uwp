@@ -22,6 +22,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/display_cadence.h"
+#include "xenia/base/frame_activity.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
 #include "xenia/gpu/d3d12/d3d12_primitive_processor.h"
@@ -32,6 +33,7 @@
 #include "xenia/gpu/d3d12/deferred_command_list.h"
 #include "xenia/gpu/d3d12/draw_pipeline_inputs.h"
 #include "xenia/gpu/d3d12/ordered_replay.h"
+#include "xenia/gpu/d3d12/stream_context.h"
 #include "xenia/gpu/d3d12/triangle_raster.h"
 #include "xenia/gpu/d3d12/triangle_run.h"
 #include "xenia/gpu/d3d12/pipeline_cache.h"
@@ -242,7 +244,17 @@ class D3D12CommandProcessor final : public CommandProcessor {
   virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                      uint32_t num_registers) override;
   bool WriteRegisterRun(uint32_t packet);
+  using DrawContext = StreamContext<DrawPipelineInputs, TriangleRasterInputs>;
   bool ExecuteDrawStream();
+  bool IssueTrackedDraw(xenos::PrimitiveType primitive_type, DrawContext* path);
+  void InvalidateFetchWords(uint32_t first, uint32_t length);
+  bool stream_context_ = false;
+  bool stream_context_failed_ = false;
+  uint64_t inherited_contexts_ = 0;
+  uint64_t audited_contexts_ = 0;
+  uint64_t preserved_fetches_ = 0;
+  uint64_t avoided_uploads_ = 0;
+  bool fetch_written_ = false;
   bool draw_stream_enabled_ = false;
   uint64_t stream_draws_read_ = 0;
   uint64_t stream_skipped_ = 0;
@@ -595,6 +607,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   // submissions. Values updated in the beginning of a frame.
   uint64_t waw_session_ = 0;
   GuestSwapWindow waw_window_;
+  frame_activity::Work<GuestSwapWindow::kIntervals> waw_work_;
   display::Cadence waw_cadence_;
   bool waw_reporting_ = false;
   bool waw_cpu_baseline_valid_ = false;
@@ -678,7 +691,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool TryBoundTriangle(const RegisterFile& regs, const DirectTriangleIndex& index,
                         D3D12Shader* vs, D3D12Shader* ps);
   bool MatchTriangleRun(const RegisterFile& regs, DirectTriangleIndex& index,
-                        D3D12Shader* vs, D3D12Shader* ps);
+                        D3D12Shader* vs, D3D12Shader* ps, bool inherited);
   bool DrawTriangleRun(const RegisterFile& regs, const DirectTriangleIndex& index,
                        D3D12Shader* vs, D3D12Shader* ps);
   bool triangle_failed_ = false;

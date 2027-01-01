@@ -2,7 +2,7 @@ name: Xenia Canary UWP x64 (experimental build)
 on:
   workflow_dispatch:
   push:
-    branches: [main, fix-controller-navigation, fix-waw-tu7, waw-vblank-60hz-test, waw-vblank-deadline-test, waw-full-performance-audit, waw-render-cpu-diagnostic, waw-one-x-throughput]
+    branches: [main, fix-controller-navigation, fix-waw-tu7, waw-vblank-60hz-test, waw-vblank-deadline-test, waw-full-performance-audit, waw-render-cpu-diagnostic, waw-one-x-throughput, waw-one-x-frames-83]
     paths:
       - 'xenia-canary-uwp/**'
       - 'src/xenia/**'
@@ -70,7 +70,7 @@ jobs:
       # Cache the full generated tree, including bookkeeping, under a stable
       # Windows+build-system key. A source edit is still checked by MSBuild.
       - name: Verify D3D12 constant copies on x64
-        if: github.ref_name == 'waw-one-x-throughput'
+        if: github.ref_name == 'waw-one-x-throughput' || github.ref_name == 'waw-one-x-frames-83'
         shell: cmd
         run: |
           @echo off
@@ -87,6 +87,8 @@ jobs:
           upload_watch_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\guest_frame_budget_test.cc /Fe:guest_frame_budget_test.exe || exit /b 1
           guest_frame_budget_test.exe || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc /Ithird_party\llvm\include tools\tests\stream_context_test.cc /Fe:stream_context_test.exe || exit /b 1
+          stream_context_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\geometry_upload_test.cc /Fe:geometry_upload_test.exe || exit /b 1
           geometry_upload_test.exe || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /O2 /arch:AVX /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I. /Isrc tools\tests\bound_triangle_test.cc /Fe:bound_triangle_test.exe || exit /b 1

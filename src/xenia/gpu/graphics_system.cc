@@ -360,6 +360,9 @@ void GraphicsSystem::WriteRegister(uint32_t addr, uint32_t value) {
   }
 
   assert_true(r < RegisterFile::kRegisterCount);
+  if (r >= 0x2000 && r < 0x2800) {
+    context_mmio_.store(true, std::memory_order_release);
+  }
   this->register_file()->values[r] = value;
 }
 

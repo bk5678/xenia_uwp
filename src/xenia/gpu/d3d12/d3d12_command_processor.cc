@@ -82,6 +82,9 @@ DEFINE_uint32(waw_resident_draws, 0,
 DEFINE_uint32(waw_indirect_draws, 1,
               "WaW only. Group compatible bindless triangle draws on D3D12. "
               "Requires waw_packed_triangles. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_bool(waw_stream_context, true,
+            "Track fixed context writes and fetch coverage in a validated "
+            "WaW D3D12 draw stream.", "GPU");
 DEFINE_bool(waw_extend_indirect, true,
             "WaW only. Continue adjacent compatible indirect draws within "
             "the unpublished command list. Requires waw_indirect_draws.", "GPU");
@@ -1965,7 +1968,7 @@ void D3D12CommandProcessor::WriteRegisterForceinline(uint32_t index,
     } else if (movmask & (1 << 5)) {
       cbuffer_binding_bool_loop_.up_to_date = false;
     } else if (movmask & (1 << 1)) {
-      cbuffer_binding_fetch_.up_to_date = false;
+      InvalidateFetchWords(index, 1);
 
       texture_cache_->TextureFetchConstantWritten(
           (index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 6);
@@ -2181,6 +2184,23 @@ void D3D12CommandProcessor::WriteBoolLoopFromMem(uint32_t start_index,
                              num_registers);
 }
 XE_FORCEINLINE
+void D3D12CommandProcessor::InvalidateFetchWords(uint32_t first,
+                                               uint32_t length) {
+  if (stream_context_ && cbuffer_binding_fetch_.up_to_date) {
+    static_assert(FetchCoverage::kAll == FetchUploadPlan::kAll);
+    const uint32_t previous = current_fetch_lines_;
+    current_fetch_lines_ = FetchCoverage::AfterWrite(
+        previous, first - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0, length);
+    if (current_fetch_lines_) {
+      preserved_fetches_ += current_fetch_lines_ == previous;
+      fetch_written_ = true;
+      return;
+    }
+  }
+  cbuffer_binding_fetch_.up_to_date = false;
+}
+
+XE_FORCEINLINE
 void D3D12CommandProcessor::WriteFetchFromMem(uint32_t start_index,
                                               uint32_t* base,
                                               uint32_t num_registers) {
@@ -2199,7 +2219,7 @@ void D3D12CommandProcessor::WriteFetchFromMem(uint32_t start_index,
       return;
     }
   }
-  cbuffer_binding_fetch_.up_to_date = false;
+  InvalidateFetchWords(start_index, num_registers);
 
   uint32_t first_fetch =
       ((start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 6);
@@ -2367,6 +2387,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (session != waw_session_ || report != waw_reporting_) {
     waw_session_ = session;
     waw_window_ = {};
+    waw_work_.Reset();
+    frame_activity::Take();
+    inherited_contexts_ = audited_contexts_ = 0;
+    preserved_fetches_ = avoided_uploads_ = 0;
     waw_cadence_.Reset();
     display::Feedback().Set(session, 0, display::kTick);
     deferred_command_list_.ConsumeIndirectStats();
@@ -2460,6 +2484,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     const bool complete = waw_window_.AddTimedSwap(
         now, per_swap.uploads, per_swap.uploaded_pages);
     const auto& deadline = waw_window_.deadline;
+    waw_work_.Record(deadline.report.count, waw_window_.draws,
+                     frame_activity::Take());
     auto& feedback = display::Feedback();
     const int64_t now_ns = display::Ns(now);
     const int64_t cadence_ns = waw_cadence_.Observe(
@@ -2658,7 +2684,18 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              copies.sampled[1], copies.timed_pages[1], copies.ns[1],
              copies.decisions, copies.wins, copies.median_old, copies.median_new,
              selected_lengths, copies.skipped);
+      XELOGI("WAW_CONTEXT end={} enabled={} inherited={} checked={} disabled={} "
+             "mmio={} untouched_writes={} avoided_fetches={}",
+             deadline.interval, uint32_t(stream_context_), inherited_contexts_,
+             audited_contexts_, uint32_t(stream_context_failed_),
+             uint32_t(graphics_system_->has_context_mmio()),
+             preserved_fetches_, avoided_uploads_);
+      inherited_contexts_ = audited_contexts_ = 0;
+      preserved_fetches_ = avoided_uploads_ = 0;
       const auto& strict = deadline.report;
+      XELOGI("WAW_WORK end={} activity={} draws={}", deadline.interval,
+             waw_work_.Activity(), waw_work_.Draws());
+      waw_work_.Reset();
       XELOGI("WAW_DEADLINE end={} n={} misses={} invalid={} max_ns={} "
              "longest={} late_draws={} late_uploads={} late_pages={} ns={}",
              deadline.interval, strict.count, strict.missed, strict.invalid,
@@ -3158,6 +3195,10 @@ bool D3D12CommandProcessor::TryBoundTriangle(const RegisterFile& regs,
   const uint32_t lines = FetchUploadPlan::Required(vs, ps);
   const bool write_fetch = !cbuffer_binding_fetch_.up_to_date ||
                            (lines & ~current_fetch_lines_);
+  if (fetch_written_) {
+    avoided_uploads_ += !write_fetch;
+    fetch_written_ = false;
+  }
   const bool write_vs = !cbuffer_binding_float_vertex_.up_to_date;
   // A depth-only PSO already has valid descriptor tables. No pixel shader
   // reads constants here. Preserve their dirty bit for the next color draw.
@@ -3301,7 +3342,8 @@ bool D3D12CommandProcessor::TryResidentTriangle(
 
 bool D3D12CommandProcessor::MatchTriangleRun(const RegisterFile& regs,
                                               DirectTriangleIndex& index,
-                                              D3D12Shader* vs, D3D12Shader* ps) {
+                                              D3D12Shader* vs, D3D12Shader* ps,
+                                              bool inherited) {
   const auto& last = last_triangle_state_;
   const auto& memo = ready_triangle_pipeline_;
   // Inherit eligibility only from a successfully completed triangle draw.
@@ -3330,7 +3372,8 @@ bool D3D12CommandProcessor::MatchTriangleRun(const RegisterFile& regs,
       (uint32_t(render_target_cache_->depth_float24_convert_in_pixel_shader()) << 2) |
       (uint32_t(render_target_cache_->depth_float24_round()) << 3);
   if (memo.inputs.flags != flags ||
-      !MatchTriangleRegisters(regs, memo.inputs, last, resident_draws_) ||
+      (!inherited &&
+       !MatchTriangleRegisters(regs, memo.inputs, last, resident_draws_)) ||
       !render_target_cache_->CanContinueTriangleRun(resident_draws_) ||
       !pipeline_cache_->GetD3D12PipelineByHandle(memo.ready) ||
       pipeline_cache_->GetRootSignatureByHandle(memo.ready) !=
@@ -3386,6 +3429,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                                       uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
+  return IssueTrackedDraw(primitive_type, nullptr);
+}
+
+bool D3D12CommandProcessor::IssueTrackedDraw(
+    xenos::PrimitiveType primitive_type, DrawContext* path) {
+  const bool adjacent = path && path->Take();
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -3426,7 +3475,20 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         ps = nullptr;
       }
     }
-    if (MatchTriangleRun(regs, index, vs, ps)) {
+    bool inherited = adjacent && stream_context_ &&
+                     !graphics_system_->has_context_mmio();
+    if (inherited && ((++inherited_contexts_ & 127) == 1)) {
+      ++audited_contexts_;
+      // Check before emitting anything. On disagreement disable inheritance
+      // immediately and let the general path re-evaluate this very draw.
+      if (!MatchTriangleRegisters(regs, ready_triangle_pipeline_.inputs,
+                                  last_triangle_state_, resident_draws_)) {
+        stream_context_failed_ = true;
+        stream_context_ = false;
+        inherited = false;
+      }
+    }
+    if (MatchTriangleRun(regs, index, vs, ps, inherited)) {
       ++run_matches_;
       TriangleRunRanges ranges;
       if (ranges.Collect(regs, vs->constant_register_map().vertex_fetch_bitmap,
@@ -3440,7 +3502,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                        ranges.addresses, ranges.lengths, ranges.count)) {
           ++run_budget_.hits;
           if (check_depth && !ps) ++depth_run_hits_;
-          return DrawTriangleRun(regs, index, vs, ps);
+          const bool ok = DrawTriangleRun(regs, index, vs, ps);
+          if (ok && path && triangle_state_valid_ && stream_context_) {
+            path->Establish();
+          }
+          return ok;
         }
       }
     }
@@ -4889,6 +4955,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // Mixed streams need not contain consecutive register packets. A
     // single write between two indexed draws is common in a depth pass.
     draw_stream_enabled_ = resident_draws_ && cvars::waw_packet_runs == 1;
+    stream_context_ = packed_triangles_ && draw_stream_enabled_ &&
+                      cvars::waw_stream_context && !stream_context_failed_;
+    fetch_written_ = false;
     packet_runs_ = stream_draws_ && !draw_stream_enabled_ &&
                    packet_budget_.Allow() &&
                    (cvars::waw_packet_runs == 1 ||
@@ -6275,8 +6344,13 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                    ? FetchUploadPlan::Required(vertex_shader,
                                                                pixel_shader)
                                    : FetchUploadPlan::kAll;
-  if (!cbuffer_binding_fetch_.up_to_date ||
-      (fetch_lines & ~current_fetch_lines_)) {
+  const bool upload_fetch = !cbuffer_binding_fetch_.up_to_date ||
+                            (fetch_lines & ~current_fetch_lines_);
+  if (fetch_written_) {
+    avoided_uploads_ += !upload_fetch;
+    fetch_written_ = false;
+  }
+  if (upload_fetch) {
     constexpr uint32_t kFetchConstantsSize = 32 * 6 * sizeof(uint32_t);
     uint8_t* fetch_constants = constant_buffer_pool_->Request(
         frame_current_, kFetchConstantsSize,
@@ -7322,12 +7396,17 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
     return ExecutePacketInternal<false>();
   }
   auto* start = reader_.buffer() + pos;
+  DrawContext context;
+  static_assert(!DrawContext::Relevant(XE_GPU_REG_VGT_DRAW_INITIATOR, 1));
+  static_assert(!DrawContext::Relevant(XE_GPU_REG_VGT_DMA_BASE, 1));
+  static_assert(!DrawContext::Relevant(XE_GPU_REG_VGT_DMA_SIZE, 1));
   const auto batch = DrawStream::Consume(
       start, std::min(left - 4, available), (bin_select_ & bin_mask_) != 0,
-      [this](uint32_t first, uint32_t* data, uint32_t words) {
+      [this, &context](uint32_t first, uint32_t* data, uint32_t words) {
         // Decode has already rejected cross-bank and special writes.
         LogRegisterSets(first, data, words);
         if (first < 0x4000) {
+          context.Write(first, words);
           auto* dest = &register_file_->values[first];
           if (words == 1) {
             dest[0] = xe::byte_swap(data[0]);
@@ -7345,8 +7424,8 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
           WriteBoolLoopFromMem(first, data, words);
         }
       },
-      [this](reg::VGT_DRAW_INITIATOR vgt, uint32_t base, reg::VGT_DMA_SIZE dma,
-             bool token) {
+      [this, &context](reg::VGT_DRAW_INITIATOR vgt, uint32_t base,
+                       reg::VGT_DMA_SIZE dma, bool token) {
         auto& regs = *register_file_;
         regs.values[XE_GPU_REG_VGT_DRAW_INITIATOR] = vgt.value;
         const bool indexed = vgt.source_select == xenos::SourceSelect::kDMA;
@@ -7358,19 +7437,7 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
         }
         const auto query = regs.Get<reg::PA_SC_VIZ_QUERY>();
         if (!(query.viz_query_ena && query.kill_pix_post_hi_z)) {
-          IndexBufferInfo info;
-          if (indexed) {
-            const uint32_t width =
-                vgt.index_size == xenos::IndexFormat::kInt16 ? 2u : 4u;
-            info.guest_base = base & ~(width - 1);
-            info.endianness = dma.swap_mode;
-            info.format = vgt.index_size;
-            info.length = dma.num_words * width;
-            info.count = vgt.num_indices;
-          }
-          if (!D3D12CommandProcessor::IssueDraw(
-                  vgt.prim_type, vgt.num_indices, indexed ? &info : nullptr,
-                  xenos::IsMajorModeExplicit(vgt.major_mode, vgt.prim_type))) {
+          if (!IssueTrackedDraw(vgt.prim_type, &context)) {
             XELOGE("{}({}, {}, {}): Failed in backend",
                    token ? "PM4_DRAW_INDX" : "PM4_DRAW_INDX_2",
                    uint32_t(vgt.num_indices), uint32_t(vgt.prim_type),
@@ -7381,7 +7448,8 @@ bool D3D12CommandProcessor::ExecuteDrawStream() {
         return draw_stream_enabled_ && !trace_writer_.is_open();
       },
       [this](uint32_t bytes) { reader_.AdvanceReadLinear(bytes); },
-      [this](uint32_t opcode, uint32_t packet, uint32_t count) {
+      [this, &context](uint32_t opcode, uint32_t packet, uint32_t count) {
+        context.Forget();
         if (opcode == xenos::PM4_LOAD_ALU_CONSTANT) {
           return ExecutePacketType3_LOAD_ALU_CONSTANT(packet, count);
         }
