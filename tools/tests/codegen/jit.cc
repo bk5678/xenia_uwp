@@ -321,13 +321,17 @@ void seed(State& s, std::mt19937& rng, unsigned run) {
   s.cpu.r[3]=0x1234000000000800ull+(run%16);
   s.cpu.r[7]=(run%7) ? 4096+run%16 : s.cpu.r[3]+7;
 }
-static unsigned execute(const Run& bridge, const Native& code, State& s, unsigned n) {
+static unsigned RunAt(const Run& bridge, const void* entry, State& s, unsigned n) {
   unsigned saved=_mm_getcsr();
   _mm_setcsr((s.header.flags&1)?s.header.mxcsr_vmx:s.header.mxcsr_fpu);
-  bridge.invoke(s.memory,&s.cpu,code.e.getCode(),n);
+  bridge.invoke(s.memory,&s.cpu,entry,n);
   const auto after=_mm_getcsr();
   _mm_setcsr(saved);
   return after;
+}
+
+static unsigned execute(const Run& bridge, const Native& code, State& s, unsigned n) {
+  return RunAt(bridge,code.e.getCode(),s,n);
 }
 
 // Independent simple reference using finite inputs. All vector inputs
@@ -412,31 +416,83 @@ bool same(const State& a,const State& b) {
          !std::memcmp(a.memory,b.memory,sizeof(a.memory));
 }
 
-void time_pair(const Run& bridge,Native& a,Native& b,Kernel k,int width,
-               int variant,unsigned movbe) {
-  constexpr unsigned samples=11,loops=8192;
-  std::array<double,samples> measured[2]{};
-  // Both versions run on precisely the same bytes at the same address.
-  // Comparing different buffers can turn a split-page load into a false
-  // speedup or a false regression. Copy for verification OUTSIDE timing.
+// All lab bodies are self-contained. Local branches are relative, the
+// XMM constants are register-relative and guest function calls are disabled.
+// Compare at the very same four instruction addresses, alternating which
+// copy occupies each slot. A 1 MiB allocation per emitter used to correlate
+// code placement with the switch under test, even for identical bytes.
+struct Measurements {
+  std::array<double,2> mean{};
+  std::array<std::array<double,4>,2> site{};
+};
+
+template <typename Fill>
+static Measurements Paired(const Run& bridge, const Native& baseline,
+                           const Native& candidate, unsigned loops, Fill fill) {
+  constexpr unsigned samples = 11, stride = 65536;
+  Xbyak::CodeGenerator slots(2 * stride, Xbyak::DontSetProtectRWE);
+  const Native* versions[2] = {&baseline,&candidate};
   State scratch{}, saved{};
-  for(int round=-1;round<int(samples);++round) {
-    for(unsigned i=0;i<2;++i) {
-      unsigned j=(i+round+1)&1;
-      fixture(scratch,k,width,variant,5);
-      const auto& code=j?b:a;
-      auto start=std::chrono::steady_clock::now();
-      execute(bridge,code,scratch,loops);
-      auto elapsed=std::chrono::steady_clock::now()-start;
-      if(round>=0) measured[j][round]=
-          std::chrono::duration<double,std::nano>(elapsed).count()/loops;
-      if(!i) std::memcpy(&saved,&scratch,sizeof(State));
-      else if(std::memcmp(&saved,&scratch,sizeof(State))) std::abort();
+  Measurements result;
+  for (unsigned pass = 0; pass < 4; ++pass) {
+    const unsigned flip = pass & 1;
+    const void* entry[2];
+    slots.setProtectModeRW();
+    for (unsigned v = 0; v < 2; ++v) {
+      unsigned slot = v ^ flip;
+      const auto& emitter = versions[v]->e;
+      if (emitter.getSize() > stride-64) std::abort();
+      slots.setSize(slot*stride + (2*(pass/2)+slot)*16);
+      entry[v] = slots.getCurr();
+      slots.db(emitter.getCode(),emitter.getSize());
+    }
+    slots.setProtectModeRE();
+    std::array<double,samples> times[2]{};
+    for (int round = -1; round < int(samples); ++round) {
+      unsigned saved_csr = 0;
+      for (unsigned i = 0; i < 2; ++i) {
+        const unsigned v = (i + round + 1 + flip) & 1;
+        fill(scratch);
+        auto start = std::chrono::steady_clock::now();
+        const unsigned csr = RunAt(bridge,entry[v],scratch,loops);
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        if (round >= 0) {
+          times[v][round] = std::chrono::duration<double,std::nano>(elapsed).count()/loops;
+        }
+        if (!i) {
+          saved_csr = csr;
+          std::memcpy(&saved,&scratch,sizeof(State));
+        } else if (saved_csr != csr || std::memcmp(&saved,&scratch,sizeof(State))) {
+          std::abort();
+        }
+        if (round == -1) {
+          // Check the relocated body against the original address as well.
+          State oracle{};
+          fill(oracle);
+          if (execute(bridge,*versions[v],oracle,loops) != csr ||
+              std::memcmp(&scratch,&oracle,sizeof(State))) std::abort();
+        }
+      }
+    }
+    for (unsigned v = 0; v < 2; ++v) {
+      auto& row = times[v];
+      std::sort(row.begin(),row.end());
+      const unsigned position = 2*(pass/2)+(v^flip);
+      result.site[v][position] = row[samples/2];
+      result.mean[v] += row[samples/2]*0.25;
     }
   }
-  for(auto& v:measured)std::sort(v.begin(),v.end());
+  return result;
+}
+
+void time_pair(const Run& bridge,Native& a,Native& b,Kernel k,int width,
+               int variant,unsigned movbe) {
+  auto t = Paired(bridge,a,b,8192,[&](State& s) { fixture(s,k,width,variant,5); });
   std::printf("timing %s %u %d %d %.4f %.4f\n",names[k],movbe,width,variant,
-              measured[0][samples/2],measured[1][samples/2]);
+              t.mean[0],t.mean[1]);
+  std::printf("sites %s %u %d %d %d",names[k],movbe,width,variant,a.SameCode(b));
+  for (const auto& row : t.site) for (double ns : row) std::printf(" %.5f",ns);
+  std::printf("\n");
 }
 
 
@@ -458,7 +514,7 @@ static void ReferenceModes(State& s, int index, int variant, unsigned branch) {
 }
 
 static int ExerciseModes(const Run& bridge) {
-  constexpr unsigned trials = 11, loops = 4096;
+  constexpr unsigned loops = 4096;
   std::mt19937 rng(82225);
   State a{}, b{}, oracle{};
   unsigned pairs = 0, inputs = 0, unchanged = 0;
@@ -498,25 +554,10 @@ static int ExerciseModes(const Run& bridge) {
         ++inputs;
       }
       for (unsigned branch : {0u, 5u, 10u, 15u}) {
-        std::array<double,trials> samples[2]{};
-        for (int r = -1; r < int(trials); ++r) {
-          for (int k = 0; k < 2; ++k) {
-            unsigned pick = (r + 1 + k) & 1;
-            State& s = a;
-            fixture(s,kScalarJoin,8,0,branch);
-            const auto& code = pick ? candidate : baseline;
-            auto start = std::chrono::steady_clock::now();
-            execute(bridge,code,s,loops);
-            auto elapsed = std::chrono::steady_clock::now() - start;
-            if (r >= 0) samples[pick][r] =
-                std::chrono::duration<double,std::nano>(elapsed).count()/loops;
-            if (!k) std::memcpy(&b,&a,sizeof(a));
-            else if (std::memcmp(&a,&b,sizeof(a))) std::abort();
-          }
-        }
-        for (auto& row : samples) std::sort(row.begin(),row.end());
-        std::printf("mode %d %d %u %.4f %.4f\n",i,v,branch,
-                    samples[0][trials/2],samples[1][trials/2]);
+        auto t = Paired(bridge,baseline,candidate,loops,[&](State& s) {
+          fixture(s,kScalarJoin,8,0,branch);
+        });
+        std::printf("mode %d %d %u %.4f %.4f\n",i,v,branch,t.mean[0],t.mean[1]);
       }
     }
   }
@@ -532,7 +573,7 @@ static int ExerciseVectors(const Run& bridge) {
   std::mt19937 rng(8304213);
   State a{},b{},oracle{};
   unsigned changed = 0, saved = 0;
-  constexpr unsigned trials = 11, loops = 8192;
+  constexpr unsigned loops = 8192;
   for (int n : {4,8,12,16}) {
     for (int shape = 0; shape < 32; ++shape) {
       Native base(kVectorStress,n,shape,true,false);
@@ -581,33 +622,19 @@ static int ExerciseVectors(const Run& bridge) {
         }
       }
       if (!different) continue;
-      std::array<double,trials> samples[2]{};
-      for (int t = -1; t < int(trials); ++t) {
-        for (unsigned k = 0; k < 2; ++k) {
-          const unsigned index = (t + 1 + k) & 1;
-          fixture(a,kScalarJoin,8,0,5);
+      auto t = Paired(bridge,base,fast,loops,[&](State& scratch) {
+          fixture(scratch,kScalarJoin,8,0,5);
           // Repeated arithmetic remains finite, including dependencies
           // on the destination register in multiple invocations.
           for (int r = 12; r < 29; ++r)
-            for (int lane = 0; lane < 4; ++lane) a.cpu.v[r].f32[lane] = 1;
+            for (int lane = 0; lane < 4; ++lane) scratch.cpu.v[r].f32[lane] = 1;
           for (int lane = 0; lane < 4; ++lane) {
-            for (int r = 45; r < 61; ++r) a.cpu.v[r].f32[lane] = 1;
-            if (shape >= 24 && v == 2) a.cpu.v[12].f32[lane] = 0.0009765625f;
-            if (shape >= 24 && v == 3) a.cpu.v[45+n/2].f32[lane] = 0;
+            for (int r = 45; r < 61; ++r) scratch.cpu.v[r].f32[lane] = 1;
+            if (shape >= 24 && v == 2) scratch.cpu.v[12].f32[lane] = 0.0009765625f;
+            if (shape >= 24 && v == 3) scratch.cpu.v[45+n/2].f32[lane] = 0;
           }
-          const auto& code = index ? fast : base;
-          auto start = std::chrono::steady_clock::now();
-          execute(bridge,code,a,loops);
-          auto elapsed = std::chrono::steady_clock::now()-start;
-          if (t>=0) samples[index][t] =
-              std::chrono::duration<double,std::nano>(elapsed).count()/loops;
-          if (!k) std::memcpy(&b,&a,sizeof(a));
-          else if (std::memcmp(&a,&b,sizeof(a))) std::abort();
-        }
-      }
-      for (auto& values : samples) std::sort(values.begin(),values.end());
-      std::printf("vector %d %d %d %.4f %.4f\n",shape/8,v,n,
-                  samples[0][trials/2],samples[1][trials/2]);
+      });
+      std::printf("vector %d %d %d %.4f %.4f\n",shape/8,v,n,t.mean[0],t.mean[1]);
     }
   }
   if (changed != 48 || !saved) return 1;

@@ -2462,6 +2462,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     joined_primaries_ = 0;
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
     geometry_misses_ = geometry_resumed_ = 0;
+    gap_stats_ = {};
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
     run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
     stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
@@ -2775,6 +2776,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              range_stats.resumed_uploads, range_stats.resumed_ranges,
              range_stats.resumed_groups, range_stats.resumed_extra,
              range_stats.joined_ranges);
+      XELOGI("WAW_GAPS end={} inputs={} skipped={} refused={} failed={} "
+             "retry={} slow={} with_upload={} uploads={} pages={} "
+             "moving={} wide={}",
+             deadline.interval, gap_stats_.inputs, gap_stats_.skipped,
+             gap_stats_.refused, gap_stats_.failed, gap_stats_.retry,
+             gap_stats_.slow, gap_stats_.with_upload, gap_stats_.uploads,
+             gap_stats_.pages, range_stats.footprints.moving_indices,
+             range_stats.footprints.wide_hits);
       XELOGI("WAW_CONTEXT end={} enabled={} inherited={} checked={} disabled={} "
              "mmio={} untouched_writes={} avoided_fetches={} "
              "retained={} trimmed_words={} control_repeats={} "
@@ -2808,6 +2817,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       joined_primaries_ = 0;
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
       geometry_misses_ = geometry_resumed_ = 0;
+      gap_stats_ = {};
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
       run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
       stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
@@ -3613,6 +3623,21 @@ bool D3D12CommandProcessor::IssueDrawCore(
     }
     if (MatchTriangleRun(regs, index, vs, ps, inherited)) {
       ++run_matches_;
+      // Match counters also include audit draws, unsupported input shapes
+      // and residency misses. Attribute actual fallback transfers directly,
+      // without inserting a clock or extra work on the resident path.
+      const auto fallback = [&]() {
+        const auto& stats = shared_memory_->PeekRangeRequestStats();
+        const auto uploads = stats.uploads;
+        const auto pages = stats.uploaded_pages;
+        bool ok = IssueGeneralDraw(primitive_type, previous_fixed,
+                                   previous_triangle, false, sample_draw);
+        ++gap_stats_.slow;
+        gap_stats_.with_upload += stats.uploads > uploads;
+        gap_stats_.uploads += stats.uploads - uploads;
+        gap_stats_.pages += stats.uploaded_pages - pages;
+        return ok;
+      };
       TriangleRunRanges ranges;
       if (ranges.Collect(regs, vs->constant_register_map().vertex_fetch_bitmap,
                          index, cvars::gpu_allow_invalid_fetch_constants)) {
@@ -3636,8 +3661,16 @@ bool D3D12CommandProcessor::IssueDrawCore(
                 !trace_writer_.is_open()) {
               filled = shared_memory_->FillGeometryGaps(
                   ranges.addresses, ranges.lengths, ranges.count);
+              if (filled == SharedMemory::GeometryFill::kRefused) {
+                ++gap_stats_.refused;
+              }
+            } else {
+              ++gap_stats_.skipped;
             }
-            if (filled == SharedMemory::GeometryFill::kFailed) return false;
+            if (filled == SharedMemory::GeometryFill::kFailed) {
+              ++gap_stats_.failed;
+              return false;
+            }
             if (filled == SharedMemory::GeometryFill::kReady) {
               // COPY_DEST must be closed before using the shared index view.
               // Recheck resources and geometry after releasing the lock.
@@ -3647,8 +3680,8 @@ bool D3D12CommandProcessor::IssueDrawCore(
             if (filled != SharedMemory::GeometryFill::kReady ||
                 !shared_memory_->ReadyForReading() || !barriers_.empty() ||
                 !MatchTriangleRun(regs, index, vs, ps, false) || !ready()) {
-              return IssueGeneralDraw(primitive_type, previous_fixed,
-                                      previous_triangle, false, sample_draw);
+              gap_stats_.retry += filled == SharedMemory::GeometryFill::kReady;
+              return fallback();
             }
             ++geometry_resumed_;
           }
@@ -3660,6 +3693,9 @@ bool D3D12CommandProcessor::IssueDrawCore(
           }
           return ok;
         }
+      } else {
+        ++gap_stats_.inputs;
+        return fallback();
       }
     }
   }

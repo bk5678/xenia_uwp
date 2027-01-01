@@ -270,6 +270,10 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t repeated_controls_ = 0;
   bool resume_geometry_ = false;
   uint64_t geometry_misses_ = 0, geometry_resumed_ = 0;
+  struct GapStats {
+    uint64_t inputs = 0, skipped = 0, refused = 0, failed = 0, retry = 0;
+    uint64_t slow = 0, with_upload = 0, uploads = 0, pages = 0;
+  } gap_stats_;
   bool fetch_written_ = false;
   bool draw_stream_enabled_ = false;
   uint64_t stream_draws_read_ = 0;
