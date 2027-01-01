@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "xenia/gpu/d3d12/indirect_command.h"
+#include "xenia/gpu/geometry_index.h"
 #include "xenia/gpu/d3d12/bound_triangle.h"
 
 namespace {
@@ -190,7 +191,7 @@ void Run() {
   device->CreateRenderTargetView(output.Get(), nullptr, rtv);
   auto upload = Buffer(device.Get(), kUploadBytes, D3D12_HEAP_TYPE_UPLOAD,
                        D3D12_RESOURCE_STATE_GENERIC_READ);
-  auto readback = Buffer(device.Get(), 2 * kImageBytes, D3D12_HEAP_TYPE_READBACK,
+  auto readback = Buffer(device.Get(), 3 * kImageBytes, D3D12_HEAP_TYPE_READBACK,
                          D3D12_RESOURCE_STATE_COPY_DEST);
   const uint64_t base = upload->GetGPUVirtualAddress();
   D3D12_RANGE empty{};
@@ -261,6 +262,40 @@ void Run() {
   }
   upload->Unmap(0, nullptr);
 
+  // Use a different permutation in the transient buffer. Incorrect rebasing
+  // or an omitted restore must move visible triangles. Offset the first
+  // index by a halfword and place the guest list well away from zero.
+  using xe::gpu::GeometryIndex;
+  using xe::gpu::GeometryGaps;
+  constexpr UINT first = 0x379;
+  auto rebase = [](UINT i) { return 1 + ((73 * i + 11) % kColumns) * 3; };
+  std::array<uint16_t, 2048> second{};
+  for (UINT i = 0; i < kColumns; ++i) {
+    std::memcpy(&second[rebase(i)], indices + 3 * i, 6);
+  }
+  auto dynamic = Buffer(device.Get(), 4096, D3D12_HEAP_TYPE_UPLOAD,
+                        D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto shared = Buffer(device.Get(), 16384, D3D12_HEAP_TYPE_DEFAULT,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+  void* mapped = nullptr;
+  CHECK_HR(dynamic->Map(0, &empty, &mapped));
+  GeometryGaps holes;
+  GeometryIndex capture;
+  capture.Begin(true);
+  uint32_t addresses[] = {first * 1024, 32};
+  uint32_t lengths[] = {1024, 4};
+  holes.spans[0] = {first, 1};
+  holes.pages = holes.count = 1;
+  assert(capture.Stage(holes, addresses, lengths, 2, 1, 2,
+      [&](UINT size, uint64_t& gpu) {
+        assert(size == 4096);
+        gpu = dynamic->GetGPUVirtualAddress();
+        return static_cast<uint8_t*>(mapped);
+      }, [&](UINT base, UINT size) {
+        assert(base == first * 4096 && size == 4096);
+        return reinterpret_cast<uint8_t*>(second.data());
+      }));
+  dynamic->Unmap(0, nullptr);
   D3D12_COMMAND_QUEUE_DESC q{};
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12CommandAllocator> allocator;
@@ -271,18 +306,35 @@ void Run() {
                                      IID_PPV_ARGS(&cmd)));
   cmd->SetGraphicsRootSignature(root.Get());
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  const D3D12_INDEX_BUFFER_VIEW ib{base + kIndex, sizeof(indices), DXGI_FORMAT_R16_UINT};
+  auto transition = [&](bool readable) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = shared.Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (!readable) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    cmd->ResourceBarrier(1, &b);
+  };
+  cmd->CopyBufferRegion(shared.Get(), 0, upload.Get(), kIndex, sizeof(indices));
+  transition(true);
+  const D3D12_INDEX_BUFFER_VIEW ib{shared->GetGPUVirtualAddress(), 16384, DXGI_FORMAT_R16_UINT};
+  auto bind = [&](uint64_t address, UINT size) {
+    D3D12_INDEX_BUFFER_VIEW view{address, size, DXGI_FORMAT_R16_UINT};
+    cmd->IASetIndexBuffer(&view);
+  };
   cmd->IASetIndexBuffer(&ib);
   D3D12_RECT clip{0, 0, LONG(kWidth), LONG(kHeight)};
   cmd->RSSetScissorRects(1, &clip);
   const float clear[4]{};
-  for (UINT path = 0; path < 2; ++path) {
+  for (UINT path = 0; path < 3; ++path) {
     cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     cmd->ClearRenderTargetView(rtv, clear, 0, nullptr);
     for (UINT r = 0; r < kRows; ++r) {
       D3D12_VIEWPORT vp{0, float(r * 8), float(kWidth), 8, 0, 1};
       cmd->RSSetViewports(1, &vp);
-      if (path) {
+      if (path == 1 || (path == 2 && (r % 4) == 3)) {
         const UINT mask = r & 31;
         for (UINT j = 0; j < 5; ++j) {
           cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], rows[r][0][j]);
@@ -311,7 +363,15 @@ void Run() {
           for (UINT j = 0; j < 5; ++j) {
             cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], rows[r][i][j]);
           }
-          cmd->DrawIndexedInstanced(3, 1, i * 3, 0, 0);
+          if (path == 2 && ((i + r) % 3)) {
+            assert(capture.Draw(ib.BufferLocation, ib.SizeInBytes,
+                first * 4096 + 2 * rebase(i), 3, bind, [&](UINT offset) {
+                  cmd->DrawIndexedInstanced(3, 1, offset / 2, 0, 0);
+                  return true;
+                }));
+          } else {
+            cmd->DrawIndexedInstanced(3, 1, i * 3, 0, 0);
+          }
         }
       }
       // A final direct draw must inherit all five final views.
@@ -331,7 +391,7 @@ void Run() {
     to.PlacedFootprint.Offset = path * kImageBytes;
     to.PlacedFootprint.Footprint = {kFormat, kWidth, kHeight, 1, kPitch};
     cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-    if (!path) {
+    if (path < 2) {
       barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
       barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
       cmd->ResourceBarrier(1, &barrier);
@@ -355,6 +415,8 @@ void Run() {
   auto* batched = reference + kImageBytes;
   for (UINT y = 0; y < kHeight; ++y) {
     assert(!std::memcmp(reference + y * kPitch, batched + y * kPitch, kWidth * 4));
+    assert(!std::memcmp(reference + y * kPitch,
+                        batched + kImageBytes + y * kPitch, kWidth * 4));
   }
   for (UINT r = 0; r < kRows; ++r) {
     auto* row = batched + (r * 8 + 4) * kPitch;
@@ -369,6 +431,9 @@ void Run() {
     }
   }
   readback->Unmap(0, &empty);
+  assert(capture.stats.draws > 2000);
+  std::printf("PASS index D3D12 WARP %u pixels %u temporary draws, mixed indirect and shared bindings\n",
+              kWidth * kHeight, capture.stats.draws);
 
   // Isolate native D3D12 recording overhead. The rendered pixel comparison
   // above is independent. These timed lists are never submitted and do not
@@ -454,6 +519,66 @@ void Run() {
                 ns[kGeneric][4], ns[kSmall][4]);
   }
   scratch->Unmap(0, nullptr);
+  // Compare command recording with the same mapped-memory writes. The
+  // original path transitions, copies and transitions back. The transient
+  // path binds and restores. No timers inside the loop or duplicate data.
+  constexpr UINT copies = 256;
+  auto pages = Buffer(device.Get(), copies * 16384, D3D12_HEAP_TYPE_UPLOAD,
+                      D3D12_RESOURCE_STATE_GENERIC_READ);
+  void* cpu = nullptr;
+  CHECK_HR(pages->Map(0, &empty, &cpu));
+  std::vector<uint8_t> data(copies * 16384);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(31 * i + 13);
+  auto record = [&](UINT size, UINT draws, bool direct) {
+    CHECK_HR(allocator->Reset());
+    CHECK_HR(cmd->Reset(allocator.Get(), pso.Get()));
+    cmd->SetGraphicsRootSignature(root.Get());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->IASetIndexBuffer(&ib);
+    cmd->RSSetScissorRects(1, &clip);
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp{0, 0, float(kWidth), 8, 0, 1};
+    cmd->RSSetViewports(1, &vp);
+    for (UINT j = 0; j < 5; ++j)
+      cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j], rows[0][0][j]);
+    const uint64_t base = pages->GetGPUVirtualAddress();
+    const auto t = std::chrono::steady_clock::now();
+    for (UINT i = 0; i < copies; ++i) {
+      const UINT offset = i * size;
+      std::memcpy(static_cast<uint8_t*>(cpu) + offset, data.data() + offset, size);
+      if (!direct) {
+        transition(false);
+        cmd->CopyBufferRegion(shared.Get(), 0, pages.Get(), offset, size);
+        transition(true);
+      }
+      for (UINT j = 0; j < draws; ++j) {
+        if (direct) bind(base + offset, size);
+        cmd->DrawIndexedInstanced(3, 1, j * 3, 0, 0);
+        if (direct) bind(ib.BufferLocation, ib.SizeInBytes);
+      }
+    }
+    double ns = std::chrono::duration<double, std::nano>(
+        std::chrono::steady_clock::now() - t).count() / copies;
+    CHECK_HR(cmd->Close());
+    return ns;
+  };
+  for (UINT size : {4096u, 8192u, 12288u, 16384u}) {
+    for (UINT n : {1u, 2u, 4u, 8u, 16u}) {
+      std::array<double, 15> legacy{}, candidate{};
+      for (int i = -1; i < 15; ++i) {
+        for (int m = 0; m < 2; ++m) {
+          bool direct = ((i + m + 1) % 2) == 0;
+          const double ns = record(size, n, direct);
+          if (i >= 0) (direct ? candidate : legacy)[i] = ns;
+        }
+      }
+      std::sort(legacy.begin(), legacy.end());
+      std::sort(candidate.begin(), candidate.end());
+      std::printf("D3D12 index bytes=%u draws=%u shared=%.2f staged=%.2f ns\n",
+                  size, n, legacy[7], candidate[7]);
+    }
+  }
+  pages->Unmap(0, nullptr);
   std::printf("PASS indirect D3D12 WARP, %u identical pixels, %u inherited "
               "draws, 32 signatures, 5 through 15 and 128 draws\n",
               kWidth * kHeight, kRows);

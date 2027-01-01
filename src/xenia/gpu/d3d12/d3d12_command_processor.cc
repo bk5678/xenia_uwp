@@ -84,6 +84,9 @@ DEFINE_uint32(waw_resident_draws, 0,
 DEFINE_uint32(waw_indirect_draws, 1,
               "WaW only. Group compatible bindless triangle draws on D3D12. "
               "Requires waw_packed_triangles. 0 off, 1 on, 2 compare.", "GPU");
+DEFINE_bool(waw_index_uploads, false,
+            "Bind isolated DMA lists from the upload heap during WaW triangle runs.",
+            "GPU");
 DEFINE_bool(waw_geometry_footprints, true,
             "WaW only. Reuse proven geometry pages during a stable memory "
             "generation, with a low-locality fallback.", "GPU");
@@ -2463,6 +2466,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
     geometry_misses_ = geometry_resumed_ = 0;
     gap_stats_ = {};
+    index_view_.stats = {};
     register_groups_ = register_packets_ = short_draw_packets_ = 0;
     run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
     stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
@@ -2776,6 +2780,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              range_stats.resumed_uploads, range_stats.resumed_ranges,
              range_stats.resumed_groups, range_stats.resumed_extra,
              range_stats.joined_ranges);
+      const auto& ib = index_view_.stats;
+      XELOGI("WAW_INDEX end={} enabled={} candidates={} copies={} pages={} "
+             "reused={} limited={} unavailable={} retry={} draws={}",
+             deadline.interval, uint32_t(index_view_.enabled()), ib.candidates,
+             ib.copies, ib.pages, ib.reused, ib.limited, ib.unavailable,
+             ib.retry, ib.draws);
       XELOGI("WAW_GAPS end={} inputs={} skipped={} refused={} failed={} "
              "retry={} slow={} with_upload={} uploads={} pages={} "
              "moving={} wide={}",
@@ -2818,6 +2828,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       run_matches_ = run_checks_ = run_hits_ = depth_run_hits_ = 0;
       geometry_misses_ = geometry_resumed_ = 0;
       gap_stats_ = {};
+      index_view_.stats = {};
       register_groups_ = register_packets_ = short_draw_packets_ = 0;
       run_resumes_ = stream_draws_read_ = stream_skipped_ = 0;
       stream_handoffs_ = stream_forwarded_ = stream_padding_ = 0;
@@ -3651,6 +3662,7 @@ bool D3D12CommandProcessor::IssueDrawCore(
             return shared_memory_->TryUseVertexRanges(
                 ranges.addresses, ranges.lengths, ranges.count);
           };
+          bool temporary_index = false;
           if (!ready()) {
             ++geometry_misses_;
             auto filled = SharedMemory::GeometryFill::kRefused;
@@ -3659,8 +3671,12 @@ bool D3D12CommandProcessor::IssueDrawCore(
                 barriers_.empty() && !pix_capturing_ &&
                 trace_state_ == TraceState::kDisabled &&
                 !trace_writer_.is_open()) {
+              const bool staging =
+                  index_view_.enabled() && !cvars::gpu_allow_invalid_upload_range;
               filled = shared_memory_->FillGeometryGaps(
-                  ranges.addresses, ranges.lengths, ranges.count);
+                  ranges.addresses, ranges.lengths, ranges.count,
+                  staging ? &index_view_ : nullptr,
+                  staging ? GetCurrentSubmission() : 0);
               if (filled == SharedMemory::GeometryFill::kRefused) {
                 ++gap_stats_.refused;
               }
@@ -3677,17 +3693,41 @@ bool D3D12CommandProcessor::IssueDrawCore(
               shared_memory_->UseForReading();
               SubmitBarriers();
             }
-            if (filled != SharedMemory::GeometryFill::kReady ||
+            temporary_index = filled == SharedMemory::GeometryFill::kIndexView;
+            if ((!temporary_index && filled != SharedMemory::GeometryFill::kReady) ||
                 !shared_memory_->ReadyForReading() || !barriers_.empty() ||
-                !MatchTriangleRun(regs, index, vs, ps, false) || !ready()) {
+                !MatchTriangleRun(regs, index, vs, ps, false) ||
+                (temporary_index
+                     ? (!index_view_.Contains(index.start, index.count) ||
+                        !shared_memory_->IndexViewCurrent(index_view_))
+                     : !ready())) {
               gap_stats_.retry += filled == SharedMemory::GeometryFill::kReady;
+              index_view_.stats.retry += temporary_index;
               return fallback();
             }
             ++geometry_resumed_;
           }
           ++run_budget_.hits;
           if (check_depth && !ps) ++depth_run_hits_;
-          const bool ok = DrawTriangleRun(regs, index, vs, ps);
+          bool ok;
+          if (temporary_index) {
+            // This run already owns the full shared R16 view. A private
+            // binding is recorded only after revalidation, and the original
+            // binding is restored before any subsequent draw.
+            ok = index_view_.Draw(
+                shared_memory_->GetGPUAddress(), D3D12SharedMemory::kBufferSize,
+                index.start, index.count,
+                [&](uint64_t address, uint32_t size) {
+                  D3D12_INDEX_BUFFER_VIEW view = {address, size, DXGI_FORMAT_R16_UINT};
+                  deferred_command_list_.D3DIASetIndexBuffer(&view);
+                },
+                [&](uint32_t start) {
+                  const DirectTriangleIndex adjusted{start, index.count, index.endian};
+                  return DrawTriangleRun(regs, adjusted, vs, ps);
+                });
+          } else {
+            ok = DrawTriangleRun(regs, index, vs, ps);
+          }
           if (ok && path && triangle_state_valid_ && stream_context_) {
             path->Establish();
           }
@@ -5218,6 +5258,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     const auto policy = GeometryPolicy::Resolve(
         streaming, safe, resume_geometry_,
         cvars::waw_upload_comparison && cvars::waw_stream_uploads == 1);
+    index_view_.Begin(streaming && policy.reuse && safe && resume_geometry_ &&
+                      packed_triangles_ && cvars::waw_index_uploads);
     shared_memory_->BeginUploadComparison(
         graphics_system_->title_session(), policy.compare, policy.reuse);
     shared_memory_->BeginStreamUploadFrame(

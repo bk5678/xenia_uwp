@@ -13,6 +13,7 @@
 #include "xenia/memory.h"
 #include "xenia/gpu/draw_stream.h"
 #include "xenia/gpu/geometry_footprint.h"
+#include "xenia/gpu/geometry_index.h"
 #include "xenia/gpu/geometry_upload.h"
 #include "xenia/gpu/stream_upload_window.h"
 #include "xenia/gpu/validated_range_cache.h"
@@ -87,9 +88,14 @@ class SharedMemory {
   void EnableStreamChecks(bool enabled) { stream_checks_ = enabled; }
   bool TryUseVertexRanges(const uint32_t* addresses_dwords,
                           const uint32_t* sizes_dwords, uint32_t count);
-  enum class GeometryFill { kRefused, kReady, kFailed };
+  enum class GeometryFill { kRefused, kReady, kFailed, kIndexView };
   GeometryFill FillGeometryGaps(const uint32_t* addresses_dwords,
-                                const uint32_t* sizes_dwords, uint32_t count);
+                                const uint32_t* sizes_dwords, uint32_t count,
+                                GeometryIndex* index = nullptr,
+                                uint64_t submission = 0);
+  bool IndexViewCurrent(const GeometryIndex& index) const {
+    return page_epoch_.Unchanged(index.stamp());
+  }
   void BeginStreamUploadFrame(bool enabled, bool geometry = false,
                               bool footprints = false) {
     footprint_.Begin(enabled && footprints && stream_checks_ && geometry &&
@@ -212,6 +218,9 @@ class SharedMemory {
 
   // No change in lock scope. Only lend a lock the caller would otherwise
   // hold through this entire upload. The default backend keeps its path.
+  virtual uint8_t* ReserveIndexPages(uint64_t, uint32_t, uint64_t&) {
+    return nullptr;
+  }
   enum class UploadAccess { kCheckEndpoints, kAllPagesChecked };
   virtual bool UploadWithLock(
       const std::pair<uint32_t, uint32_t>* ranges, uint32_t count,

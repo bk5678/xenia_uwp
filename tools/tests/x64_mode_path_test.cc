@@ -163,6 +163,10 @@ struct Code : Xbyak::CodeGenerator {
   unsigned bytes = 0;
   explicit Code() : Xbyak::CodeGenerator(16384) {}
   Fn Build(uint32_t pattern, uint32_t edges, Style style, bool measure = false) {
+    // Clang's function sanitizer reads eight bytes before indirect call
+    // targets. Keep that probe in the mapping without shifting alignment.
+    nop(64);
+    const auto entry_point = getCurr<Fn>();
     Xbyak::Label again;
     Xbyak::Label slow[kBlocks], resume[kBlocks];
 #ifdef _WIN32
@@ -223,7 +227,7 @@ struct Code : Xbyak::CodeGenerator {
     jnz(again, T_NEAR);
     vstmxcsr(dword[r10 + offsetof(State, after)]);
     ret();
-    bytes = unsigned(getSize());
+    bytes = unsigned(getSize() - 64);
     for (unsigned i = 0; i < kBlocks; ++i) {
       if (known(i) || inlined(i)) continue;
       L(slow[i]);
@@ -232,7 +236,7 @@ struct Code : Xbyak::CodeGenerator {
       jmp(resume[i], T_NEAR);
     }
     ready();
-    return getCode<Fn>();
+    return entry_point;
   }
 };
 
@@ -259,6 +263,10 @@ struct BranchCode : Xbyak::CodeGenerator {
   explicit BranchCode() : Xbyak::CodeGenerator(16384) {}
   unsigned kept = 0;
   Code::Fn Build(const Graph& graph, uint32_t pattern, bool optimize) {
+    // Clang's function sanitizer reads eight bytes before indirect call
+    // targets. Keep that probe in the mapping without shifting alignment.
+    nop(64);
+    const auto entry_point = getCurr<Code::Fn>();
     Xbyak::Label labels[kBlocks];
     mode::Targets targets;
     targets.Analyze(graph.blocks);
@@ -323,7 +331,7 @@ struct BranchCode : Xbyak::CodeGenerator {
     vstmxcsr(dword[r10 + offsetof(State, after)]);
     ret();
     ready();
-    return getCode<Code::Fn>();
+    return entry_point;
   }
 };
 

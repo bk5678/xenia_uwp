@@ -268,6 +268,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   uint64_t retained_contexts_ = 0;
   uint64_t trimmed_shader_words_ = 0;
   uint64_t repeated_controls_ = 0;
+  GeometryIndex index_view_;
   bool resume_geometry_ = false;
   uint64_t geometry_misses_ = 0, geometry_resumed_ = 0;
   struct GapStats {

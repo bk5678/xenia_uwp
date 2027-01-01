@@ -152,6 +152,10 @@ struct Emitter : Xbyak::CodeGenerator {
     vmovaps(ptr[r10 + p.target], dest);
   }
   Fn Compile(const ds::Run& r, bool optimized) {
+    // Clang's function sanitizer reads eight bytes before indirect call
+    // targets. Keep that probe in the mapping without shifting alignment.
+    nop(64);
+    const auto entry_point = getCurr<Fn>();
 #ifdef _WIN32
     mov(r10, rcx);
     mov(r9d, edx);
@@ -175,7 +179,7 @@ struct Emitter : Xbyak::CodeGenerator {
     vzeroupper();
     ret();
     ready();
-    return getCode<Fn>();
+    return entry_point;
   }
 };
 

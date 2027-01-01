@@ -104,6 +104,8 @@ class D3D12SharedMemory : public SharedMemory {
                     uint32_t num_ranges) override;
 
  private:
+  uint8_t* ReserveIndexPages(uint64_t submission, uint32_t size,
+                             uint64_t& address) override;
   bool UploadWithLock(const std::pair<uint32_t, uint32_t>* ranges,
                       uint32_t count,
                       const global_unique_lock_type& held,

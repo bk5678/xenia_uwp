@@ -316,6 +316,19 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(
   return true;
 }
 
+uint8_t* D3D12SharedMemory::ReserveIndexPages(
+    uint64_t submission, uint32_t size, uint64_t& address) {
+  if (!upload_buffer_pool_ ||
+      submission != command_processor_.GetCurrentSubmission()) return nullptr;
+  // The same upload pool, in GENERIC_READ, can be read directly as an IB.
+  // Its allocation is fenced using this draw's actual submission.
+  D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+  auto* cpu = upload_buffer_pool_->Request(
+      submission, size, 4096, nullptr, nullptr, &gpu);
+  address = gpu;
+  return cpu;
+}
+
 bool D3D12SharedMemory::UploadRanges(
     const std::pair<uint32_t, uint32_t>* upload_page_ranges,
     uint32_t num_upload_page_ranges) {

@@ -461,12 +461,19 @@ bool SharedMemory::TryUseVertexRanges(const uint32_t* addresses_dwords,
 }
 
 SharedMemory::GeometryFill SharedMemory::FillGeometryGaps(
-    const uint32_t* offsets, const uint32_t* sizes, uint32_t count) {
+    const uint32_t* offsets, const uint32_t* sizes, uint32_t count,
+    GeometryIndex* index, uint64_t submission) {
   static_assert(GeometryGaps::kPages == kBufferSize / 4096);
   if (!stream_uploads_ || !stream_checks_ || !reuse_upload_lock_ ||
       !memory_invalidation_callback_handle_ || page_size_log2_ != 12 ||
       host_gpu_memory_sparse_granularity_log2_ < 12) {
     return GeometryFill::kRefused;
+  }
+  if (index && index->Matches(offsets, sizes, count, submission, page_epoch_.Start()) &&
+      IndexViewCurrent(*index)) {
+    ++index->stats.reused;
+    range_request_stats_.requests += count;
+    return GeometryFill::kIndexView;
   }
   auto guard = global_critical_region_.Acquire();
   GeometryGaps gaps;
@@ -511,6 +518,19 @@ SharedMemory::GeometryFill SharedMemory::FillGeometryGaps(
   ++range_request_stats_.locked_scans;
   range_request_stats_.requests += count;
   if (gaps.count) {
+    // Keep multi-range fills and predicted neighbours on the shared path.
+    // Never set a shared validity bit for private staging data.
+    if (index && !batch.extra && index->Stage(
+            gaps, offsets, sizes, count, submission, page_epoch_.Start(),
+            [&](uint32_t bytes, uint64_t& address) {
+              return ReserveIndexPages(submission, bytes, address);
+            },
+            [&](uint32_t first, uint32_t bytes) {
+              memory().ArmPhysicalWriteWatchesLocked(guard, first, bytes);
+              return memory().TranslatePhysical(first);
+            })) {
+      return GeometryFill::kIndexView;
+    }
     ++range_request_stats_.uploads;
     range_request_stats_.uploaded_pages += gaps.pages;
     // Use the same protection, trace, staging and command ordering as
