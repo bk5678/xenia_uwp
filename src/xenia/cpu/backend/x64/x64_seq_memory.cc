@@ -25,6 +25,9 @@
 #include "xenia/cpu/backend/x64/x64_word_access.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
+DEFINE_bool(waw_partial_vector_stores, false,
+            "WaW only. Test STVR mask lookup separately from partial VMX "
+            "loads. Requires waw_partial_vectors. Restart to change.", "CPU");
 DEFINE_bool(
     elide_e0_check, false,
     "Eliminate e0 check on some memory accesses, like to r13(tls) or r1(sp)",
@@ -395,7 +398,8 @@ EMITTER_OPCODE_TABLE(OPCODE_STVL, STVL_V128);
 
 struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    if (e.partial_vector_tables() && !i.src2.is_constant) {
+    if (e.partial_vector_tables() && cvars::waw_partial_vector_stores &&
+        !i.src2.is_constant) {
       e.RecordPartialVector();
       e.lea(e.rax, e.ptr[ComputeMemoryAddress(e, i.src1)]);
       partial_vectors::StoreRight(e, i.src2.reg(), e.partial_vector_tables());

@@ -33,6 +33,7 @@
 #include "xenia/cpu/backend/x64/x64_float_conditions.h"
 #include "xenia/cpu/backend/x64/x64_scalar_folds.h"
 #include "xenia/cpu/backend/x64/x64_function.h"
+#include "xenia/cpu/backend/x64/x64_guest_links.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
@@ -52,6 +53,9 @@ DECLARE_bool(no_round_to_single);
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
             "War. Requires waw_cpu_branches. Restart to change.", "CPU");
+DEFINE_bool(waw_guest_links, true,
+            "WaW only. Pass proven guest call links directly. Requires "
+            "waw_guest_math. Restart to change.", "CPU");
 DEFINE_bool(waw_partial_vectors, true,
             "WaW only. Use precomputed byte masks for partial VMX transfers. "
             "Requires waw_guest_math. Restart to change.", "CPU");
@@ -200,6 +204,26 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   Xbyak::Label epilog_label;
   epilog_label_ = &epilog_label;
 
+  // A coverage counter at SOURCE_OFFSET would modify flags. Keep the
+  // stock sequences for every tracing and source instrumentation mode.
+  auto* ppc_builder = dynamic_cast<ppc::PPCHIRBuilder*>(builder);
+  const bool fuse_conditions =
+      ppc_builder && ppc_builder->fuse_integer_conditions() &&
+      !debug_info_flags_ && !cvars::emit_source_annotations && !IsTracingData() &&
+      !IsTracingInstr();
+
+  bool guest_math = fuse_conditions && cvars::waw_guest_math;
+#if XE_X64_PROFILER_AVAILABLE == 1
+  guest_math = guest_math && !cvars::instrument_call_times;
+#endif
+  const uint32_t direct_links =
+      guest_math && cvars::waw_guest_links &&
+              ppc_builder->optimize_integer_branches() &&
+              !cvars::enable_host_guest_stack_synchronization
+          ? guest_links::Count(builder->first_block())
+          : 0;
+  direct_links_ = direct_links != 0;
+
   // Calculate stack size. We need to align things to their natural sizes.
   // This could be much better (sort by type/etc).
   auto locals = builder->locals();
@@ -245,7 +269,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 
   code_offsets.prolog_stack_alloc = getSize();
   code_offsets.body = getSize();
-  xor_(eax, eax);
+  if (!direct_links_) xor_(eax, eax);
   /*
   * chrispy: removed this, it serves no purpose
   mov(qword[rsp + StackLayout::GUEST_CTX_HOME], GetContextReg());
@@ -253,7 +277,9 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 
   mov(qword[rsp + StackLayout::GUEST_RET_ADDR], rcx);
 
-  mov(qword[rsp + StackLayout::GUEST_CALL_RET_ADDR], rax);  // 0
+  if (!direct_links_) {
+    mov(qword[rsp + StackLayout::GUEST_CALL_RET_ADDR], rax);  // 0
+  }
 
 #if XE_X64_PROFILER_AVAILABLE == 1
   if (cvars::instrument_call_times) {
@@ -297,18 +323,6 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   count on no other code modifying it. mov(GetMembaseReg(),
       qword[GetContextReg() + offsetof(ppc::PPCContext, virtual_membase)]);
   */
-  // A coverage counter at SOURCE_OFFSET would modify flags. Keep the
-  // stock sequences for every tracing and source instrumentation mode.
-  auto* ppc_builder = dynamic_cast<ppc::PPCHIRBuilder*>(builder);
-  const bool fuse_conditions =
-      ppc_builder && ppc_builder->fuse_integer_conditions() &&
-      !debug_info_flags_ && !cvars::emit_source_annotations && !IsTracingData() &&
-      !IsTracingInstr();
-
-  bool guest_math = fuse_conditions && cvars::waw_guest_math;
-#if XE_X64_PROFILER_AVAILABLE == 1
-  guest_math = guest_math && !cvars::instrument_call_times;
-#endif
   address_sum_ = nullptr;
   fast_mode_checks_ = guest_math;
   partial_vector_sites_ = 0;
@@ -356,6 +370,14 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
           vectors.Clear();
           EnsureSynchronizedGuestAndHostStack();
         }
+      }
+      if (direct_links_ &&
+          instr->opcode->num == hir::OPCODE_SET_RETURN_ADDRESS) {
+        assert_true(guest_links::Match(instr));
+        guest_links::Save(*this, uint32_t(instr->src1.value->constant.i64));
+        vectors.Clear();
+        instr = instr->next->next;
+        continue;
       }
       const Instr* new_tail = instr;
       if (fuse_conditions && condition_branch::IsCompare(instr) &&
@@ -487,6 +509,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     block = block->next;
   }
   // Count translated sites, never add counters inside the guest code.
+  if (direct_links) {
+    static std::atomic<uint32_t> total{0};
+    const auto n = total.fetch_add(direct_links, std::memory_order_relaxed);
+    if (!n || (n >> 11) != ((n + direct_links) >> 11)) {
+      XELOGI("PPC: direct guest links={}", n + direct_links);
+    }
+  }
   if (partial_vector_sites_) {
     static std::atomic<uint32_t> total{0};
     const auto n = total.fetch_add(partial_vector_sites_, std::memory_order_relaxed);
@@ -937,7 +966,7 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
 
   if (fn->machine_code()) {
     if (!(instr->flags & hir::CALL_TAIL)) {
-      mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
+      PassGuestLink(instr);
 
       call((void*)fn->machine_code());
       synchronize_stack_on_next_instruction_ = true;
@@ -980,7 +1009,7 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
     jmp(rax);
   } else {
     // Return address is from the previous SET_RETURN_ADDRESS.
-    mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
+    PassGuestLink(instr);
 
     call(rax);
     synchronize_stack_on_next_instruction_ = true;
@@ -1026,7 +1055,7 @@ void X64Emitter::CallIndirect(const hir::Instr* instr,
     jmp(rax);
   } else {
     // Return address is from the previous SET_RETURN_ADDRESS.
-    mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
+    PassGuestLink(instr);
 
     call(rax);
     synchronize_stack_on_next_instruction_ = true;
@@ -1105,6 +1134,14 @@ void X64Emitter::CallNativeSafe(void* fn) {
   mov(rcx, reinterpret_cast<uint64_t>(fn));
   call(backend()->guest_to_host_thunk());
   // rax = host return
+}
+
+void X64Emitter::PassGuestLink(const hir::Instr* call) {
+  if (direct_links_) {
+    guest_links::Pass(*this, call);
+  } else {
+    mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
+  }
 }
 
 void X64Emitter::SetReturnAddress(uint64_t value) {

@@ -269,6 +269,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
                   uint64_t arg0);
   void CallNativeSafe(void* fn);
   void SetReturnAddress(uint64_t value);
+  void PassGuestLink(const hir::Instr* call);
 
   Xbyak::Reg64 GetNativeParam(uint32_t param);
 
@@ -440,6 +441,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
   MXCSRMode mxcsr_mode_ = MXCSRMode::Unknown;
   const hir::Value* address_sum_ = nullptr;
   bool fast_mode_checks_ = false;
+  bool direct_links_ = false;
   uint32_t partial_vector_tables_ = 0;
   uint32_t partial_vector_sites_ = 0;
 };
