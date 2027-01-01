@@ -62,7 +62,7 @@ struct Chain {
       v[1].Init(OPCODE_LOAD_CONTEXT, 0, &v[2]);
       v[2].Init(OPCODE_LOAD_CONTEXT, 1, &v[3]);
       v[3].Init(xyz ? OPCODE_DOT_PRODUCT_3 : OPCODE_DOT_PRODUCT_4,
-                i & 1, &v[4]);
+                style == 11 ? 1 : i & 1, &v[4]);
       v[4].Init(OPCODE_STORE_CONTEXT, 0,
                 i + 1 < count ? &nodes[i + 1][0] : nullptr);
       unsigned a = 6, b = 32 + i, dest = 88 + i;
@@ -74,6 +74,13 @@ struct Chain {
       if (style == 6 && (i & 1)) a = b = 127;
       if (style == 7) { a = i; b = i + 1; }
       if (style == 8) { a = i; b = i + 16; }
+      if (style == 9) { a = i ? dest - 1 : 2; b = 16 + i; }
+      if (style == 10) { a = b = i ? dest - 1 : 5; }
+      if (style == 11) { a = dest = 10; b = i; }
+      if (style == 12) {
+        if (i == 2) dest = a;
+        if (i > 2) { b = a; a = 26 + i; }
+      }
       v[1].Source(v[3], !flip, flip ? b : a);
       v[2].Source(v[3], flip, flip ? a : b);
       v[4].i.src1.offset = kStart + dest * 16;
@@ -216,14 +223,17 @@ int main(int argc, char**) {
        0x7F800000u, 0xFF800000u, 0x7FA00001u, 0xFFFF1200u, 0x7F7FFFFFu};
   uint32_t cases = 0;
   for (bool xyz : {false, true}) for (bool flip : {false, true}) {
-    for (unsigned style = 0; style < 8; ++style) {
+    for (unsigned style = 0; style <= 12; ++style) {
+      if (style == 8) continue;  // separate rejection case above
       Chain chain(xyz, flip, style, 8);
       ds::Run run;
       assert(chain.Plan(run) && run.count == 8);
       Emitter old, fast;
       auto baseline = old.Compile(run, false);
       auto changed = fast.Compile(run, true);
-      assert(fast.markers == 7 && fast.saved > 0);
+      assert(fast.markers == 7 && fast.saved > 0 && fast.saved < 16);
+      if (style == 9 || style == 11) assert(fast.saved == 7);
+      if (style == 10) assert(fast.saved == 15);
       Registers a{}, b{};
       for (int i = 0; i < 2048; ++i) {
         for (auto& v : a.words) v = (i < 512) ? edge[rng() % 10] : rng();
@@ -242,7 +252,7 @@ int main(int argc, char**) {
         assert(!std::memcmp(a.words, b.words, sizeof(a.words)));
         ++cases;
       }
-      if (argc > 1 && !flip && (!style || style == 3)) {
+      if (argc > 1 && !flip && (!style || style == 3 || style == 5 || style >= 9)) {
         for (auto& v : a.words) v = 0x3F000000;
         a.Constants();
         b = a;

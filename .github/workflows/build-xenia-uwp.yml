@@ -15,6 +15,28 @@ on:
 permissions:
   contents: read
 jobs:
+  codegen-x64:
+    if: github.ref == 'refs/heads/waw-one-x-frames-83'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out compiler
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch compiler dependencies
+        run: |
+          git submodule update --init --depth 1 --jobs 4 \
+            third_party/capstone third_party/cxxopts third_party/date third_party/fmt \
+            third_party/tomlplusplus third_party/xbyak third_party/xxhash
+      - name: Compile and execute synthetic HIR with the x64 emitter
+        run: |
+          set -eu
+          output="$RUNNER_TEMP/codegen"
+          if ! bash tools/tests/codegen/compare.sh "$output"; then
+            find "$output" -name '*.log' -exec grep -H -E 'error:|undefined reference|symbol.*not found' {} + | head -40 || true
+            exit 1
+          fi
   uwp-x64:
     runs-on: windows-2022
     timeout-minutes: 180

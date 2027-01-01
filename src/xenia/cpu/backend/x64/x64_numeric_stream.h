@@ -230,14 +230,19 @@ void Convert(Emitter& e, Xbyak::Xmm fp, bool writing) {
     e.vmovd(e.eax, e.xmm0);
   } else {
     e.vmovd(e.xmm0, e.eax);
-    e.vucomiss(e.xmm0, e.xmm0);
+    // Drop the sign without another FP comparison. Shifting a float's
+    // raw bits left once puts both infinities at 0xFF000000. Only NaNs
+    // are above it (unsigned). Keep EAX intact for the signaling bit.
+    e.lea(e.ecx, e.ptr[e.rax + e.rax]);
     e.vcvtss2sd(fp, e.xmm0, e.xmm0);
+    e.cmp(e.ecx, 0xFF000000u);
   }
-  // CVT and MOV preserve the comparison flags. The mixed-address path is
+  // CVT and MOV preserve flags after the store test. The mixed path is
   // itself emitted in the tail, so never enqueue more work from there.
   if constexpr (Mixed) {
     Xbyak::Label done;
-    e.jnp(done, e.T_SHORT);
+    if (writing) e.jnp(done, e.T_SHORT);
+    else e.jbe(done, e.T_SHORT);
     RepairNaN(e, fp, writing);
     e.L(done);
   } else {
@@ -248,7 +253,8 @@ void Convert(Emitter& e, Xbyak::Xmm fp, bool writing) {
           RepairNaN(host, fp, writing);
           host.jmp(resume, host.T_NEAR);
         });
-    e.jp(cold, e.T_NEAR);
+    if (writing) e.jp(cold, e.T_NEAR);
+    else e.ja(cold, e.T_NEAR);
     e.L(resume);
   }
 }

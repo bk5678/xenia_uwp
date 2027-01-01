@@ -25,6 +25,9 @@
 #include "xenia/cpu/backend/x64/x64_word_access.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
+DEFINE_bool(waw_single_streams, false,
+            "WaW only. Include consecutive single-precision memory "
+            "operations in waw_numeric_streams. Restart to change.", "CPU");
 DEFINE_bool(waw_partial_vector_stores, false,
             "WaW only. Test STVR mask lookup separately from partial VMX "
             "loads. Requires waw_partial_vectors. Restart to change.", "CPU");
@@ -1167,10 +1170,13 @@ uint32_t X64Emitter::TryNumericStream(const hir::Instr* first,
   if (!run.Plan(first, GPR_COUNT, XMM_COUNT, [&](const hir::Instr* mem) {
         return IsPossibleMMIOInstruction(*this, mem);
       })) return 0;
-  // Single-precision conversions add a second cold path per lane.
-  // The x64 differential benchmark covers both widths, but only the
-  // double path has shown consistent reductions. Keep normal LFS/STFS.
-  if (run.lanes[0].single) return 0;
+  if (run.lanes[0].single) {
+    if (!cvars::waw_single_streams) return 0;
+    // The matched run consists exclusively of scalar FP accesses. Keep
+    // the FPU flags, rounding and conversion behavior of the standalone
+    // CONVERT selector, including after a preceding VMX instruction.
+    ChangeMxcsrMode(MXCSRMode::Fpu);
+  }
   numeric_stream::Emit(*this, run, IsFeatureEnabled(kX64EmitMovbe),
                        [](X64Emitter& e) { Do0x1000Add(e, e.edx); });
   *after = run.after;

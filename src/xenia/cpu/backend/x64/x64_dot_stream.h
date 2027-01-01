@@ -74,7 +74,8 @@ struct Run {
       if (count) {
         const auto& prior = items[count - 1];
         if (p.xyz != prior.xyz) break;
-        if ((p.left != prior.target && prior.Uses(p.left)) ||
+        if (p.Uses(prior.target) ||
+            (p.left != prior.target && prior.Uses(p.left)) ||
             (p.right != prior.target && prior.Uses(p.right))) reusable = true;
       }
       reusable |= p.left == p.right;
@@ -101,6 +102,22 @@ uint32_t Emit(Emitter& e, const Run& run, Mask mask, Finish finish) {
     if (p.marker) e.MarkSourceOffset(p.marker);
     if (p.xyz) e.vmovaps(e.xmm2, mask(e));
     auto convert = [&](uint32_t slot, Xbyak::Ymm reg) {
+      // The preceding result (including the exception path) is already
+      // rounded and broadcast in its assigned XMM. The intervening store
+      // and source marker do not clobber it. A prior result may alias this
+      // operation's destination, but all input reads precede the finish.
+      if (n && slot == run.items[n - 1].target) {
+        Xbyak::Xmm prev;
+        e.SetupReg(run.items[n - 1].result, prev);
+        if (p.xyz) {
+          e.vandps(e.xmm3, e.xmm2, prev);
+          e.vcvtps2pd(reg, e.xmm3);
+        } else {
+          e.vcvtps2pd(reg, prev);
+        }
+        ++avoided;
+        return;
+      }
       if (p.xyz) {
         e.vandps(e.xmm3, e.xmm2, e.ptr[base + slot]);
         e.vcvtps2pd(reg, e.xmm3);
