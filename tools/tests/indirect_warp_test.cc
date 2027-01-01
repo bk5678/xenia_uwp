@@ -45,14 +45,14 @@ struct Source {
   Batch::Pending pending;
   std::array<uint64_t, Batch::kDraws * 7> words{};
   __declspec(noinline) void Prepare(uint8_t* destination, const Batch::Views& last,
-                                    bool small) const {
+                                    bool specialize) const {
     Batch::Arguments out;
     const auto* records = reinterpret_cast<const uint8_t*>(words.data());
     UINT updates = 0;
     const UINT n = pending.count;
     const bool tail = n < Batch::kDraws;
     const size_t bytes = pending.offsets[n];
-    const bool ok = small
+    const bool ok = specialize
         ? pending.PackForUpload(records, bytes, 0, 8, last, out, updates, tail)
         : pending.Pack(records, bytes, 0, 8, last, out, updates, tail);
     assert(ok);
