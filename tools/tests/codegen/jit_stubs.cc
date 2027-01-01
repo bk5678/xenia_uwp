@@ -13,7 +13,7 @@ int64_t max_stackpoints=0;
 bool clock_no_scaling=false, clock_source_raw=false;
 bool break_on_debugbreak=false, emit_inline_mmio_checks=false;
 bool enable_host_guest_stack_synchronization=false;
-bool emit_mmio_aware_stores_for_recorded_exception_addresses=false;
+bool emit_mmio_aware_stores_for_recorded_exception_addresses=true;
 }
 namespace xe {
 [[noreturn]] void FatalError(const std::string_view) { std::abort(); }
@@ -36,6 +36,7 @@ bool Clock::IsAnchored(){std::abort();}
 std::pair<uint64_t,uint64_t> Clock::guest_tick_ratio(){std::abort();}
 uint64_t Clock::QueryGuestTickCount(){std::abort();}
 // Model the Windows address guard used by the selected memory emitters.
-size_t memory::allocation_granularity(){return 65536;}
+size_t lab_granularity=65536;
+size_t memory::allocation_granularity(){return lab_granularity;}
 } // namespace xe
 void xe::logging::AppendLogLine(xe::LogLevel,char,std::string_view,unsigned){std::abort();}

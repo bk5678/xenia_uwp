@@ -50,6 +50,14 @@ extern "C" const void* HostTestXmmTable() {
   return table;
 }
 """+copy[end:]
+# There is no guest kernel in the lab. Permit emitting the guard itself,
+# but trap if an ordinary RAM test ever attempts to call into a device.
+a=copy.index("void X64Emitter::CallNativeSafe(void* fn)")
+b=copy.index("void X64Emitter::PassGuestLink(",a)
+fragment=copy[a:b]
+thunk="call(backend()->guest_to_host_thunk());"
+assert fragment.count(thunk)==1
+copy=copy[:a]+fragment.replace(thunk,"ud2();")+copy[b:]
 p=out/"x64_emitter.cc"
 if not p.exists() or p.read_text()!=copy: p.write_text(copy)
 PY
@@ -69,3 +77,7 @@ done
 "$out/jit" | tee "$out/report.txt"
 "$out/jit" full >"$out/full.txt"
 grep -F "PASS PPC policy plugins=0 writable=0 trim_stores=1" "$out/full.txt"
+"$out/jit" noelide >"$out/noelide.txt"
+grep -F "PASS numeric guard elide_e0=0, inline_mmio=0, granularity=65536" "$out/noelide.txt"
+"$out/jit" bases | tee "$out/bases.txt"
+grep -Fq "PASS address policy 2560 pairs, 768 optimized, 1792 controls, 20480 states" "$out/bases.txt"

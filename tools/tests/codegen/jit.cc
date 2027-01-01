@@ -9,7 +9,9 @@
 #include "xenia/cpu/backend/x64/x64_emitter.h"
 #include "xenia/cpu/backend/code_cache_base.h"
 
+namespace xe { extern size_t lab_granularity; }
 namespace cvars {
+extern bool elide_e0_check, emit_inline_mmio_checks;
 extern bool waw_guest_math, waw_partial_vectors, waw_numeric_streams, waw_single_streams,
             waw_mode_paths, waw_dot_streams, waw_guest_links, waw_vector_chains;
 }
@@ -169,7 +171,8 @@ static void BuildVectors(ppc::PPCHIRBuilder& b, int n, int shape) {
   }
 }
 
-static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant) {
+static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant,
+                  unsigned address_base) {
   b.ConfigureWaWMath(plugin,plugin);
   if (!b.fuse_integer_conditions() || b.optimize_integer_branches() == plugin)
     std::abort();
@@ -184,7 +187,7 @@ static void Build(ppc::PPCHIRBuilder& b, Kernel group, int n, int variant) {
       ppc::InstrData i{};
       i.address=pc; mark();
       i.D.RT = 1+j;
-      i.D.RA = write ? 7 : 3;
+      i.D.RA = address_base ? address_base : (write ? 7 : 3);
       int stride = variant==1 ? -8 : variant==2 ? 4 : variant==3 ? 17 : 8;
       i.D.DS = uint16_t(32+j*stride);
       int fail = single ? (write ? ppc::InstrEmit_stfs(b,i) : ppc::InstrEmit_lfs(b,i))
@@ -257,20 +260,21 @@ struct Native {
   host::X64Emitter e;
   backend::EmitFunctionInfo info{};
   Native(Kernel kernel,int n,int variant,bool movbe,bool speed,
-         bool allow_memory = true)
+         bool allow_memory = true, unsigned address_base = 0,
+         unsigned switches = 7)
       : e(nullptr,nullptr) {
     ppc::PPCHIRBuilder b(nullptr);
     b.MakeCurrent();
-    Build(b,kernel,n,variant);
+    Build(b,kernel,n,variant,address_base);
     Compile(b,movbe);
     // Same guest_math baseline in both. The new switches are controlled
     // individually. No low address table for partial VMX in this test.
     cvars::waw_guest_math=true;
     cvars::waw_partial_vectors=false;
-    cvars::waw_numeric_streams=speed && allow_memory && kernel!=kModeStress;
+    cvars::waw_numeric_streams=speed && (switches & 1) && allow_memory && kernel!=kModeStress;
     cvars::waw_single_streams=speed && kernel!=kModeStress;
-    cvars::waw_dot_streams=speed && kernel!=kModeStress;
-    cvars::waw_guest_links=speed && kernel!=kModeStress;
+    cvars::waw_dot_streams=speed && (switches & 2) && kernel!=kModeStress;
+    cvars::waw_guest_links=speed && (switches & 4) && kernel!=kModeStress;
     cvars::waw_mode_paths=speed;
     cvars::waw_vector_chains=speed && kernel!=kModeStress;
     if (kernel == kVectorStress) {
@@ -642,11 +646,94 @@ static int ExerciseVectors(const Run& bridge) {
   return 0;
 }
 
+// Confirm the actual emitter accepts ordinary bases while leaving stack,
+// TLS, 4 KiB granularity and inline MMIO on their prior sequences. The
+// fixtures are ordinary RAM. No hardware or device access is performed.
+static int ExerciseBases(const Run& bridge) {
+  std::mt19937 rng(451811);
+  State a{}, b{};
+  unsigned pairs=0, optimized=0, controls=0, states=0;
+  for (unsigned setup=0; setup<4; ++setup) {
+    cvars::elide_e0_check = setup != 0;
+    cvars::emit_inline_mmio_checks = setup == 2;
+    xe::lab_granularity = setup == 3 ? 4096 : 65536;
+    for (bool movbe : {false,true}) {
+      for (unsigned base : {1u,3u,7u,13u,31u}) {
+        for (auto k : {kReads,kWrites,kLoad32,kStore32}) {
+          for (int n : {3,4,5,8}) {
+            for (int v : {0,1,2,3}) {
+              Native unchanged(k,n,v,movbe,true,false,base);
+              Native fast(k,n,v,movbe,true,true,base);
+              const bool special = base==1 || base==13;
+              const bool eligible = setup<2 && !(setup==1 && special) &&
+                  (n>=5 || k==kLoad32 || k==kStore32);
+              if (unchanged.SameCode(fast)==eligible) {
+                std::fprintf(stderr,"base policy mismatch setup=%u r%u %s %d %d\n",
+                             setup,base,names[k],n,v);
+                return 1;
+              }
+              ++pairs;
+              if (eligible) ++optimized;
+              else ++controls;
+              for (unsigned trial=0; trial<8; ++trial) {
+                seed(a,rng,trial);
+                a.cpu.r[base] = 0x1234000000000800ull + trial;
+                std::memcpy(&b,&a,sizeof(a));
+                auto old_csr = execute(bridge,unchanged,a,1+trial%2);
+                auto new_csr = execute(bridge,fast,b,1+trial%2);
+                if (old_csr != new_csr || std::memcmp(&a,&b,sizeof(a))) std::abort();
+                ++states;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (pairs!=2560 || optimized!=768 || controls!=1792 || states!=20480) return 1;
+  std::printf("PASS address policy 2560 pairs, 768 optimized, 1792 controls, 20480 states\n");
+  return 0;
+}
+
+// Change just one subset of the independent stream, dot and private
+// call-slot optimizations at a time. Preserve the production mode policy.
+// Keep the same synthetic control flow and all four code placements.
+static int ExerciseMixed(const Run& bridge) {
+  unsigned checked = 0;
+  for (auto kernel : {kMixedBranch,kSingle}) {
+    for (bool movbe : {false,true}) {
+      for (int n = 3; n <= 8; ++n) {
+        for (int v = 0; v < 4; ++v) {
+          Native control(kernel,n,v,movbe,false);
+          for (unsigned mask=1; mask<=7; ++mask) {
+            Native candidate(kernel,n,v,movbe,true,true,0,mask);
+            const bool same = candidate.SameCode(control);
+            auto t = Paired(bridge,control,candidate,4096,[&](State& s) {
+              fixture(s,kernel,n,v,5);
+            });
+            std::printf("mix %s %d %d %d %u %d",names[kernel],movbe,n,v,mask,same);
+            for (unsigned i=0;i<4;++i) {
+              std::printf(" %.4f %.4f",t.site[0][i],t.site[1][i]);
+            }
+            std::printf("\n");
+            ++checked;
+          }
+        }
+      }
+    }
+  }
+  std::printf("PASS mixed controls %u pairs across 4 placements\n",checked);
+  return checked == 672 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
   const Run bridge;
   CheckPolicy();
   plugin = argc < 2 || std::strcmp(argv[1],"full") != 0;
+  cvars::elide_e0_check = argc < 2 || std::strcmp(argv[1],"noelide") != 0;
   const bool measure = argc > 1 && !std::strcmp(argv[1],"bench");
+  if (argc > 1 && !std::strcmp(argv[1],"bases")) return ExerciseBases(bridge);
+  if (argc > 1 && !std::strcmp(argv[1],"mix")) return ExerciseMixed(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"vectors")) return ExerciseVectors(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"modes")) return ExerciseModes(bridge);
   static_assert(std::is_trivially_copyable_v<State>);
@@ -737,6 +824,9 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     }
   }
+  std::printf("PASS numeric guard elide_e0=%u, inline_mmio=%u, granularity=%zu\n",
+              unsigned(cvars::elide_e0_check),unsigned(cvars::emit_inline_mmio_checks),
+              xe::lab_granularity);
   std::printf("PASS PPC policy plugins=%u writable=%u trim_stores=%u\n",
               unsigned(plugin),unsigned(plugin),unsigned(!plugin));
   if (scalar != 32 || singles != 96 || doubles != 64) return 1;

@@ -51,6 +51,8 @@
 
 DECLARE_bool(no_round_to_single);
 DECLARE_bool(waw_single_streams);
+DECLARE_bool(elide_e0_check);
+DECLARE_bool(emit_inline_mmio_checks);
 
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
@@ -380,8 +382,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // Numeric runs are confined to one already-decoded block. They retain
   // the source markers, individual memory operations, conversions, writes
   // and boundary fallback. No register liveness or callee assumption.
-  const bool numeric_streams =
-      guest_math && !compact_mixed && cvars::waw_numeric_streams;
+  // Check function-wide exclusions once. The r1/r13 exception below
+  // belongs to individual decoded bases, not to the entire program.
+  const bool numeric_enabled =
+      guest_math && cvars::waw_numeric_streams &&
+      !cvars::emit_inline_mmio_checks &&
+      xe::memory::allocation_granularity() > 0x1000;
+  const bool numeric_streams = numeric_enabled && !compact_mixed;
   const bool dot_streams =
       guest_math && !compact_mixed && cvars::waw_dot_streams;
   if (guest_math) {
@@ -389,12 +396,15 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     static std::atomic_flag reported[2]{};
     if (!reported[full].test_and_set(std::memory_order_relaxed)) {
       XELOGI("WAW_JIT local={} trim_stores={} skip_vr_store={} numeric={} "
-             "single={} links={} modes={} dots={}",
-             int(!full), int(full), int(join_vmx), int(cvars::waw_numeric_streams),
-             int(cvars::waw_numeric_streams && cvars::waw_single_streams),
+             "single={} links={} modes={} dots={} elide_e0={} "
+             "inline_mmio={} granularity={}",
+             int(!full), int(full), int(join_vmx), int(numeric_enabled),
+             int(numeric_enabled && cvars::waw_single_streams),
              int(local_enabled && cvars::waw_guest_links),
              int(local_enabled && cvars::waw_mode_paths),
-             int(cvars::waw_dot_streams));
+             int(cvars::waw_dot_streams), int(cvars::elide_e0_check),
+             int(cvars::emit_inline_mmio_checks),
+             xe::memory::allocation_granularity());
     }
   }
   uint32_t dot_reuses = 0;

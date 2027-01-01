@@ -1163,13 +1163,17 @@ uint32_t X64Emitter::TryNumericStream(const hir::Instr* first,
     default:
       return 0;
   }
-  if (cvars::emit_inline_mmio_checks || IsTracingData() ||
-      cvars::elide_e0_check || xe::memory::allocation_granularity() <= 4096)
-    return 0;
+  // The emitter has checked tracing, inline MMIO and granularity.
+  // Keep the per-instruction MMIO and address checks in this selector.
   numeric_stream::Run run;
   if (!run.Plan(first, GPR_COUNT, XMM_COUNT, [&](const hir::Instr* mem) {
         return IsPossibleMMIOInstruction(*this, mem);
       })) return 0;
+  // The original address emitter can skip the E0 correction for direct
+  // stack (r1) and TLS (r13) bases and assignments of them. Retain the
+  // entire original sequence for those bases. Other registers still use
+  // the normal checked address path, regardless of elide_e0_check.
+  if (cvars::elide_e0_check && is_eo_def(run.base)) return 0;
   // Setting up a full address window costs more than the scalar code for
   // short double-precision groups on some x64 hosts. Keep every original
   // access in those groups. The single-precision conversion has a different
