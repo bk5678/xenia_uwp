@@ -105,7 +105,7 @@ void DeferredCommandList::PackIndirect(
   const size_t end = tail ? pending_.offsets[count] : recorded_bytes();
   IndirectTriangles::Arguments commands;
   uint32_t views = 0;
-  const bool valid = signature && pending_.Pack(
+  const bool valid = signature && pending_.PackForUpload(
       command_stream_.data(), end, published, header, current, commands, views,
       tail);
   const size_t begin = pending_.offsets[0];
@@ -177,6 +177,10 @@ void DeferredCommandList::PackIndirect(
   }
   indirect_stats_.bytes += bytes;
   ++indirect_stats_.groups;
+  if (mask <= 4) {
+    ++indirect_stats_.small_groups;
+    indirect_stats_.small_draws += count;
+  }
   indirect_stats_.updates += views;
   indirect_stats_.restores += uint32_t(std::popcount(mask));
 }

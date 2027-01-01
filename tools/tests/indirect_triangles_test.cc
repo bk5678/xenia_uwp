@@ -108,7 +108,7 @@ void Check() {
     assert(pending.mask == sig);
     assert(Batch::Size(sig) == 192u + 64u * uint32_t(std::popcount(sig)));
     uint32_t updates = 0;
-    assert(pending.Pack(data, bytes.size() * 8, published, 8, old.current,
+    assert(pending.PackForUpload(data, bytes.size() * 8, published, 8, old.current,
                         commands, updates));
     assert(bytes == saved && updates == old.updates);
     for (size_t j = Batch::Size(sig) / 8; j < commands.size(); ++j) {
@@ -124,7 +124,7 @@ void Check() {
     assert(next.calls.back().views == old.current);
     ++groups;
     auto fail = [&](Batch::Pending test, size_t limit, Batch::Views expected) {
-      assert(!test.Pack(data, bytes.size() * 8, limit, 8, expected, commands,
+      assert(!test.PackForUpload(data, bytes.size() * 8, limit, 8, expected, commands,
                         updates));
     };
     fail(pending, published + 8, old.current);
@@ -235,7 +235,7 @@ void CheckExtended() {
           assert(j + 1 == Batch::kDraws && mask == pending.mask);
           Batch::Arguments words;
           uint32_t updates = 0;
-          assert(pending.Pack(stream.data(), position, 0, 8, current, words, updates));
+          assert(pending.PackForUpload(stream.data(), position, 0, 8, current, words, updates));
           assert(page.Fits(Batch::Size(mask)));
           std::memcpy(buffer.data() + offset, words.data(), Batch::Size(mask));
           page.Commit(40, 120, Batch::Size(mask));
@@ -425,12 +425,12 @@ void CheckTails() {
     auto original = seq;
     Batch::Arguments args;
     uint32_t writes;
-    assert(!pending.Pack(stream, end * 8, published, 8, expected, args, writes));
-    assert(!pending.Pack(stream, seq.size() * 8, published, 8, expected, args,
+    assert(!pending.PackForUpload(stream, end * 8, published, 8, expected, args, writes));
+    assert(!pending.PackForUpload(stream, seq.size() * 8, published, 8, expected, args,
                          writes, true));
-    assert(!pending.Pack(stream, end * 8, published + 8, 8, expected, args,
+    assert(!pending.PackForUpload(stream, end * 8, published + 8, 8, expected, args,
                          writes, true));
-    assert(pending.Pack(stream, end * 8, published, 8, expected, args, writes,
+    assert(pending.PackForUpload(stream, end * 8, published, 8, expected, args, writes,
                         true));
     assert(writes == updates && original == seq);
     std::array<uint8_t, 1024> storage{};
@@ -468,4 +468,72 @@ void CheckTails() {
               (unsigned long long)batched, (unsigned long long)skipped);
 }
 
-int main() { Check(); CheckExtended(); CheckPartial(); CheckTails(); }
+static void CheckSmall() {
+  std::mt19937_64 rand(90);
+  uint32_t accepted = 0, rejected = 0;
+  for (unsigned trial = 0; trial < 180000; ++trial) {
+    const uint32_t n = 5 + trial % 4;
+    const uint32_t mask = (trial / 4) % 5;
+    Batch::Pending pending;
+    std::array<uint64_t, 72> input;
+    input.fill(0xabcddcba10100101ull);
+    Batch::Views final = {256, 512, 768, 1024, 1280};
+    size_t cursor = 2;
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto start = cursor;
+      uint32_t changed = i == trial % n ? mask : uint32_t(rand()) & mask;
+      input[cursor++] = 0;
+      input[cursor++] = BoundTriangle::Draw(1 + rand() % 65535,
+                                             rand() % 900000);
+      for (uint32_t j = 0; j < 3; ++j) {
+        if (!(changed & (1u << j))) continue;
+        for (uint32_t duplicates = 1u + (rand() % 7u == 1); duplicates; --duplicates) {
+          final[j] = (uint64_t(rand() & 0xffffffffu) + 1u) << 8;
+          input[cursor++] = final[j] | Batch::kSlots[j];
+        }
+      }
+      assert(cursor <= input.size());
+      pending.Add(start * 8, cursor * 8, 16, final, changed);
+    }
+    size_t bytes = cursor * 8, published = 16;
+    bool tail = n != Batch::kDraws;
+    const uint32_t slot = rand() % 5;
+    const uint32_t k = rand() % n;
+    const uint32_t draw = uint32_t(pending.offsets[k] / 8 + 1);
+    switch ((trial / 20) % 18) {
+      case 0: input[draw] &= ~uint64_t(0xffffffffu); break;
+      case 1: input[draw] |= 1u << 16; break;
+      case 2: input[draw] |= uint64_t(1) << 61; break;
+      case 3: pending.offsets[k] += rand() % 11 + 1; break;
+      case 4: pending.initial[slot] ^= 1; break;
+      case 5: final[slot] += 256; break;
+      case 6: published += 1; break;
+      case 7: pending.offsets[k] = SIZE_MAX - 3; break;
+      case 8: input[draw + 1] = 0; break;
+      case 9: input[draw + 1] ^= 127; break;
+      case 10: --bytes; break;
+      case 11: tail = !tail; break;
+      case 12: pending.mask = rand() % 32; break;
+    }
+    const auto saved = input;
+    auto* src = reinterpret_cast<const uint8_t*>(input.data());
+    Batch::Arguments generic{}, optimized{};
+    generic.fill(UINT64_MAX);
+    optimized.fill(UINT64_MAX);
+    uint32_t a = 0, b = 0;
+    bool ok = pending.Pack(src, bytes, published, 8, final, generic, a, tail);
+    assert(pending.PackForUpload(src, bytes, published, 8, final, optimized, b,
+                                 tail) == ok);
+    assert(input == saved);
+    if (ok) {
+      ++accepted;
+      assert(a == b && generic == optimized);
+    } else {
+      ++rejected;
+    }
+  }
+  assert(accepted && rejected);
+  std::printf("PASS small signatures %u accepted, %u rejected, exact payloads\n",
+              accepted, rejected);
+}
+int main() { Check(); CheckExtended(); CheckPartial(); CheckTails(); CheckSmall(); }

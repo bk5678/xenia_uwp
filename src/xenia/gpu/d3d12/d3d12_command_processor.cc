@@ -2744,9 +2744,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              copies.decisions, copies.wins, copies.median_old, copies.median_new,
              selected_lengths, copies.skipped);
       XELOGI("WAW_BATCH end={} tails={} tail_draws={} api_saved={} "
-             "skipped_restores={}",
+             "skipped_restores={} small_groups={} small_draws={}",
              deadline.interval, indirect.tail_groups, indirect.tail_draws,
-             indirect.tail_saved, indirect.skipped_restores);
+             indirect.tail_saved, indirect.skipped_restores,
+             indirect.small_groups, indirect.small_draws);
       const auto paths = waw_draw_paths_.Consume();
       XELOGI("WAW_PATH end={} "
              "run={},{},{},{} resume={},{},{},{} resident={},{},{},{} "

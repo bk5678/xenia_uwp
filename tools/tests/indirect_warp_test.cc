@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "xenia/gpu/d3d12/indirect_command.h"
+#include "xenia/gpu/d3d12/bound_triangle.h"
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -37,6 +38,27 @@ constexpr UINT Draws(UINT row) {
   if (row < 96) return Batch::kMaxDraws;
   return 5 + (row - 96) / Batch::kMasks;
 }
+
+// Keep one complete set of CPU-side records for each signature and
+// schedule. Neither timing path can read back the mapped upload heap.
+struct Source {
+  Batch::Pending pending;
+  std::array<uint64_t, Batch::kDraws * 7> words{};
+  __declspec(noinline) void Prepare(uint8_t* destination, const Batch::Views& last,
+                                    bool small) const {
+    Batch::Arguments out;
+    const auto* records = reinterpret_cast<const uint8_t*>(words.data());
+    UINT updates = 0;
+    const UINT n = pending.count;
+    const bool tail = n < Batch::kDraws;
+    const size_t bytes = pending.offsets[n];
+    const bool ok = small
+        ? pending.PackForUpload(records, bytes, 0, 8, last, out, updates, tail)
+        : pending.Pack(records, bytes, 0, 8, last, out, updates, tail);
+    assert(ok);
+    std::memcpy(destination, out.data(), n * Batch::Stride(pending.mask));
+  }
+};
 
 void Check(HRESULT hr, int line) {
   if (FAILED(hr)) {
@@ -185,12 +207,13 @@ void Run() {
     }
   }
   std::vector<std::array<Batch::Views, Batch::kMaxDraws>> rows(kRows);
+  std::vector<Source> sources(kRows);
   // Every signature with one full block, a partial extension and 128 draws.
   for (UINT r = 0; r < kRows; ++r) {
     const UINT mask = r & 31;
     Batch::Views views{};
-    std::array<uint64_t, Batch::kDraws * 7> records{};
-    Batch::Pending pending;
+    auto& records = sources[r].words;
+    auto& pending = sources[r].pending;
     size_t cursor = 0;
     const UINT initial = Draws(r) < Batch::kDraws ? Draws(r) : Batch::kDraws;
     for (UINT i = 0; i < initial; ++i) {
@@ -214,7 +237,7 @@ void Run() {
     assert(pending.mask == mask);
     Batch::Arguments payload;
     UINT updates = 0;
-    assert(pending.Pack(reinterpret_cast<const uint8_t*>(records.data()),
+    assert(pending.PackForUpload(reinterpret_cast<const uint8_t*>(records.data()),
                         cursor * 8, 0, 8, views, payload, updates,
                         initial < Batch::kDraws));
     Batch::Span page;
@@ -351,7 +374,17 @@ void Run() {
   // above is independent. These timed lists are never submitted and do not
   // measure GPU time, presentation, console speed or game frame rate.
   constexpr UINT repeats = 1024;
-  auto measure = [&](UINT r, bool indirect) {
+  // Compare recording alone with the sum of packing, copying into real
+  // upload memory and recording. Lists are closed but never submitted.
+  // This deliberately charges all work to one thread with no overlap.
+  enum Mode { kDirect, kPrepared, kGeneric, kSmall };
+  auto scratch = Buffer(device.Get(), repeats * sizeof(Batch::Arguments),
+                        D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+  void* mapping = nullptr;
+  CHECK_HR(scratch->Map(0, &empty, &mapping));
+  auto* target = static_cast<uint8_t*>(mapping);
+  std::memset(target, 0, repeats * sizeof(Batch::Arguments));
+  auto measure = [&](UINT r, Mode mode) {
     const UINT mask = r & 31, draws = Draws(r);
     CHECK_HR(allocator->Reset());
     CHECK_HR(cmd->Reset(allocator.Get(), pso.Get()));
@@ -373,20 +406,26 @@ void Run() {
     // The first draw resets every signature root on each repetition.
     // These rows always have a full first write.
     assert(writes[0] == mask);
+    const auto& source = sources[r];
+    const auto& pending = source.pending;
+    assert(pending.count == draws);
+    const UINT stride = (Batch::Stride(mask) * draws + 63u) & ~63u;
     const auto t = std::chrono::steady_clock::now();
     for (UINT i = 0; i < repeats; ++i) {
-      if (indirect) {
+      if (mode == kGeneric || mode == kSmall) {
+        source.Prepare(target + i * stride, rows[r][draws - 1], mode == kSmall);
+        Batch::Replay(cmd.Get(), signatures[mask].Get(), scratch.Get(),
+                      i * stride, rows[r][draws - 1], mask, true, draws);
+      } else if (mode == kPrepared) {
         Batch::Replay(cmd.Get(), signatures[mask].Get(), upload.Get(),
                       kArgs + r * Batch::Span::kBytes, rows[r][draws - 1],
                       mask, true, draws);
       } else {
         for (UINT k = 0; k < draws; ++k) {
-          for (UINT bits = writes[k]; bits; bits &= bits - 1) {
-            const auto j = std::countr_zero(bits);
-            cmd->SetGraphicsRootConstantBufferView(Batch::kSlots[j],
-                                                   rows[r][k][j]);
-          }
-          cmd->DrawIndexedInstanced(3, 1, k * 3, 0, 0);
+          const auto begin = pending.offsets[k] / 8;
+          const auto words = (pending.offsets[k + 1] / 8) - begin - 1;
+          xe::gpu::d3d12::BoundTriangle::Execute(
+              cmd.Get(), source.words.data() + begin + 1, UINT(words), true);
         }
       }
     }
@@ -395,23 +434,26 @@ void Run() {
     CHECK_HR(cmd->Close());
     return ns;
   };
-  for (UINT row : {97u, 99u, 127u, 129u, 131u, 159u, 161u, 163u, 191u,
-                   1u, 3u, 31u}) {
-    std::array<double, 7> direct{}, packed{};
-    for (UINT t = 0; t < 7; ++t) {
-      if (t & 1) {
-        packed[t] = measure(row, true);
-        direct[t] = measure(row, false);
-      } else {
-        direct[t] = measure(row, false);
-        packed[t] = measure(row, true);
+  for (UINT row : {96u, 97u, 98u, 99u, 100u, 127u, 128u, 129u, 130u, 131u,
+                   132u, 159u, 160u, 161u, 162u, 163u, 164u, 191u,
+                   0u, 1u, 2u, 3u, 4u, 31u}) {
+    std::array<std::array<double, 9>, 4> ns{};
+    for (UINT t = 0; t < 9; ++t) {
+      for (UINT i = 0; i < 4; ++i) {
+        auto mode = Mode((i + t) % 4);
+        ns[mode][t] = measure(row, mode);
       }
     }
-    std::sort(direct.begin(), direct.end());
-    std::sort(packed.begin(), packed.end());
-    std::printf("D3D12 recording only n=%u mask=%u direct_ns=%.2f indirect_ns=%.2f\n",
-                Draws(row), row & 31, direct[3], packed[3]);
+    for (auto& times : ns) std::sort(times.begin(), times.end());
+    bool eligible = Draws(row) == Batch::kDraws ||
+        sources[row].pending.TailWorthPacking(
+            sources[row].pending.offsets[Draws(row)], 0, 8, 72);
+    std::printf("D3D12 CPU n=%u mask=%u eligible=%u direct=%.2f prepared=%.2f "
+                "generic=%.2f small=%.2f ns\n", Draws(row), row & 31,
+                UINT(eligible), ns[kDirect][4], ns[kPrepared][4],
+                ns[kGeneric][4], ns[kSmall][4]);
   }
+  scratch->Unmap(0, nullptr);
   std::printf("PASS indirect D3D12 WARP, %u identical pixels, %u inherited "
               "draws, 32 signatures, 5 through 15 and 128 draws\n",
               kWidth * kHeight, kRows);
