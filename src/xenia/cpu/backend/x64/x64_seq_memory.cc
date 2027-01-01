@@ -1313,11 +1313,12 @@ static bool TryOffsetRun(X64Emitter& e, const hir::Instr* first,
     next = (writeback ? writeback : a.end)->next;
     if (replaces_base(a)) break;
   }
-  // Two checked operations don't justify the footprint of another
-  // boundary path. An unchecked stack/TLS pair needs no cold path at all.
+  // Avoid duplicating short checked reads in the boundary path. Despite
+  // winning some hot loops this enlarged 3-5 field reads by up to 96
+  // bytes and slowed larger code sets. Stack/TLS pairs need no cold path.
   const bool direct = xe::memory::allocation_granularity() <= 0x1000 ||
                       is_definitely_not_eo(base);
-  const auto minimum = compact ? (direct ? 2u : 3u) : (writes ? 3u : 6u);
+  const auto minimum = compact && direct ? 2u : (writes ? 3u : 6u);
   if (run.count < minimum) return false;
   auto emit_access = [](X64Emitter& host, const Operation& s, int32_t offset,
                         bool use_movbe) {

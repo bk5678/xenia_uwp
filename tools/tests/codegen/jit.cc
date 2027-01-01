@@ -453,7 +453,12 @@ static Measurements Paired(const Run& bridge, const Native& baseline,
       const auto& emitter = versions[v]->e;
       if (emitter.getSize() > stride-64) std::abort();
       const unsigned offset = twins ? (pass / 2) : (2 * (pass / 2) + slot);
-      slots.setSize(slot * stride + offset * 16);
+      const size_t cursor = slot * stride + offset * 16;
+      const auto& info = versions[v]->info;
+      const size_t pad = info.PrefixBytes(uintptr_t(slots.getCode()) + cursor);
+      if (pad > 16 || (pad & 15u)) std::abort();
+      slots.setSize(cursor + pad);
+      if (info.align_mixed && (uintptr_t(slots.getCurr()) & 31)) std::abort();
       entry[v] = slots.getCurr();
       slots.db(emitter.getCode(),emitter.getSize());
     }
@@ -716,6 +721,15 @@ static int ExerciseMixed(const Run& bridge) {
           for (unsigned mask=1; mask<=7; ++mask) {
             Native candidate(kernel,n,v,movbe,true,true,0,mask);
             const bool same = candidate.SameCode(control);
+            if (control.info.align_mixed || (same && candidate.info.align_mixed))
+              std::abort();
+            if (kernel == kMixedBranch && !movbe && n == 5 && v == 3 && mask == 7) {
+              if (!candidate.info.align_mixed) {
+                std::fprintf(stderr, "Missing mixed code placement guard\n");
+                return 1;
+              }
+              std::printf("PASS mixed code placement guard, 4 input slots\n");
+            }
             auto t = Paired(bridge,control,candidate,4096,[&](State& s) {
               fixture(s,kernel,n,v,5);
             });

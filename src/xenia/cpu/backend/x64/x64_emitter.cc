@@ -221,6 +221,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
       !debug_info_flags_ && !cvars::emit_source_annotations && !IsTracingData() &&
       !IsTracingInstr();
 
+  emitted_mxcsr_modes_ = 0;
   bool guest_math = fuse_conditions && cvars::waw_guest_math;
 #if XE_X64_PROFILER_AVAILABLE == 1
   guest_math = guest_math && !cvars::instrument_call_times;
@@ -727,6 +728,11 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   }
 
   assert_zero(code_offsets.prolog);
+  // Mixed scalar/vector kernels with both changes and guarded memory
+  // groups can be very sensitive to where their branches land. Bound
+  // padding to 16 bytes, leaving every ordinary leaf at its old alignment.
+  func_info.align_mixed = numeric_sites && dot_reuses && skip_outgoing_setup &&
+      emitted_mxcsr_modes_ == (uint32_t(MXCSRMode::Fpu) | uint32_t(MXCSRMode::Vmx));
   func_info.code_size.total = getSize();
   func_info.code_size.prolog = code_offsets.body - code_offsets.prolog;
   func_info.code_size.body = code_offsets.epilog - code_offsets.body;
@@ -2100,6 +2106,7 @@ bool X64Emitter::ChangeMxcsrMode(MXCSRMode new_mode, bool already_set) {
     return false;
   }
   assert_true(new_mode != MXCSRMode::Unknown);
+  emitted_mxcsr_modes_ |= uint32_t(new_mode);
 
   if (mxcsr_mode_ == MXCSRMode::Unknown) {
     const bool likely_change = previous_linear_mode_ != MXCSRMode::Unknown &&

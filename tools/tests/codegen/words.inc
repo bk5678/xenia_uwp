@@ -147,7 +147,7 @@ static int ExerciseWords(const Run& bridge,bool bench) {
             Native fast(kWords,n,shape,movbe,true,true,base,7,true);
             const bool different=!stock.SameCode(fast);
             const bool load=kind<4 || kind==7;
-            const bool expect=base==3 ? n>=3 : (load ? n<6 : n<3);
+            const bool expect=base==3 ? n>=(load ? 6 : 3) : (load ? n<6 : n<3);
             if (different!=expect) {
               std::fprintf(stderr,"word selection mismatch r%u n%d kind%d layout%d movbe%d\n",
                            base,n,kind,layout,movbe);
@@ -197,7 +197,7 @@ static int ExerciseWords(const Run& bridge,bool bench) {
       }
     }
   }
-  if (pairs!=1296 || ordinary!=20736 || limits!=6912 || changed!=744) return 1;
+  if (pairs!=1296 || ordinary!=20736 || limits!=6912 || changed!=624) return 1;
   std::printf("PASS integer streams %u pairs, %u changed, %u normal, %u boundary references\n",
               pairs,changed,ordinary,limits);
   return 0;

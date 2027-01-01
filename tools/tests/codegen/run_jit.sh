@@ -65,6 +65,9 @@ flags=(-std=c++20 -O1 -DXBYAK_ENABLE_OMITTED_OPERAND -I. -Isrc
        -Ithird_party/llvm/include -Ithird_party/fmt/include
        -DXE_ENABLE_ASSERTS=0 -DNDEBUG -ffunction-sections -fdata-sections
        -fvisibility=hidden "${host[@]}" -include "$here/jit_settings.h")
+"${CXX:-clang++}" "${flags[@]}" "$here/placement.cc" src/xenia/base/mutex.cc \
+    "${link[@]}" -o "$out/placement" >"$out/placement.log" 2>&1
+"$out/placement" | tee "$out/placement.txt"
 objects=()
 for unit in "$out"/x64_emitter.cc "$src"/x64_seq{uences,_control,_memory,_vector}.cc "$src"/x64_tracers.cc; do
   stem=$(basename "$unit" .cc)
@@ -82,4 +85,4 @@ grep -F "PASS numeric guard elide_e0=0, inline_mmio=0, granularity=65536" "$out/
 "$out/jit" bases | tee "$out/bases.txt"
 grep -Fq "PASS address policy 2560 pairs, 768 optimized, 1792 controls, 20480 states" "$out/bases.txt"
 "$out/jit" words | tee "$out/words-check.txt"
-grep -Fq "PASS integer streams 1296 pairs, 744 changed, 20736 normal, 6912 boundary references" "$out/words-check.txt"
+grep -Fq "PASS integer streams 1296 pairs, 624 changed, 20736 normal, 6912 boundary references" "$out/words-check.txt"

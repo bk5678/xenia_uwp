@@ -442,6 +442,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
   std::vector<Xbyak::Label*>
       label_cache_;  // for creating labels that need to be referenced much
                      // later by tail emitters
+  uint32_t emitted_mxcsr_modes_ = 0;
   MXCSRMode mxcsr_mode_ = MXCSRMode::Unknown;
   MXCSRMode previous_linear_mode_ = MXCSRMode::Unknown;
   const hir::Value* address_sum_ = nullptr;

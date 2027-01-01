@@ -45,6 +45,14 @@ struct EmitFunctionInfo {
   } code_size;
   size_t prolog_stack_alloc_offset;
   size_t stack_size;
+#if XE_ARCH_AMD64
+  // Only used for translated x64 functions that combine guarded memory
+  // groups with both floating modes. All code starts are already 16-aligned.
+  bool align_mixed = false;
+  size_t PrefixBytes(uintptr_t cursor) const {
+    return align_mixed ? (uintptr_t(0) - cursor) & uintptr_t(31) : 0;
+  }
+#endif
 #if XE_ARCH_ARM64
   // Offset from SP where x30 (LR) is saved.  ARM64 callees save LR
   // explicitly at varying offsets; the unwind info generator needs this
@@ -156,6 +164,14 @@ class CodeCacheBase : public CodeCache {
     {
       auto global_lock = global_critical_region_.Acquire();
 
+#if XE_ARCH_AMD64
+      // Reserve before computing the map range, unwind address and both
+      // aliases. The prefix belongs to neither neighbouring function.
+      const size_t prefix = function_info ? func_info.PrefixBytes(
+          uintptr_t(generated_code_execute_base_) + generated_code_offset_) : 0;
+      assert_true(!prefix || prefix == 16);
+      generated_code_offset_ += prefix;
+#endif
       code_execute_address =
           generated_code_execute_base_ + generated_code_offset_;
       code_execute_address_out = code_execute_address;
@@ -185,6 +201,12 @@ class CodeCacheBase : public CodeCache {
       // Commit memory if needed.
       EnsureCommitted(high_mark);
 
+#if XE_ARCH_AMD64
+      if (prefix) {
+        self().FillCode(code_write_address - prefix, prefix);
+        self().FlushCodeRange(code_write_address - prefix, prefix);
+      }
+#endif
       // Copy code.
       std::memcpy(code_write_address, machine_code, func_info.code_size.total);
 
@@ -245,15 +267,17 @@ class CodeCacheBase : public CodeCache {
     uint32_t key = uint32_t(host_pc - code_base);
     void* fn_entry = std::bsearch(
         &key, generated_code_map_.data(), generated_code_map_.size(),
-        sizeof(std::pair<uint32_t, Function*>),
+        sizeof(generated_code_map_[0]),
         [](const void* key_ptr, const void* element_ptr) {
           auto key = *reinterpret_cast<const uint32_t*>(key_ptr);
           auto element =
               reinterpret_cast<const std::pair<uint64_t, GuestFunction*>*>(
                   element_ptr);
+          // The stored high mark is exclusive. The next function may
+          // start exactly there, or this may be the first padding byte.
           if (key < (element->first >> 32)) {
             return -1;
-          } else if (key > uint32_t(element->first)) {
+          } else if (key >= uint32_t(element->first)) {
             return 1;
           } else {
             return 0;

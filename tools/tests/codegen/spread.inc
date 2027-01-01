@@ -37,9 +37,11 @@ constexpr unsigned largest = 1024, calls = 16384;
 
 struct Program {
   std::array<Set,3> program;
+  std::array<std::vector<backend::EmitFunctionInfo>,3> layout;
   void Generate(bool movbe) {
     std::mt19937 rng(398114);
     for (auto& pool : program) pool.clear();
+    for (auto& pool : layout) pool.clear();
     for (unsigned i=0; i<largest*2; ++i) {
       const bool integer = !(i % 2);
       Kernel kernel = integer ? kWords : Kernel(rng()%10);
@@ -55,6 +57,7 @@ struct Program {
         const auto* data = code.e.getCode();
         if (!code.e.getSize() || code.e.getSize()>4096) std::abort();
         program[v].emplace_back(data,data+code.e.getSize());
+        layout[v].push_back(code.info);
       }
     }
   }
@@ -94,15 +97,18 @@ void Run(const Program& programs, const Dispatch& d, bool movbe,
       for (unsigned i=0; i<n; ++i) {
         const unsigned k = (kind==1 || kind==4) ? 2*i : kind==2 ? 2*i+1 : i;
         const auto& body = programs.program[choices[v]][k];
+        const auto& info = programs.layout[choices[v]][k];
+        cursor += info.PrefixBytes(uintptr_t(space.getCode())+cursor);
         space.setSize(cursor);
         entries[i] = space.getCurr();
+        if (info.align_mixed && (uintptr_t(entries[i]) & 31u)) std::abort();
         space.db(body.data(),body.size());
         // Round to 16 bytes and reserve a representative 16 byte gap
         // for unwind data. No Windows unwinder is called here.
         cursor += ((body.size()+15u)&~size_t(15u))+16u;
       }
       if (cursor > (slot+1)*stride) std::abort();
-      footprint[v]=cursor-first;
+      if (!pass) footprint[v]=cursor-first;
       for (unsigned i=0; i<calls; ++i) tables[v][i]=entries[order[i%n]];
     }
     space.setProtectModeRE();

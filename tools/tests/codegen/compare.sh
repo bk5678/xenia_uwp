@@ -12,6 +12,7 @@ for pass in 1 2 3; do
   "$output/x64/jit" modes >"$output/x64/modes-$pass.txt"
   "$output/x64/jit" vectors >"$output/x64/vectors-$pass.txt"
   "$output/x64/jit" mix >"$output/x64/mix-$pass.txt"
+  grep -Fq "PASS mixed code placement guard" "$output/x64/mix-$pass.txt"
   "$output/x64/jit" words bench >"$output/x64/words-$pass.txt"
   "$output/x64/jit" spread >"$output/x64/spread-$pass.txt"
 done

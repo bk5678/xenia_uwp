@@ -7,7 +7,7 @@ import sys
 def load(path):
     rows = {}
     data = Path(path).read_text()
-    if "PASS integer streams 1296 pairs, 744 changed, 20736 normal, 6912 boundary references" not in data:
+    if "PASS integer streams 1296 pairs, 624 changed, 20736 normal, 6912 boundary references" not in data:
         raise ValueError("Missing integer reference tests")
     for line in data.splitlines():
         if not line.startswith("word "):
@@ -41,9 +41,9 @@ if __name__ == "__main__":
         if not runs[0][key][0][0]:
             unchanged.append(change)
         print("WORD_CASE",*key,*runs[0][key][0],*times,change)
-    if len(unchanged) != 312:
+    if len(unchanged) != 432:
         raise ValueError(f"Control coverage changed: {len(unchanged)}")
     print("PASS integer controls",len(unchanged),"median",median(unchanged),
-          "absolute p95", sorted(map(abs,unchanged))[296],
+          "absolute p95", sorted(map(abs,unchanged))[410],
           "worst",max(map(abs,unchanged)))
     print("PASS integer timings 864 cases, 3 runs, 4 addresses")
