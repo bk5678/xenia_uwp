@@ -16,6 +16,7 @@
 #include "xenia/gpu/geometry_index.h"
 #include "xenia/gpu/geometry_upload.h"
 #include "xenia/gpu/stream_upload_window.h"
+#include "xenia/gpu/write_locality.h"
 #include "xenia/gpu/validated_range_cache.h"
 
 namespace xe {
@@ -97,7 +98,7 @@ class SharedMemory {
     return page_epoch_.Unchanged(index.stamp());
   }
   void BeginStreamUploadFrame(bool enabled, bool geometry = false,
-                              bool footprints = false) {
+                              bool footprints = false, bool locality = false) {
     footprint_.Begin(enabled && footprints && stream_checks_ && geometry &&
                      memory_invalidation_callback_handle_ &&
                      page_size_log2_ == 12 &&
@@ -111,11 +112,16 @@ class SharedMemory {
     const bool local_writes = geometry && page_size_log2_ == 12 &&
                               memory_invalidation_callback_handle_;
     stream_window_.BeginFrame(enabled, local_writes);
+    write_locality_.Begin(enabled && local_writes && locality);
     // An aligned group fits entirely in the sparse allocation already made
     // by RequestRange, or in the permanently resident buffer.
     geometry_upload_.Begin(enabled && geometry && page_size_log2_ == 12 &&
                            host_gpu_memory_sparse_granularity_log2_ >= 16 &&
                            memory_invalidation_callback_handle_);
+  }
+  WriteLocality::Stats ConsumeWriteLocality() {
+    auto lock = global_critical_region_.Acquire();
+    return write_locality_.Consume();
   }
   StreamUploadWindow::Counts ConsumeUploadWindowCounts() {
     auto lock = global_critical_region_.Acquire();
@@ -316,6 +322,7 @@ class SharedMemory {
   bool reuse_upload_lock_ = false;
   bool reuse_upload_lock_for_stats_ = false;
   StreamUploadWindow stream_window_;
+  WriteLocality write_locality_;
   GeometryFootprint footprint_;
   GeometryUpload geometry_upload_;
   PageReadEpoch page_epoch_;

@@ -147,15 +147,37 @@ void UWP::StartXenia() {
   xe::InitializeWin32App(app->GetName());
 
   if (app->OnInitialize()) {
-    RefreshPaths();
+    bool have_library = false;
     try {
       const auto id = launch_once::Consume(
           xe::to_path(GetLocalState()) / "xenia-launch-once.txt");
       if (!id.empty() && !HasGamePath()) {
-        const auto game = launch_once::Find(
-            id, s_games, s_paths,
-            [](const std::string& value) { return xe::to_path(value); },
-            NormalizeScannedPath, GetTitleIdFromPath);
+        const auto path = [](const std::string& s) { return xe::to_path(s); };
+        std::string game = launch_once::SingleRoot(
+            id, cvars::gamepaths, path,
+            [](const auto& p) { return xe::path_to_utf8(p); },
+            NormalizeScannedPath,
+            [](const auto& p) {
+              const auto sig = xe::GetFileSignature(p);
+              return sig == xe::Emulator::FileSignatureType::XEX1 ||
+                     sig == xe::Emulator::FileSignatureType::XEX2;
+            },
+            GetTitleIdFromPath);
+        if (!game.empty()) {
+          auto root = cvars::gamepaths;
+          if (!root.empty() && root.back() == ';') root.pop_back();
+          s_paths = {root};
+          s_games.clear();
+          s_scanned_paths.clear();
+          AddGameEntry(path(game), xe::path_to_utf8(path(game).parent_path().filename()));
+          have_library = true;
+          XELOGI("UWP: one-time launch validated at single library root");
+        } else {
+          RefreshPaths();
+          have_library = true;
+          game = launch_once::Find(id, s_games, s_paths, path,
+                                   NormalizeScannedPath, GetTitleIdFromPath);
+        }
         if (!game.empty()) {
           SetAutomaticLaunch(game);
           if (id == "4156081C" &&
@@ -171,7 +193,9 @@ void UWP::StartXenia() {
       }
     } catch (const std::exception&) {
       XELOGW("UWP: one-time launch unavailable, opening the library");
+      have_library = false;
     }
+    if (!have_library) RefreshPaths();
     // to-do, remodel this so it doesn't instantly shutdown.
     //app->InvokeOnDestroy();
   }

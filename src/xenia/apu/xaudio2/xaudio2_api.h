@@ -94,7 +94,15 @@ struct XAUDIO2_VOICE_STATE {
   UINT64 SamplesPlayed;
 };
 
-struct XAUDIO2_PERFORMANCE_DATA;
+// XAudio 2.8 performance counters. Keep both 64-bit counters first and
+// all twelve 32-bit words, including the reserved XMA fields.
+struct XAUDIO2_PERFORMANCE_DATA {
+  UINT64 audio_cycles, total_cycles;
+  UINT32 min_quantum, max_quantum, memory_bytes, latency_samples;
+  UINT32 glitches, active_sources, total_sources, active_submixes;
+  UINT32 resamplers, matrix_mixes, xma_voices, xma_streams;
+};
+static_assert(sizeof(XAUDIO2_PERFORMANCE_DATA) == 64);
 
 struct XAUDIO2_DEBUG_CONFIGURATION {
   UINT32 TraceMask;

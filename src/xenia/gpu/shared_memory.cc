@@ -840,9 +840,10 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
   const uint32_t requested = physical_address_start >> page_size_log2_;
   if (stream_uploads_ && !exact_range &&
       requested == (physical_address_last >> page_size_log2_)) {
-    stream_window_.Limit(requested,
-                         SharedPageValidity::Load(system_page_flags_valid_[block_first]),
-                         page_first, page_last);
+    const uint64_t valid =
+        SharedPageValidity::Load(system_page_flags_valid_[block_first]);
+    stream_window_.Limit(requested, valid, page_first, page_last);
+    write_locality_.Limit(requested, valid, page_first, page_last);
   }
 
   PageReadEpoch::Change pages_changing(page_epoch_);

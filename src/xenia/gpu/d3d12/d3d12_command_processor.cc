@@ -72,6 +72,10 @@ DEFINE_bool(waw_upload_comparison, false,
             "WaW only. Reuse held locks, compare real D3D upload times by "
             "size and keep the established copy on inconclusive results.",
             "GPU");
+DEFINE_bool(waw_write_locality, false,
+            "WaW only. Keep watches on adjacent graphics pages after "
+            "recurring writes. Requires streaming and geometry uploads.",
+            "GPU");
 DEFINE_uint32(waw_geometry_uploads, 0,
               "WaW only. Group recurring CPU-invalidated geometry uploads. "
               "Requires waw_stream_uploads. 0 off, 1 on, 2 compare.", "GPU");
@@ -2485,6 +2489,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     replay_finish_ms_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
     shared_memory_->ConsumeUploadWindowCounts();
+    shared_memory_->ConsumeWriteLocality();
     Clock::ConsumeTickReadEstimate();
     render_target_cache_->ConsumeHostTargetHits();
     texture_cache_->ResetSamplerCounters();
@@ -2608,6 +2613,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       }
       const auto range_stats = shared_memory_->ConsumeRangeRequestStats();
       const auto windows = shared_memory_->ConsumeUploadWindowCounts();
+      const auto locality = shared_memory_->ConsumeWriteLocality();
       const auto indirect = deferred_command_list_.ConsumeIndirectStats();
       XELOGI("WAW_FRAME n={} end={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
@@ -2749,6 +2755,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              copies.sampled[1], copies.timed_pages[1], copies.ns[1],
              copies.decisions, copies.wins, copies.median_old, copies.median_new,
              selected_lengths, copies.skipped);
+      if (locality.frames) {
+        XELOGI("WAW_LOCAL end={} frames={} trials={} trims={} pages={} "
+               "retries={} prefix={} active={} backoff={}",
+               deadline.interval, locality.frames, locality.trials,
+               locality.trims, locality.pages, locality.retries,
+               locality.prefix, locality.active, locality.backoff);
+      }
       XELOGI("WAW_BATCH end={} tails={} tail_draws={} api_saved={} "
              "skipped_restores={} small_groups={} small_draws={} "
              "triples={} quads={}",
@@ -5286,7 +5299,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         safe && (cvars::waw_geometry_uploads == 1 ||
                  (cvars::waw_geometry_uploads == 2 && waw_reporting_ &&
                   replay_compare_enabled_)),
-        cvars::waw_geometry_footprints && !pix_capturing_);
+        cvars::waw_geometry_footprints && !pix_capturing_,
+        safe && cvars::waw_write_locality);
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {

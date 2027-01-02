@@ -71,5 +71,29 @@ std::string Find(
   return selected;
 }
 
+// A one-shot request may avoid a recursive content scan only when the
+// configured library has exactly one absolute root. Never derive a path
+// from the marker. Keep the same title lookup and normalized root checks.
+template <typename ToPath, typename FromPath, typename Normalize,
+          typename IsExecutable, typename TitleId>
+std::string SingleRoot(const std::string& id, std::string root,
+                       ToPath to_path, FromPath from_path, Normalize normalize,
+                       IsExecutable executable, TitleId title_id) {
+  if (id != "4156081C" || root.empty()) return {};
+  if (root.back() == ';') root.pop_back();
+  if (root.empty() || root.find(';') != std::string::npos ||
+      root.find(char(0)) != std::string::npos) return {};
+  namespace fs = std::filesystem;
+  const auto directory = to_path(root);
+  if (!directory.is_absolute()) return {};
+  std::error_code ec;
+  if (!fs::is_directory(fs::symlink_status(directory, ec)) || ec) return {};
+  const auto file = directory / "default.xex";
+  if (!fs::is_regular_file(fs::symlink_status(file, ec)) || ec ||
+      !executable(file)) return {};
+  const auto name = from_path(file);
+  return Find(id, {{name, ""}}, {root}, to_path, normalize, title_id);
+}
+
 }  // namespace launch_once
 }  // namespace UWP

@@ -12,6 +12,10 @@
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/xaudio2/xaudio2_audio_driver.h"
 
+DEFINE_bool(waw_output_stereo, false,
+            "WaW only. Mix the six game planes to a stereo source before "
+            "XAudio2. Requires waw_audio_queue. Restart to change.", "APU");
+
 namespace xe {
 namespace apu {
 namespace xaudio2 {
@@ -33,6 +37,10 @@ X_STATUS XAudio2AudioSystem::CreateDriver(size_t index,
                                           AudioDriver** out_driver) {
   assert_not_null(out_driver);
   auto driver = std::make_unique<XAudio2AudioDriver>(semaphore);
+  if (render_target_.load(std::memory_order_relaxed) &&
+      cvars::waw_output_stereo) {
+    driver->EnableStereo();
+  }
   if (!driver->Initialize()) {
     driver->Shutdown();
     return X_STATUS_UNSUCCESSFUL;

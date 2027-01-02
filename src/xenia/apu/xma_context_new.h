@@ -61,6 +61,9 @@ class XmaContextNew : public XmaContext {
   bool Work() override;
   // Synchronous owner. Do not arm the worker or consume its completion.
   bool WorkDirect();
+  void SetOutputChecks(bool enabled) {
+    check_output_.store(enabled, std::memory_order_relaxed);
+  }
 
   void Enable() override;
   void Clear() override;
@@ -68,6 +71,7 @@ class XmaContextNew : public XmaContext {
   void Release() override;
 
  private:
+  std::atomic<bool> check_output_{false};
   bool DecodeLocked(bool direct);
   void ClearLocked(XMA_CONTEXT_DATA* data);
   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);

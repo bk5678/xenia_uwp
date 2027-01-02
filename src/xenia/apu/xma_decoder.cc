@@ -207,7 +207,8 @@ void XmaDecoder::BeginTitle(uint32_t title_id) {
 #else
   bool supported = false;
 #endif
-  for (const auto* context : direct_contexts_) {
+  for (auto* context : direct_contexts_) {
+    if (context) context->SetOutputChecks(title_id == 0x4156081C);
     supported = supported && context != nullptr;
   }
   direct_dispatch_.Configure(title_id, cvars::waw_direct_xma, supported);

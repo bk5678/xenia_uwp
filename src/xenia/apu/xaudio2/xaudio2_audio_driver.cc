@@ -162,7 +162,7 @@ bool XAudio2AudioDriver::InitializeObjects(Objects& objects) {
   WAVEFORMATIEEEFLOATEX waveformat;
 
   waveformat.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-  waveformat.Format.nChannels = frame_channels_;
+  waveformat.Format.nChannels = stereo_ ? 2 : frame_channels_;
   waveformat.Format.nSamplesPerSec = frame_frequency_;
   waveformat.Format.wBitsPerSample = 32;
   waveformat.Format.nBlockAlign =
@@ -241,10 +241,21 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
     memcpy(output_frame, frame, frame_size_);
   }
 
+  const bool measure = queue_.active() && need_format_conversion_ &&
+                       frame_channels_ == RenderSignal::kChannels &&
+                       channel_samples_ == RenderSignal::kFrames;
+  const unsigned channels = stereo_ ? 2 : frame_channels_;
+  if (measure || stereo_) {
+    signal_.Prepare(output_frame, stereo_);
+    const auto prev = (current_frame_ + frame_count_ - 1) % frame_count_;
+    signal_.Observe(output_frame, have_previous_ ? frames_[prev] : nullptr,
+                    channels);
+  }
+
   api::XAUDIO2_BUFFER buffer;
   buffer.Flags = 0;
   buffer.pAudioData = reinterpret_cast<BYTE*>(output_frame);
-  buffer.AudioBytes = frame_size_;
+  buffer.AudioBytes = channel_samples_ * channels * sizeof(float);
   buffer.PlayBegin = 0;
   buffer.PlayLength = channel_samples_;
   buffer.LoopBegin = api::XE_XAUDIO2_NO_LOOP_REGION;
@@ -261,10 +272,15 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
       queue_.VoiceError();
       semaphore_->Release(1, nullptr);
     }
+    signal_.Discard();
     XELOGE("SubmitSourceBuffer failed with 0x{:08X}", hr);
     return;
   }
 
+  if (measure || stereo_) {
+    signal_.Commit();
+    have_previous_ = true;
+  }
   current_frame_ = (current_frame_ + 1) % frame_count_;
   if (queue_.active()) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -282,6 +298,31 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
              stats.avg_x100, stats.empty, stats.starved, stats.errors,
              stats.held, stats.max_gap_us, stats.elapsed_us, stats.max_late_us,
              stats.decisions, stats.unanswered, stats.rescues, stats.refills);
+      // These are three different stages. A full source queue can still
+      // contain clipped/silent samples or miss a device processing deadline.
+      if (measure && api_minor_version_ >= 8) {
+        api::XAUDIO2_PERFORMANCE_DATA perf{};
+        api::XAUDIO2_VOICE_STATE voice{};
+        float ratio = 0.0f;
+        objects_.api_2_8.audio->GetPerformanceData(&perf);
+        objects_.api_2_8.pcm_voice->GetState(&voice);
+        objects_.api_2_8.pcm_voice->GetFrequencyRatio(&ratio);
+        const auto s = signal_.Take();
+        const uint64_t played = voice.SamplesPlayed;
+        const uint32_t glitches = perf.glitches;
+        XELOGI("WAW_SIGNAL packets={} channels={} rate={} silent={} "
+               "repeated={} invalid={} over={} active={} jumps={} edges={} "
+               "played={} ratio={} glitches={} latency={} resamplers={} "
+               "matrices={} audio_cycles={} total_cycles={}",
+               s.packets, channels, frame_frequency_, s.silent, s.repeated,
+               s.invalid, s.over, s.active, s.jumps, s.edges,
+               played < last_played_ ? 0 : played - last_played_, ratio,
+               glitches - last_glitches_, uint32_t(perf.latency_samples),
+               uint32_t(perf.resamplers), uint32_t(perf.matrix_mixes),
+               uint64_t(perf.audio_cycles), uint64_t(perf.total_cycles));
+        last_played_ = played;
+        last_glitches_ = glitches;
+      }
     }
   }
 

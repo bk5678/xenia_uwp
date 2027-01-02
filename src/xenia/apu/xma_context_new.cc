@@ -10,6 +10,8 @@
 #include "xenia/apu/xma_context_new.h"
 #include "xenia/apu/xma_helpers.h"
 
+#include <cstring>
+
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
@@ -602,9 +604,51 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data, bool direct) {
 
   raw_frame_.fill(0);
 
-  PrepareDecoder(data->sample_rate, bool(data->is_stereo));
+  const int prepared =
+      PrepareDecoder(data->sample_rate, bool(data->is_stereo));
   PreparePacket(packet_info.current_frame_size_, padding_start);
-  if (DecodePacket(av_context_, av_packet_, av_frame_)) {
+  const bool decoded =
+      prepared >= 0 && DecodePacket(av_context_, av_packet_, av_frame_);
+  if (check_output_.load(std::memory_order_relaxed)) {
+    // The dedicated worker owns these counters. Sample one decoded frame
+    // in sixteen, never log any individual samples or retain a stream.
+    struct Totals {
+      uint32_t count = 0, stereo = 0, no_frame = 0, reopens = 0;
+      uint32_t short_frame = 0, invalid = 0, over = 0, tested = 0;
+      uint32_t missing = 0;
+    };
+    static thread_local Totals t;
+    ++t.count;
+    t.stereo += bool(data->is_stereo);
+    t.reopens += prepared > 0;
+    if (!decoded) {
+      ++t.no_frame;  // Includes normal decoder warmup.
+    } else if (av_frame_->nb_samples < int(kSamplesPerFrame)) {
+      ++t.short_frame;
+    } else if (!av_frame_->data[0] ||
+               (data->is_stereo && !av_frame_->data[1])) {
+      ++t.missing;
+    } else if ((t.count & 15) == 1 && av_frame_->format == AV_SAMPLE_FMT_FLTP) {
+      for (unsigned c = 0; c < (data->is_stereo ? 2u : 1u); ++c) {
+        for (unsigned i = 0; i < kSamplesPerFrame; ++i) {
+          uint32_t bits;
+          std::memcpy(&bits, av_frame_->data[c] + i * sizeof(float), 4);
+          bits &= 0x7FFFFFFFu;
+          t.invalid += bits >= 0x7F800000u;
+          t.over += bits > 0x3F800000u && bits < 0x7F800000u;
+        }
+        t.tested += kSamplesPerFrame;
+      }
+    }
+    if (t.count == 4096) {
+      XELOGI("WAW_XMA attempts={} stereo={} no_frame={} reopens={} "
+             "short={} missing={} tested={} invalid={} over={}",
+             t.count, t.stereo, t.no_frame, t.reopens, t.short_frame,
+             t.missing, t.tested, t.invalid, t.over);
+      t = {};
+    }
+  }
+  if (decoded) {
     // dump_raw(av_frame_, id());
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data),
                  bool(data->is_stereo), raw_frame_.data());

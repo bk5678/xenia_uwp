@@ -55,6 +55,41 @@ int main() {
   assert(find(id) == path);
   roots.push_back(root.string());
   assert(find(id).empty());
+  const auto file = root / "default.xex";
+  assert(!fs::exists(file));
+  unsigned calls = 0;
+  bool signature = true;
+  std::string actual = "4156081C";
+  auto one = [&](std::string title, std::string directory) {
+    return UWP::launch_once::SingleRoot(title, directory, to_path,
+        [](const auto& x) { return x.string(); }, normalize,
+        [&](const auto& x) { return signature && x == file; },
+        [&](const auto& name) {
+          assert(name == file.string());
+          ++calls;
+          return actual;
+        });
+  };
+  assert(one(actual, root.string()).empty());
+  std::ofstream(file) << "test";
+  assert(one(id, root.string()).empty());
+  assert(one(actual, "").empty());
+  assert(one(actual, "relative").empty());
+  assert(one(actual, root.string() + ";" + root.string()).empty());
+  assert(one(actual, root.string() + ";;").empty());
+  signature = false;
+  assert(one(actual, root.string()).empty());
+  assert(!calls);
+  signature = true;
+  assert(one(actual, root.string() + ";") == file.string());
+  assert(one(actual, root.string()) == file.string());
+  actual = "00000000";
+  assert(one("4156081C", root.string()).empty());
+  assert(calls == 3);
+  fs::remove(file);
+  fs::create_directory(file);
+  assert(one("4156081C", root.string()).empty());
+  fs::remove(file);
   std::puts("PASS single use, malformed input, no path arguments, title and "
             "directory checks, ambiguous library, no launch loop");
 }

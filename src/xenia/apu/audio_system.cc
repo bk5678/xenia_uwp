@@ -390,7 +390,23 @@ void AudioSystem::SubmitFrame(size_t index, float* samples) {
     }
     return;
   }
-  (clients_[index].driver)->SubmitFrame(samples);
+  auto& client = clients_[index];
+  client.driver->SubmitFrame(samples);
+  // A guest callback may have delegated the work. In that case the worker
+  // can already be waiting on the old deadline. Schedule only one bounded
+  // early wake, under the same lock as Schedule and only for fresh audio.
+  if (callback_slot != &client && cvars::waw_audio_refill && worker_running_ &&
+      !paused_) {
+    auto* queue = client.driver->render_queue();
+    if (queue && queue->urgent()) {
+      const auto now = std::chrono::steady_clock::now().time_since_epoch();
+      const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now);
+      if (queue->TryRefill(uint64_t(us.count()), kAudioIntervalSlack,
+                           client.next_pump_us)) {
+        pending_work_event_->Set();
+      }
+    }
+  }
 }
 
 // Called under the lifecycle lock, with no callback executing on this slot.
