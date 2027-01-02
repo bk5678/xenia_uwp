@@ -49,6 +49,9 @@ DEFINE_int32(waw_audio_queue, 0,
              "WaW XAudio2 only. Adaptive 6-24 frame queue limit. "
              "Zero preserves the original pacing.",
              "APU");
+DEFINE_bool(waw_render_cpu, false,
+            "WaW only. Place the XAudio render callback on guest CPU 4. "
+            "This changes the guest processor role only.", "APU");
 DEFINE_bool(waw_voice_sync, false,
             "WaW only. Ask each new mixer client to initialize voice "
             "category gains once through the standard XAudio imports.",
@@ -141,7 +144,13 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
   // As we run audio callbacks the debugger must be able to suspend us.
   worker_thread_->set_can_debugger_suspend(true);
   worker_thread_->set_name("Audio Worker");
-  worker_thread_->Create();
+  const auto created = worker_thread_->Create();
+  if (XFAILED(created)) {
+    worker_running_ = false;
+    worker_thread_.reset();
+    return created;
+  }
+  default_render_cpu_ = worker_thread_->active_cpu();
   // Set high priority for this thread for better pacing.
   worker_thread_->SetPriority(24);
   return X_STATUS_SUCCESS;
@@ -150,6 +159,17 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
 void AudioSystem::BeginTitle(uint32_t title_id) {
   auto global_lock = global_critical_region_.Acquire();
   check_mix_ = title_id == 0x4156081C;
+  if (worker_thread_) {
+    const uint8_t cpu = RenderCpu(title_id, cvars::waw_render_cpu,
+                                  default_render_cpu_);
+    if (worker_thread_->active_cpu() != cpu) {
+      worker_thread_->SetActiveCpu(cpu, false);
+    }
+    if (check_mix_) {
+      XELOGI("WAW_RENDER default={} guest={} selected={}", default_render_cpu_,
+             worker_thread_->active_cpu(), cvars::waw_render_cpu);
+    }
+  }
   render_target_ = RenderQueue::Target(title_id, cvars::waw_audio_queue);
   // The worker may briefly raise its own priority on a measured shortage.
 }
@@ -420,7 +440,9 @@ void AudioSystem::ObserveVoiceBoundary(bool kick) {
   auto& probe = thread->voice_probe;
   if (!probe) {
     probe = std::make_shared<mixer_audit::Voice>();
-    XELOGI("WAW_VOICE source={}", kick ? "xma" : "category");
+    auto* mixer = kernel::XThread::GetCurrentThread();
+    XELOGI("WAW_VOICE source={} cpu={}", kick ? "xma" : "category",
+           mixer ? int(mixer->active_cpu()) : -1);
   }
   mixer_audit::compiling_voice = true;
   if (probe->Finish(kick)) {
@@ -435,18 +457,17 @@ void AudioSystem::ObserveVoiceBoundary(bool kick) {
            direct.physical + other.physical, direct.visits + other.visits,
            direct.active + other.active, direct.stores + other.stores,
            direct.stores_active + other.stores_active);
-    unsigned rows = 0;
-    for (unsigned pass = 0; pass < 3 && rows < 38; ++pass) {
-      for (unsigned j = 0; j < mixer_audit::kSites && rows < 38; ++j) {
-        const auto& t = record.totals[j];
-        const unsigned hits = t.hits[0] + t.hits[1];
-        const unsigned live = t.nonempty[0] + t.nonempty[1];
-        const unsigned tier = t.direct[0] ? 0 : hits >= 128 && live && live * 2 < hits ? 1 : 2;
-        if (tier != pass || (tier == 2 && hits < 512)) continue;
-        XELOGI("WAW_INPUT site={} op={} ring={} in={},{},{} out={},{},{}",
-               j, t.type, t.direct[0], t.frames[0], t.hits[0], t.nonempty[0],
-               t.frames[1], t.hits[1], t.nonempty[1]);
-        ++rows;
+    // Emit a bounded number of complete windows only during diagnostics.
+    if (probe->one_piece && probe->split &&
+        (probe->windows < 12 || !(probe->windows % 16))) {
+      XELOGI("WAW_COMPARE regular={} split={}", probe->one_piece, probe->split);
+      for (unsigned j = 0; j < mixer_audit::kSites; ++j) {
+        const auto& t = probe->segments[j];
+        if (!t.frames[0] && !t.frames[1]) continue;
+        XELOGI("WAW_INPUT site={} op={} ring={} in={},{},{},{},{} out={},{},{},{},{}",
+               j, t.type, t.direct[0] + t.direct[1], t.frames[0], t.hits[0],
+               t.nonempty[0], t.lane[0], t.changes[0], t.frames[1], t.hits[1],
+               t.nonempty[1], t.lane[1], t.changes[1]);
       }
     }
     probe->ResetWindow();

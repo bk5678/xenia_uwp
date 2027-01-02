@@ -39,6 +39,7 @@
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/base/block_profile.h"
+#include "xenia/base/mixer_audit.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/function_debug_info.h"
@@ -286,7 +287,10 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
       !IsTracingInstr();
 
   emitted_mxcsr_modes_ = 0;
-  bool guest_math = fuse_conditions && cvars::waw_guest_math;
+  const bool audit_voice = mixer_audit::compiling_voice &&
+      mixer_audit::enabled.load(std::memory_order_relaxed) &&
+      !debug_info_flags_ && !IsTracingData() && !IsTracingInstr();
+  bool guest_math = fuse_conditions && cvars::waw_guest_math && !audit_voice;
 #if XE_X64_PROFILER_AVAILABLE == 1
   guest_math = guest_math && !cvars::instrument_call_times;
 #endif
@@ -675,6 +679,41 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
         assert_always();
         XELOGE("Unable to process HIR opcode {}", GetOpcodeName(instr->opcode));
         break;
+      }
+      if (audit_voice && new_tail == instr->next && instr->dest &&
+          instr->dest->type == hir::VEC128_TYPE && !instr->dest->IsConstant() &&
+          uint32_t(instr->dest->reg.index) < XMM_COUNT &&
+          instr->opcode->num != hir::OPCODE_LOAD &&
+          instr->opcode->num != hir::OPCODE_LVL &&
+          instr->opcode->num != hir::OPCODE_LVR) {
+        // Independent, one-in-sixteen aggregate probes. No host calls,
+        // no guest reads and no vector writes. Preserve flags even when
+        // the next instruction is a conditional producer or consumer.
+        using mixer_audit::Site;
+        const unsigned id = mixer_audit::next_site.fetch_add(
+            1, std::memory_order_relaxed);
+        if (id < mixer_audit::kSites) {
+          const int offset = int(id * sizeof(Site));
+          Xbyak::Xmm out;
+          SetupReg(instr->dest, out);
+          Xbyak::Label done;
+          pushfq();
+          mov(rdx, qword[GetContextReg() + offsetof(ppc::PPCContext, mix_counters)]);
+          test(rdx, rdx);
+          jz(done, T_NEAR);
+          mov(dword[rdx + offset + offsetof(Site, operation)],
+              64u + uint32_t(instr->opcode->num));
+          inc(dword[rdx + offset + offsetof(Site, count)]);
+          vptest(out, out);
+          jz(done);
+          inc(dword[rdx + offset + offsetof(Site, present)]);
+          vmovd(eax, out);
+          test(eax, 0x7fffffff);
+          jz(done);
+          inc(dword[rdx + offset + offsetof(Site, lane)]);
+          L(done);
+          popfq();
+        }
       }
       if (mode_paths_) mode_targets.Branch(instr, unsigned(mxcsr_mode_));
       if (guest_math) vectors.Track(instr, new_tail);

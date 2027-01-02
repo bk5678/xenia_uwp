@@ -106,7 +106,21 @@ int main() {
       site[0] = {4, 3, 0xC0010000, m::kLoad};
     }
   }
-  assert(windows == 4);
+  assert(windows == 4 && v->windows == 4);
+  v = std::make_unique<m::Voice>();
+  for (int i = 0; i < 1024; ++i) {
+    if (auto* site = v->Start()) {
+      const bool short_read = (i / 16) % 2;
+      site[0] = {short_read ? 1u : 256u, 1, 0xC0010010, m::kLeft, 1, 1};
+      site[1] = {32, 10, 0, 64 + 8, short_read ? 4u : 0u, 0};
+    }
+    v->Finish(false);
+  }
+  assert(v->one_piece == 32 && v->split == 32);
+  assert(v->segments[1].lane[0] == 0 && v->segments[1].lane[1] == 128);
+  assert(v->segments[0].direct[0] == 32 && v->segments[0].direct[1] == 32);
+  v->ResetWindow();
+  assert(!v->segments[1].hits[1] && !v->segments[0].changes[1]);
   m::Configure(false);
   assert(!m::Locate(0xC0010000).source);
   std::puts("PASS XMA cursor, wrap, stale completion and aggregate mixer probes");

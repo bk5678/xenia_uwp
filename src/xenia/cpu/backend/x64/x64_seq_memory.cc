@@ -330,12 +330,21 @@ static void ObserveMix(X64Emitter& e, const RegExp& address,
   e.jz(done, e.T_NEAR);
   e.lea(e.rax, e.ptr[address]);
   e.sub(e.rax, e.GetMembaseReg());
+  Xbyak::Label same;
+  e.cmp(e.eax, e.dword[e.rdx + offset + offsetof(Site, last)]);
+  e.je(same);
+  e.inc(e.dword[e.rdx + offset + offsetof(Site, changes)]);
+  e.L(same);
   e.mov(e.dword[e.rdx + offset + offsetof(Site, last)], e.eax);
   e.mov(e.dword[e.rdx + offset + offsetof(Site, operation)], uint32_t(kind));
   e.inc(e.dword[e.rdx + offset + offsetof(Site, count)]);
   e.vptest(value, value);
   e.jz(done, e.T_NEAR);
   e.inc(e.dword[e.rdx + offset + offsetof(Site, present)]);
+  e.vmovd(e.eax, value);
+  e.test(e.eax, 0x7fffffff);
+  e.jz(done);
+  e.inc(e.dword[e.rdx + offset + offsetof(Site, lane)]);
   e.L(done);
 }
 

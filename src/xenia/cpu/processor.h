@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_PROCESSOR_H_
 #define XENIA_CPU_PROCESSOR_H_
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -117,6 +118,7 @@ class Processor {
   Function* LookupFunction(uint32_t address);
   Module* LookupModule(uint32_t address);
   Function* LookupFunction(Module* module, uint32_t address);
+  void PrepareScene(XexModule* module);
   Function* ResolveFunction(uint32_t address);
 
   bool Execute(ThreadState* thread_state, uint32_t address);
@@ -265,6 +267,7 @@ class Processor {
   std::unique_ptr<backend::Backend> backend_;
   ExportResolver* export_resolver_ = nullptr;
 
+  std::atomic<XexModule*> scene_module_{nullptr};
   EntryTable entry_table_;
   xe::global_critical_region global_critical_region_;
   ExecutionState execution_state_ = ExecutionState::kPaused;

@@ -30,6 +30,7 @@ inline thread_local bool compiling_voice = false;
 enum Operation : uint32_t { kLoad = 1, kLeft, kRight, kStore };
 struct Site {
   uint32_t count, present, last, operation;
+  uint32_t lane = 0, changes = 0;
 };
 
 inline void Configure(bool on) {
@@ -106,12 +107,15 @@ struct Bucket {
 
 struct Totals {
   uint32_t hits[2]{}, nonempty[2]{}, frames[2]{}, direct[2]{};
+  uint32_t lane[2]{}, changes[2]{};
   uint32_t type = 0;
   void Add(const Site& s, bool quiet, bool ring) {
     hits[quiet] += s.count;
     nonempty[quiet] += s.present;
     ++frames[quiet];
     direct[quiet] += ring;
+    lane[quiet] += s.lane;
+    changes[quiet] += s.changes;
     type = s.operation;
   }
 };
@@ -160,7 +164,10 @@ struct Record {
 struct Voice {
   Record record;
   uint32_t queries = 0, kicks = 0;
-  uint32_t observed = 0;
+  uint32_t observed = 0, windows = 0, one_piece = 0, split = 0;
+  // Compare continuous windows with those that include a very short
+  // read from a physical decoder ring. Never capture a guest value.
+  std::array<Totals, kSites> segments{};
 
   // High-frequency queries bracket guest mixing, not necessarily on the
   // thread that submits the final six output planes. Use each sampled
@@ -169,13 +176,21 @@ struct Voice {
     if (kick) ++kicks;
     else ++queries;
     if (!record.sampled) return false;
-    bool direct = false;
+    bool direct = false, partial = false;
     const auto n = next_site.load(std::memory_order_relaxed);
     for (unsigned i = 0; i < n && i < kSites; ++i) {
       const auto& s = record.sites[i];
       if (s.count && s.operation != kStore && Locate(s.last).source) {
         direct = true;
-        break;
+        partial |= s.count <= 2;
+      }
+    }
+    if (direct) {
+      ++(partial ? split : one_piece);
+      for (unsigned i = 0; i < n && i < kSites; ++i) {
+        const auto& s = record.sites[i];
+        if (!s.count) continue;
+        segments[i].Add(s, partial, s.operation != kStore && Locate(s.last).source);
       }
     }
     record.Observe(!direct);
@@ -186,7 +201,9 @@ struct Voice {
   Site* Start() { return record.Begin(); }
   void ResetWindow() {
     record.ResetWindow();
-    queries = kicks = observed = 0;
+    queries = kicks = observed = one_piece = split = 0;
+    segments.fill(Totals{});
+    ++windows;
   }
 };
 

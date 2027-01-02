@@ -369,9 +369,20 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     }
     if (stream_uploads_ && !written_by_gpu &&
         memory_invalidation_callback_handle_) {
+      // Expand only the write notification. Even a predicted page is
+      // checked again and uploaded normally before it can become valid.
+      const auto armed = watch_ahead_.Arm(
+          {valid_page_first, valid_page_last},
+          SharedPageValidity::Load(system_page_flags_valid_[valid_block_first]) |
+              system_page_flags_valid_and_gpu_written_[valid_block_first],
+          [&](uint32_t first, uint32_t last_page) {
+            return memory().GetPhysicalHeap()->QueryRangeAccessLocked(
+                *held, first << 12, ((last_page + 1) << 12) - 1) ==
+                xe::memory::PageAccess::kReadWrite;
+          });
       memory().ArmPhysicalWriteWatchesLocked(
-          *held, valid_page_first << page_size_log2_,
-          (valid_page_last - valid_page_first + 1) << page_size_log2_);
+          *held, armed.first << page_size_log2_,
+          (armed.last - armed.first + 1) << page_size_log2_);
       return;
     }
   }
@@ -879,6 +890,9 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       if (i == (actual_last >> 6)) actual &= UINT64_MAX >> (63 - (actual_last & 63));
       stream_window_.RecordRevocation(live, actual, exact_range);
     }
+    watch_ahead_.Invalidate(i, invalidate_bits,
+                            old & ~system_page_flags_valid_and_gpu_written_[i],
+                            exact_range);
     SharedPageValidity::StoreLocked(word, old & ~invalidate_bits);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
   }

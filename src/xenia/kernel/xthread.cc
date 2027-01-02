@@ -830,7 +830,7 @@ uint8_t XThread::active_cpu() const {
   return pcr.prcb_data.current_cpu;
 }
 
-void XThread::SetActiveCpu(uint8_t cpu_index) {
+void XThread::SetActiveCpu(uint8_t cpu_index, bool set_host_affinity) {
   // May be called during thread creation - don't skip if current == new.
 
   assert_true(cpu_index < 6);
@@ -844,6 +844,7 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
     thread_object.current_cpu = cpu_index;
   }
 
+  if (!set_host_affinity) return;
   if (xe::threading::logical_processor_count() >= 6) {
     if (!cvars::ignore_thread_affinities) {
       thread_->set_affinity_mask(uint64_t(1) << cpu_index);

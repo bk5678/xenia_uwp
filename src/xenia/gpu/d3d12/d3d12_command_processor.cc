@@ -23,6 +23,7 @@
 #include "xenia/base/clock.h"
 #include "xenia/base/block_profile.h"
 #include "xenia/base/guest_cost.h"
+#include "xenia/base/scene_cache.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -74,6 +75,9 @@ DEFINE_bool(waw_upload_comparison, false,
             "WaW only. Reuse held locks, compare real D3D upload times by "
             "size and keep the established copy on inconclusive results.",
             "GPU");
+DEFINE_uint32(waw_watch_ahead, 0,
+              "WaW only. Group write watches over 4, 8 or 16 recently "
+              "revoked pages. Never reuse data based on a hint.", "GPU");
 DEFINE_bool(waw_write_locality, false,
             "WaW only. Keep watches on adjacent graphics pages after "
             "recurring writes. Requires streaming and geometry uploads.",
@@ -2455,6 +2459,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                       static_cast<uint32_t>(session) == 0x4156081C;
   if (session != waw_session_ || report != waw_reporting_) {
     guest_cost::Begin(report && cvars::waw_upload_survey);
+    scene_cache::playing.store(false, std::memory_order_relaxed);
     waw_session_ = session;
     waw_window_ = {};
     waw_draw_paths_ = {};
@@ -2501,6 +2506,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     shared_memory_->ConsumeUploadWindowCounts();
     shared_memory_->ConsumeGeometryWindows();
     shared_memory_->ConsumeWriteLocality();
+    shared_memory_->ConsumePrearmed();
     Clock::ConsumeTickReadEstimate();
     render_target_cache_->ConsumeHostTargetHits();
     texture_cache_->ResetSamplerCounters();
@@ -2577,6 +2583,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     waw_edges_.Record(deadline.report.count);
     waw_work_.Record(deadline.report.count, waw_window_.draws,
                      frame_activity::Take());
+    scene_cache::playing.store(
+        scene_cache::Scene(waw_work_.DrawsAt(deadline.report.count)),
+        std::memory_order_relaxed);
     auto& feedback = display::Feedback();
     const int64_t now_ns = display::Ns(now);
     const int64_t cadence_ns = waw_cadence_.Observe(
@@ -2636,6 +2645,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       const auto range_stats = shared_memory_->ConsumeRangeRequestStats();
       const auto windows = shared_memory_->ConsumeUploadWindowCounts();
       const auto locality = shared_memory_->ConsumeWriteLocality();
+      const auto ahead = shared_memory_->ConsumePrearmed();
       const auto indirect = deferred_command_list_.ConsumeIndirectStats();
       XELOGI("WAW_FRAME n={} end={} swap_fps={:.2f} p50_ms={:.2f} "
              "p95_ms={:.2f} max_ms={:.2f} draw_attempts={} "
@@ -2783,6 +2793,11 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                deadline.interval, locality.frames, locality.trials,
                locality.trims, locality.pages, locality.retries,
                locality.prefix, locality.active, locality.backoff);
+      }
+      if (cvars::waw_watch_ahead) {
+        XELOGI("WAW_PREP end={} groups={} pages={} used={} revoked={}",
+               deadline.interval, ahead.groups, ahead.pages, ahead.used,
+               ahead.revoked);
       }
       XELOGI("WAW_BATCH end={} tails={} tail_draws={} api_saved={} "
              "skipped_restores={} small_groups={} small_draws={} "
@@ -5363,7 +5378,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         safe && cvars::waw_write_locality,
         safe && (cvars::waw_geometry_windows == 1 ||
                  (cvars::waw_geometry_windows == 2 && waw_reporting_ &&
-                  replay_compare_enabled_)));
+                  replay_compare_enabled_)),
+        safe ? cvars::waw_watch_ahead : 0u);
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {

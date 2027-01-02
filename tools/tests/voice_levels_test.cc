@@ -6,6 +6,13 @@
 #include "xenia/apu/voice_levels.h"
 
 int main() {
+  for (uint8_t original = 0; original < 6; ++original) {
+    using xe::apu::RenderCpu;
+    assert(RenderCpu(0x4156081C, true, original) == 4);
+    assert(RenderCpu(0x4156081C, false, original) == original);
+    assert(RenderCpu(0x4156081D, true, original) == original);
+    assert(RenderCpu(0, true, original) == original);
+  }
   xe::apu::VoiceLevels v[8];
   for (unsigned i = 0; i < 8; ++i) {
     assert(!v[i].Consume());

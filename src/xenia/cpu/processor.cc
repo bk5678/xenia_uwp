@@ -13,7 +13,9 @@
 #include "xenia/base/atomic.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/byte_stream.h"
+#include <chrono>
 #include "xenia/base/cvar.h"
+#include "xenia/base/scene_cache.h"
 #include "xenia/base/debugging.h"
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/literals.h"
@@ -46,6 +48,11 @@
 #define DEFAULT_DEBUG_FLAG false
 #endif
 
+DECLARE_bool(enable_early_precompilation);
+DEFINE_bool(waw_scene_cache, false,
+            "Warm previously called in-scene functions on the next WaW "
+            "launch. Requires the instruction cache and waw_frame_report.",
+            "CPU");
 DEFINE_bool(debug, DEFAULT_DEBUG_FLAG,
             "Allow debugging and retain debug information.", "General");
 DEFINE_path(trace_function_data_path, "", "File to write trace data to.",
@@ -189,6 +196,9 @@ void Processor::RemoveModule(const std::string_view name) {
       });
 
   if (itr != modules_.cend()) {
+    if (scene_module_.load(std::memory_order_acquire) == itr->get()) {
+      scene_module_.store(nullptr, std::memory_order_release);
+    }
     const std::vector<uint32_t> addressed_functions =
         (*itr)->GetAddressedFunctions();
 
@@ -253,6 +263,59 @@ void Processor::RemoveFunctionByAddress(uint32_t address) {
   entry_table_.Delete(address);
 }
 
+void Processor::PrepareScene(XexModule* module) {
+  scene_module_.store(nullptr, std::memory_order_release);
+  scene_cache::playing.store(false, std::memory_order_relaxed);
+  if (!cvars::waw_scene_cache || cvars::enable_early_precompilation ||
+      !module || !module->loaded() || is_debugger_attached()) return;
+  const uint32_t base = module->base_address(), length = module->image_size();
+  if (!length || length > UINT32_MAX - base || (base & 4095)) return;
+  const uint32_t end = base + length;
+
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  auto elapsed = [&] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - start).count();
+  };
+  scene_cache::Budget budget;
+  uint32_t ready = 0, changed = 0, failed = 0, examined = 0;
+  // Code sections are at least 4 KiB aligned. Never access a flag outside
+  // the actual executable interval. Always check the patched entry again.
+  for (uint32_t page = base; page < end && end - page >= 4096; page += 4096) {
+    if (!module->ContainsAddress(page) || !module->ContainsAddress(page + 4095)) continue;
+    if (!budget.Available(elapsed()) || failed) break;
+    const auto* flags = module->GetInstructionAddressFlags(page);
+    if (!flags) break;
+    ++examined;
+    for (uint32_t i = 0; i != 1024; ++i) {
+      const auto& f = flags[i];
+      if (!f.was_resolved || !f.reserved || f.is_syscall_func) continue;
+      if (!budget.Available(elapsed())) break;
+      const uint32_t address = page + i * 4;
+      if (!scene_cache::InRange(address, base, end) ||
+          !module->ContainsAddress(address + scene_cache::kExtent - 1)) continue;
+      if (f.reserved != scene_cache::Tag(memory_->TranslateVirtual(address),
+                                        address - base)) {
+        ++changed;
+        continue;
+      }
+      if (QueryFunction(address)) continue;
+      // Only declare and compile, never execute a guest function here.
+      ++budget.selected;
+      if (ResolveFunction(address)) {
+        ++ready;
+      } else {
+        ++failed;
+        break;
+      }
+    }
+  }
+  XELOGI("WAW_WARM pages={} prepared={} changed={} failed={} ms={}",
+         examined, ready, changed, failed, elapsed());
+  if (examined) scene_module_.store(module, std::memory_order_release);
+}
+
 Function* Processor::ResolveFunction(uint32_t address) {
   Entry* entry;
   Entry::Status status = entry_table_.GetOrCreate(address, &entry);
@@ -279,6 +342,16 @@ Function* Processor::ResolveFunction(uint32_t address) {
       auto addr_flags = xexmod->GetInstructionAddressFlags(address);
       if (addr_flags) {
         addr_flags->was_resolved = 1;
+        // Use the unused high 28 bits of this image-specific cache entry.
+        // No addresses, instructions or host pointers go into the hint.
+        if (scene_module_.load(std::memory_order_acquire) == xexmod &&
+            scene_cache::playing.load(std::memory_order_relaxed) &&
+            !addr_flags->is_syscall_func &&
+            scene_cache::InRange(address, xexmod->base_address(), UINT32_MAX) &&
+            xexmod->ContainsAddress(address + scene_cache::kExtent - 1)) {
+          addr_flags->reserved = scene_cache::Tag(
+              memory_->TranslateVirtual(address), address - xexmod->base_address());
+        }
       }
     }
 

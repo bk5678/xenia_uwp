@@ -92,6 +92,9 @@ class Work {
     for (uint8_t b : active_) bits.push_back("0123456789abcdef"[b]);
     return bits;
   }
+  uint64_t DrawsAt(size_t count) const {
+    return count && count <= N ? draws_[count - 1] : 0;
+  }
   bool HasTest() const { return has_test_; }
   std::string TestPhases() const {
     std::string phases;

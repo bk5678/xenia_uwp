@@ -472,7 +472,7 @@ class XThread : public XObject, public cpu::Thread {
   // 5 - core 2, thread 1 - user
   void SetAffinity(uint32_t affinity);
   uint8_t active_cpu() const;
-  void SetActiveCpu(uint8_t cpu_index);
+  void SetActiveCpu(uint8_t cpu_index, bool set_host_affinity = true);
 
   bool GetTLSValue(uint32_t slot, uint32_t* value_out);
   bool SetTLSValue(uint32_t slot, uint32_t value);

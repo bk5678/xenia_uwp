@@ -36,6 +36,7 @@
 #include "xenia/cpu/backend/null_backend.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/thread_state.h"
+#include "xenia/cpu/xex_module.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/hid/input_driver.h"
@@ -1861,6 +1862,14 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
                                                      module->hash().value())) {
       plugin_loader_->LoadTitlePlugins(title_id_.value(),
                                        module->hash().value());
+    }
+  }
+
+  // Apply the title update, patches and launch-time plugins first.
+  // Do this on the launch thread while the main guest is still suspended.
+  if (title_id_.value() == 0x4156081C) {
+    if (auto* xex = dynamic_cast<cpu::XexModule*>(module->processor_module())) {
+      processor_->PrepareScene(xex);
     }
   }
 
