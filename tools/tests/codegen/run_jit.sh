@@ -68,8 +68,10 @@ flags=(-std=c++20 -O1 -DXBYAK_ENABLE_OMITTED_OPERAND -I. -Isrc
 "${CXX:-clang++}" "${flags[@]}" "$here/placement.cc" src/xenia/base/mutex.cc \
     "${link[@]}" -o "$out/placement" >"$out/placement.log" 2>&1
 "$out/placement" | tee "$out/placement.txt"
+# Force initial registration from a different translation unit first.
+# Linking sequences.cc first masked the pre-main crash in packaged builds.
 objects=()
-for unit in "$out"/x64_emitter.cc "$src"/x64_seq{uences,_control,_memory,_vector}.cc "$src"/x64_tracers.cc; do
+for unit in "$out"/x64_emitter.cc "$src"/x64_seq{_memory,_control,_vector,uences}.cc "$src"/x64_tracers.cc; do
   stem=$(basename "$unit" .cc)
   object="$out/$stem.o"
   "${CXX:-clang++}" "${flags[@]}" -c "$unit" -o "$object" >"$out/$stem.log" 2>&1

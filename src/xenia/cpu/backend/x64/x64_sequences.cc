@@ -71,7 +71,13 @@ using namespace xe::cpu::hir;
 using xe::cpu::hir::Instr;
 
 typedef bool (*SequenceSelectFn)(X64Emitter&, const Instr*, InstrKeyValue ikey);
-std::unordered_map<uint32_t, SequenceSelectFn> sequence_table;
+std::unordered_map<uint32_t, SequenceSelectFn>& SequenceTable() {
+  // As on AArch64, the table belongs to the process. An opcode in a
+  // different object file may register before this file's initializers.
+  static auto* const table =
+      new std::unordered_map<uint32_t, SequenceSelectFn>();
+  return *table;
+}
 
 // ============================================================================
 // OPCODE_COMMENT
@@ -3327,6 +3333,7 @@ bool SelectSequence(X64Emitter* e, const Instr* i, const Instr** new_tail) {
   } else {
     const InstrKey key(i);
 
+    const auto& sequence_table = SequenceTable();
     auto it = sequence_table.find(key);
     if (it != sequence_table.end()) {
       if (it->second(*e, i, key)) {
