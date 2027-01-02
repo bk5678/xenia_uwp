@@ -701,8 +701,28 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
           mov(rdx, qword[GetContextReg() + offsetof(ppc::PPCContext, mix_counters)]);
           test(rdx, rdx);
           jz(done, T_NEAR);
-          mov(dword[rdx + offset + offsetof(Site, operation)],
-              64u + uint32_t(instr->opcode->num));
+          uint32_t category = 64u + uint32_t(instr->opcode->num);
+          if (instr->opcode->num == hir::OPCODE_PERMUTE) {
+            const auto* ctrl = instr->src1.value;
+            if (ctrl->type == hir::INT32_TYPE) {
+              category = 301;
+            } else if (instr->flags == hir::INT16_TYPE) {
+              category = 302;
+            } else if (!ctrl->IsConstant()) {
+              category = 303;
+            } else {
+              const auto& v = ctrl->constant.v128;
+              bool append = true, only_left = true, only_right = true;
+              for (unsigned j = 0; j < 16; ++j) {
+                const unsigned from = v.u8[j ^ 3] & 31;
+                append &= from == j + 2;
+                only_left &= from < 16;
+                only_right &= from >= 16;
+              }
+              category = append ? 304 : only_left ? 305 : only_right ? 306 : 307;
+            }
+          }
+          mov(dword[rdx + offset + offsetof(Site, operation)], category);
           inc(dword[rdx + offset + offsetof(Site, count)]);
           vptest(out, out);
           jz(done);

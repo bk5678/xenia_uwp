@@ -14,6 +14,7 @@
 
 #include "xenia/cpu/backend/x64/x64_op.h"
 #include "xenia/cpu/backend/x64/x64_util.h"
+#include "xenia/cpu/backend/x64/x64_voice_permute.h"
 
 // For OPCODE_PACK/OPCODE_UNPACK
 #include "third_party/half/include/half.hpp"
@@ -2386,6 +2387,7 @@ struct PERMUTE_I32
     : Sequence<PERMUTE_I32, I<OPCODE_PERMUTE, V128Op, I32Op, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     assert_true(i.instr->flags == INT32_TYPE);
+    if (voice_permute::Words(e, i)) return;
     // Permute words between src2 and src3.
     // TODO(benvanik): check src3 for zero. if 0, we can use pshufb.
     if (i.src1.is_constant) {
@@ -2650,6 +2652,7 @@ struct PERMUTE_V128
   }
 
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    if (voice_permute::Vector(e, i)) return;
     switch (i.instr->flags) {
       case INT8_TYPE:
         EmitByInt8(e, i);

@@ -433,10 +433,16 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
 }
 
 void AudioSystem::ObserveVoiceBoundary(bool kick) {
-  if (mixer_audit::callback ||
-      !mixer_audit::enabled.load(std::memory_order_acquire)) return;
+  if (mixer_audit::callback) return;
+  const bool audit = mixer_audit::enabled.load(std::memory_order_acquire);
+  if (!audit && !mixer_audit::direct_lanes.load(std::memory_order_relaxed)) return;
   auto* thread = cpu::ThreadState::Get();
   if (!thread || !thread->context()) return;
+  if (!mixer_audit::compiling_voice) {
+    mixer_audit::compiling_voice = true;
+    if (mixer_audit::VoiceLanes()) XELOGI("WAW_LANES mixer ready");
+  }
+  if (!audit) return;
   auto& probe = thread->voice_probe;
   if (!probe) {
     probe = std::make_shared<mixer_audit::Voice>();
@@ -444,7 +450,6 @@ void AudioSystem::ObserveVoiceBoundary(bool kick) {
     XELOGI("WAW_VOICE source={} cpu={}", kick ? "xma" : "category",
            mixer ? int(mixer->active_cpu()) : -1);
   }
-  mixer_audit::compiling_voice = true;
   if (probe->Finish(kick)) {
     const auto& record = probe->record;
     const auto& direct = record.counts[0];
@@ -476,7 +481,7 @@ void AudioSystem::ObserveVoiceBoundary(bool kick) {
 }
 
 uint32_t AudioSystem::TakeVoiceLevelMask(size_t index) {
-  if (mixer_audit::enabled.load(std::memory_order_relaxed)) {
+  if (mixer_audit::ObserveOrRoute()) {
     ObserveVoiceBoundary(false);
   }
   if (index >= kMaximumClientCount) return 0;

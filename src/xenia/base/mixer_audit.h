@@ -26,6 +26,14 @@ inline thread_local bool callback = false;
 // This bit controls translation only. Actual counters belong to a guest
 // ThreadState, stay valid for its lifetime and are normally null.
 inline thread_local bool compiling_voice = false;
+inline std::atomic<bool> direct_lanes{false};
+inline bool VoiceLanes() {
+  return compiling_voice && direct_lanes.load(std::memory_order_relaxed);
+}
+inline bool ObserveOrRoute() {
+  return enabled.load(std::memory_order_relaxed) ||
+         direct_lanes.load(std::memory_order_relaxed);
+}
 
 enum Operation : uint32_t { kLoad = 1, kLeft, kRight, kStore };
 struct Site {

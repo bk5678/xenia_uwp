@@ -121,7 +121,19 @@ int main() {
   assert(v->segments[0].direct[0] == 32 && v->segments[0].direct[1] == 32);
   v->ResetWindow();
   assert(!v->segments[1].hits[1] && !v->segments[0].changes[1]);
+  // The repair does not depend on diagnostic counters and applies only
+  // on a translating mixer thread. Verify both opt-in gates.
+  m::direct_lanes.store(true);
+  m::compiling_voice = false;
+  assert(!m::VoiceLanes());
+  m::compiling_voice = true;
+  assert(m::VoiceLanes());
+  std::thread ordinary([] { assert(!m::VoiceLanes()); });
+  ordinary.join();
   m::Configure(false);
+  assert(m::VoiceLanes() && m::ObserveOrRoute());
+  m::direct_lanes.store(false);
+  assert(!m::VoiceLanes() && !m::ObserveOrRoute());
   assert(!m::Locate(0xC0010000).source);
   std::puts("PASS XMA cursor, wrap, stale completion and aggregate mixer probes");
 }

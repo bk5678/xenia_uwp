@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/base/mixer_audit.h"
 #include "xenia/cpu/ppc/ppc_emit-private.h"
 
 #include "xenia/base/assert.h"
@@ -1454,7 +1455,16 @@ int InstrEmit_vsldoi_(PPCHIRBuilder& f, uint32_t vd, uint32_t va, uint32_t vb,
     v = f.Permute(f.LoadConstantUint32(control), f.LoadVR(va), f.LoadVR(vb),
                   INT32_TYPE);
   } else {
-    Value* control = f.LoadConstantVec128(__vsldoi_table[sh]);
+    vec128_t selection;
+    if (mixer_audit::VoiceLanes()) {
+      // Construct the byte control in guest order at translation time,
+      // including the two-byte slide used to pack signed samples.
+      sh &= 15;
+      for (unsigned j = 0; j < 16; ++j) selection.u8[j ^ 3] = uint8_t(j + sh);
+    } else {
+      selection = __vsldoi_table[sh];
+    }
+    Value* control = f.LoadConstantVec128(selection);
     v = f.Permute(control, f.LoadVR(va), f.LoadVR(vb), INT8_TYPE);
   }
   f.StoreVR(vd, v);

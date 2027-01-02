@@ -59,6 +59,9 @@ extern "C" {
 DEFINE_bool(ffmpeg_verbose, false, "Verbose FFmpeg output (debug and above)",
             "APU");
 
+DEFINE_bool(waw_voice_lanes, false,
+            "WaW only. Assemble the mixer's interleaved vector inputs using "
+            "independent shuffle masks. Restart to change.", "APU");
 DEFINE_bool(waw_mix_audit, false,
             "WaW only. Count vector load and store results on selected "
             "render callbacks. No samples are logged. Restart to change.",
@@ -219,6 +222,8 @@ void XmaDecoder::BeginTitle(uint32_t title_id) {
     supported = supported && context != nullptr;
   }
   const bool audit = title_id == 0x4156081C && cvars::waw_mix_audit;
+  mixer_audit::direct_lanes.store(title_id == 0x4156081C && cvars::waw_voice_lanes,
+                                  std::memory_order_release);
   mixer_audit::Configure(audit);
   if (audit) XELOGI("WaW render callback counters enabled");
   direct_dispatch_.Configure(title_id, cvars::waw_direct_xma, supported);
@@ -372,8 +377,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   assert_true(r < XmaRegisterFile::kRegisterCount);
   const bool is_kick =
       r >= XmaRegister::Context0Kick && r <= XmaRegister::Context9Kick;
-  if (is_kick && value &&
-      mixer_audit::enabled.load(std::memory_order_relaxed)) {
+  if (is_kick && value && mixer_audit::ObserveOrRoute()) {
     AudioSystem::ObserveVoiceBoundary(true);
   }
   if (is_kick &&

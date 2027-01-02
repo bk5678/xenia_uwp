@@ -342,7 +342,9 @@ static void ObserveMix(X64Emitter& e, const RegExp& address,
   e.jz(done, e.T_NEAR);
   e.inc(e.dword[e.rdx + offset + offsetof(Site, present)]);
   e.vmovd(e.eax, value);
-  e.test(e.eax, 0x7fffffff);
+  // For LVL the first guest halfword is the high half of host lane 0.
+  // Count its presence separately from the other 14 bytes.
+  e.test(e.eax, kind == mixer_audit::kLeft ? 0xffff0000u : 0x7fffffffu);
   e.jz(done);
   e.inc(e.dword[e.rdx + offset + offsetof(Site, lane)]);
   e.L(done);
