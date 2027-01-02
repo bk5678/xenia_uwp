@@ -49,6 +49,10 @@ DEFINE_int32(waw_audio_queue, 0,
              "WaW XAudio2 only. Adaptive 6-24 frame queue limit. "
              "Zero preserves the original pacing.",
              "APU");
+DEFINE_bool(waw_voice_sync, false,
+            "WaW only. Ask each new mixer client to initialize voice "
+            "category gains once through the standard XAudio imports.",
+            "APU");
 DEFINE_bool(waw_audio_refill, true,
             "WaW XAudio2 only. Allow one prompt refill at low depth when "
             "waw_audio_queue is enabled.",
@@ -391,6 +395,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
     clients_[index].callback = callback;
     clients_[index].callback_arg = callback_arg;
     clients_[index].wrapped_callback_arg = ptr;
+    clients_[index].levels.Register(check_mix_ && cvars::waw_voice_sync);
     clients_[index].in_use = true;
   }
 
@@ -405,6 +410,58 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
   }
 
   return X_STATUS_SUCCESS;
+}
+
+void AudioSystem::ObserveVoiceBoundary(bool kick) {
+  if (mixer_audit::callback ||
+      !mixer_audit::enabled.load(std::memory_order_acquire)) return;
+  auto* thread = cpu::ThreadState::Get();
+  if (!thread || !thread->context()) return;
+  auto& probe = thread->voice_probe;
+  if (!probe) {
+    probe = std::make_shared<mixer_audit::Voice>();
+    XELOGI("WAW_VOICE source={}", kick ? "xma" : "category");
+  }
+  mixer_audit::compiling_voice = true;
+  if (probe->Finish(kick)) {
+    const auto& record = probe->record;
+    const auto& direct = record.counts[0];
+    const auto& other = record.counts[1];
+    XELOGI("WAW_VOICE kicks={} queries={} sites={} direct={} other={} "
+           "rings={} active={} physical={} loads={} live={} stores={} kept={}",
+           probe->kicks, probe->queries,
+           mixer_audit::next_site.load(std::memory_order_relaxed),
+           direct.samples, other.samples, direct.source, direct.source_active,
+           direct.physical + other.physical, direct.visits + other.visits,
+           direct.active + other.active, direct.stores + other.stores,
+           direct.stores_active + other.stores_active);
+    unsigned rows = 0;
+    for (unsigned pass = 0; pass < 3 && rows < 38; ++pass) {
+      for (unsigned j = 0; j < mixer_audit::kSites && rows < 38; ++j) {
+        const auto& t = record.totals[j];
+        const unsigned hits = t.hits[0] + t.hits[1];
+        const unsigned live = t.nonempty[0] + t.nonempty[1];
+        const unsigned tier = t.direct[0] ? 0 : hits >= 128 && live && live * 2 < hits ? 1 : 2;
+        if (tier != pass || (tier == 2 && hits < 512)) continue;
+        XELOGI("WAW_INPUT site={} op={} ring={} in={},{},{} out={},{},{}",
+               j, t.type, t.direct[0], t.frames[0], t.hits[0], t.nonempty[0],
+               t.frames[1], t.hits[1], t.nonempty[1]);
+        ++rows;
+      }
+    }
+    probe->ResetWindow();
+  }
+  thread->context()->mix_counters = probe->Start();
+}
+
+uint32_t AudioSystem::TakeVoiceLevelMask(size_t index) {
+  if (mixer_audit::enabled.load(std::memory_order_relaxed)) {
+    ObserveVoiceBoundary(false);
+  }
+  if (index >= kMaximumClientCount) return 0;
+  const auto mask = clients_[index].levels.Consume();
+  if (mask) XELOGI("WaW audio client initialization requested");
+  return mask;
 }
 
 void AudioSystem::SubmitFrame(size_t index, float* samples) {
@@ -471,6 +528,7 @@ void AudioSystem::RetireClient(size_t index) {
   uint32_t arg;
   {
     std::lock_guard<std::mutex> render_lock(render_mutex_);
+    client.levels.Register(false);
     ++client.generation;
     driver = client.driver;
     arg = client.wrapped_callback_arg;
@@ -578,6 +636,7 @@ bool AudioSystem::Restore(ByteStream* stream) {
       client.wrapped_callback_arg = wrapped;
       client.next_pump_us = 0;
       client.driver = driver;
+      client.levels.Register(check_mix_ && cvars::waw_voice_sync);
       client.in_use = true;
     }
   }

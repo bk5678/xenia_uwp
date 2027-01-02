@@ -21,6 +21,8 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/block_profile.h"
+#include "xenia/base/guest_cost.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -76,6 +78,9 @@ DEFINE_bool(waw_write_locality, false,
             "WaW only. Keep watches on adjacent graphics pages after "
             "recurring writes. Requires streaming and geometry uploads.",
             "GPU");
+DEFINE_bool(waw_upload_survey, false,
+            "WaW only. Sample upload cost and byte equality of recurring "
+            "CPU pages. No changes to transfer or validity decisions.", "GPU");
 DEFINE_uint32(waw_geometry_windows, 0,
               "WaW only. Reuse vertex demand across moving list boundaries "
               "in a checked 64 KiB sector (0 off, 1 on, 2 compare).", "GPU");
@@ -1806,6 +1811,7 @@ void D3D12CommandProcessor::SetCommandPriority(bool enable) {
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
+  guest_cost::Begin(false);
   SetCommandPriority(false);
   AwaitAllQueueOperationsCompletion();
   // Join before releasing command storage, pipeline objects or D3D interfaces.
@@ -2448,6 +2454,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   const bool report = cvars::waw_frame_report &&
                       static_cast<uint32_t>(session) == 0x4156081C;
   if (session != waw_session_ || report != waw_reporting_) {
+    guest_cost::Begin(report && cvars::waw_upload_survey);
     waw_session_ = session;
     waw_window_ = {};
     waw_draw_paths_ = {};
@@ -2556,6 +2563,17 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     const bool complete = waw_window_.AddTimedSwap(
         now, per_swap.uploads, per_swap.uploaded_pages);
     const auto& deadline = waw_window_.deadline;
+    if (cvars::waw_upload_survey) {
+      const auto jit = guest_cost::Take(guest_cost::kTranslate);
+      const auto io = guest_cost::Take(guest_cost::kRead);
+      const auto tex = guest_cost::Take(guest_cost::kTexture);
+      if (jit.us >= 800 || io.us >= 800 || tex.us >= 7000 ||
+          (deadline.interval && (jit.calls || io.calls))) {
+        XELOGI("WAW_LOAD frame={} translations={} jit_us={} reads={} "
+               "read_us={} textures={} texture_us={}", deadline.interval,
+               jit.calls, jit.us, io.calls, io.us, tex.calls, tex.us);
+      }
+    }
     waw_edges_.Record(deadline.report.count);
     waw_work_.Record(deadline.report.count, waw_window_.draws,
                      frame_activity::Take());
@@ -2800,6 +2818,30 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              range_stats.resumed_uploads, range_stats.resumed_ranges,
              range_stats.resumed_groups, range_stats.resumed_extra,
              range_stats.joined_ranges);
+      const auto blocks = block_profile::Take();
+      if (blocks.total) {
+        const auto& b = blocks.kinds;
+        const auto& s = blocks.sizes;
+        XELOGI("WAW_BLOCKS end={} total={} sizes={},{},{},{},{} other={} "
+               "jump={} test={} read_test={} read={} write={} copy={} "
+               "vector={} shuffle={} scalar={} direct={} indirect={} "
+               "external={} returns={} barrier={} clock={}",
+               deadline.interval, blocks.total, s[0], s[1], s[2], s[3], s[4],
+               b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+               b[10], b[11], b[12], b[13], b[14], b[15]);
+      }
+      const auto survey = shared_memory_->TakeUploadSurvey();
+      if (survey.frames) {
+        XELOGI("WAW_SURVEY end={} frames={} calls={} parts={} pages={} "
+               "seen={} again={} equal={} recent={} recent_equal={} "
+               "few_edits={} many_edits={} ready={} protect={} transfer={} "
+               "finish={} peak={}",
+               deadline.interval, survey.frames, survey.calls, survey.parts,
+               survey.pages, survey.observed, survey.again, survey.equal,
+               survey.recent, survey.recent_equal, survey.few_edits,
+               survey.other, survey.prepare, survey.protect, survey.transfer,
+               survey.finish, survey.peak);
+      }
       const auto additional = shared_memory_->ConsumeGeometryWindows();
       XELOGI("WAW_WINDOWS end={} frames={} requests={} crossing={} missing={} "
              "stale={} cooling={} hits={} pages={}",
@@ -4083,6 +4125,7 @@ bool D3D12CommandProcessor::IssueGeneralDraw(
   if (repeat_textures) {
     ++read_only_reuses_;
   } else {
+    guest_cost::Scope cost(guest_cost::kTexture);
     texture_cache_->RequestTextures(used_texture_mask);
   }
   const bool same_texture_inputs =
@@ -5306,6 +5349,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
         cvars::waw_upload_comparison && cvars::waw_stream_uploads == 1);
     index_view_.Begin(streaming && policy.reuse && safe && resume_geometry_ &&
                       packed_triangles_ && cvars::waw_index_uploads);
+    shared_memory_->BeginUploadSurvey(
+        graphics_system_->title_session(), streaming && safe && waw_reporting_ &&
+                                              cvars::waw_upload_survey);
     shared_memory_->BeginUploadComparison(
         graphics_system_->title_session(), policy.compare, policy.reuse);
     shared_memory_->BeginStreamUploadFrame(

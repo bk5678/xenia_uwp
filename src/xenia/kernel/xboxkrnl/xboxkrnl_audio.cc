@@ -34,9 +34,13 @@ dword_result_t XAudioGetVoiceCategoryVolumeChangeMask_entry(
 
   xe::threading::MaybeYield();
 
-  // Checking these bits to see if any voice volume changed.
-  // I think.
-  *out_ptr = 0;
+  // An optional first synchronization only. Later queries see no
+  // spurious volume changes and the actual category gains are unchanged.
+  auto* system = kernel_state()->emulator()->audio_system();
+  const uint32_t handle = driver_ptr.guest_address();
+  *out_ptr = system && (handle & 0xFFFF0000u) == 0x41550000u
+                 ? system->TakeVoiceLevelMask(handle & 0xFFFFu)
+                 : 0;
   return X_ERROR_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT2(XAudioGetVoiceCategoryVolumeChangeMask, kAudio, kStub,

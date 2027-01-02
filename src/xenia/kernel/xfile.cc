@@ -11,6 +11,7 @@
 #include "xenia/vfs/virtual_file_system.h"
 
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/guest_cost.h"
 #include "xenia/kernel/kernel_state.h"
 
 namespace xe {
@@ -102,6 +103,7 @@ X_STATUS XFile::QueryDirectory(X_FILE_DIRECTORY_INFORMATION* out_info,
 X_STATUS XFile::Read(uint32_t buffer_guest_address, uint32_t buffer_length,
                      uint64_t byte_offset, uint32_t* out_bytes_read,
                      uint32_t apc_context, bool notify_completion) {
+  guest_cost::Scope cost(guest_cost::kRead);
   std::lock_guard<std::mutex> lock(file_lock_);
   return ReadInternal(buffer_guest_address, buffer_length, byte_offset,
                       out_bytes_read, apc_context, notify_completion);
@@ -204,6 +206,7 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address,
 X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length,
                             uint64_t byte_offset, uint32_t* out_bytes_read,
                             uint32_t apc_context) {
+  guest_cost::Scope cost(guest_cost::kRead);
   std::lock_guard<std::mutex> lock(file_lock_);
   X_STATUS result = X_STATUS_SUCCESS;
 

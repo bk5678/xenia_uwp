@@ -431,6 +431,7 @@ typedef struct alignas(64) PPCContext_s {
   uint8_t* virtual_membase;
   // Host only. Null outside an explicitly sampled audio callback.
   void* mix_counters;
+  uint32_t profile_phase;  // Host sampling phase only, initially zero.
 
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) XE_RESTRICT const {

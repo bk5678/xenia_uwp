@@ -18,6 +18,7 @@
 #include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/upload_copy.h"
+#include "xenia/gpu/upload_survey.h"
 #include "xenia/memory.h"
 #include "xenia/ui/d3d12/d3d12_api.h"
 #include "xenia/ui/d3d12/d3d12_upload_buffer_pool.h"
@@ -46,6 +47,10 @@ class D3D12SharedMemory : public SharedMemory {
   void CompletedSubmissionUpdated();
   void BeginSubmission();
 
+  void BeginUploadSurvey(uint64_t session, bool enabled) {
+    upload_survey_.Begin(session, enabled && page_size_log2() == 12);
+  }
+  UploadSurvey::Stats TakeUploadSurvey() { return upload_survey_.Take(); }
   void BeginUploadComparison(uint64_t session, bool enabled, bool reuse) {
     EnableUploadLockReuse(reuse);
     upload_copy_.Begin(session, enabled);
@@ -113,6 +118,7 @@ class D3D12SharedMemory : public SharedMemory {
   bool UploadRangesImpl(const std::pair<uint32_t, uint32_t>* ranges,
                         uint32_t count, const global_unique_lock_type* held,
                         UploadAccess access);
+  UploadSurvey upload_survey_;
   UploadCopy upload_copy_;
   uint32_t reused_locks_ = 0;
   D3D12CommandProcessor& command_processor_;

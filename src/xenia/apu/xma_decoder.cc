@@ -9,6 +9,8 @@
 
 #include "xenia/apu/xma_decoder.h"
 
+#include "xenia/apu/audio_system.h"
+
 #include "xenia/apu/xma_context.h"
 #include "xenia/apu/xma_context_fake.h"
 #include "xenia/apu/xma_context_master.h"
@@ -370,6 +372,10 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   assert_true(r < XmaRegisterFile::kRegisterCount);
   const bool is_kick =
       r >= XmaRegister::Context0Kick && r <= XmaRegister::Context9Kick;
+  if (is_kick && value &&
+      mixer_audit::enabled.load(std::memory_order_relaxed)) {
+    AudioSystem::ObserveVoiceBoundary(true);
+  }
   if (is_kick &&
       direct_dispatch_.TryKick(
           (r - XmaRegister::Context0Kick) * 32, value,

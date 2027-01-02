@@ -92,6 +92,21 @@ int main() {
   assert(trace->counts[0].stores_active == 256 && !trace->counts[1].stores_active);
   trace->ResetWindow();
   assert(!trace->submissions && !trace->totals[0].hits[0]);
+  auto v = std::make_unique<m::Voice>();
+  unsigned windows = 0;
+  for (int i = 0; i < 4097; ++i) {
+    if (v->Finish(i & 1)) {
+      assert(v->observed == 64);
+      assert(v->record.counts[0].samples + v->record.counts[1].samples == 64);
+      v->ResetWindow();
+      ++windows;
+    }
+    if (auto* site = v->Start()) {
+      assert(!site[0].count);
+      site[0] = {4, 3, 0xC0010000, m::kLoad};
+    }
+  }
+  assert(windows == 4);
   m::Configure(false);
   assert(!m::Locate(0xC0010000).source);
   std::puts("PASS XMA cursor, wrap, stale completion and aggregate mixer probes");

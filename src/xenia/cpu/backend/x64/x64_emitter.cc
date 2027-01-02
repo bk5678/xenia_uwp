@@ -38,6 +38,7 @@
 #include "xenia/cpu/backend/x64/x64_tracers.h"
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
+#include "xenia/base/block_profile.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/function_debug_info.h"
@@ -55,6 +56,10 @@ DECLARE_bool(waw_word_streams);
 DECLARE_bool(elide_e0_check);
 DECLARE_bool(emit_inline_mmio_checks);
 
+DEFINE_bool(waw_block_profile, false,
+            "WaW only. Sample executed HIR block types on x64 when the "
+            "compare pass is enabled. Use only for diagnosis. Restart to change.",
+            "CPU");
 DEFINE_bool(waw_guest_math, false,
             "Use local x64 vector forwarding and CR store groups in World at "
             "War. Requires waw_cpu_branches. Restart to change.", "CPU");
@@ -207,6 +212,65 @@ void* X64Emitter::Emplace(const EmitFunctionInfo& func_info,
   }
   label_cache_.clear();
   return new_execute_address;
+}
+
+static block_profile::Features DescribeBlock(const hir::Instr* first) {
+  block_profile::Features f;
+  for (auto* i = first; i; i = i->next) {
+    const auto op = i->opcode->num;
+    if (op == hir::OPCODE_SOURCE_OFFSET) ++f.sources;
+    if (op == hir::OPCODE_LOAD_CONTEXT || op == hir::OPCODE_STORE_CONTEXT ||
+        op == hir::OPCODE_LOAD_LOCAL || op == hir::OPCODE_STORE_LOCAL)
+      continue;
+    if (i->dest) {
+      f.vectors += i->dest->type == hir::VEC128_TYPE;
+      f.fp += i->dest->type == hir::FLOAT32_TYPE ||
+              i->dest->type == hir::FLOAT64_TYPE;
+    }
+    if (op >= hir::OPCODE_COMPARE_EQ && op <= hir::OPCODE_COMPARE_UGE)
+      f.test = true;
+    switch (op) {
+      case hir::OPCODE_LOAD:
+      case hir::OPCODE_LOAD_OFFSET: ++f.reads; break;
+      case hir::OPCODE_STORE:
+      case hir::OPCODE_STORE_OFFSET:
+      case hir::OPCODE_MEMSET: ++f.writes; break;
+      case hir::OPCODE_BRANCH_TRUE:
+      case hir::OPCODE_BRANCH_FALSE: f.test = true; break;
+      case hir::OPCODE_BRANCH: f.jump = true; break;
+      case hir::OPCODE_PACK:
+      case hir::OPCODE_UNPACK:
+      case hir::OPCODE_PERMUTE:
+      case hir::OPCODE_SWIZZLE:
+      case hir::OPCODE_LVL:
+      case hir::OPCODE_LVR:
+      case hir::OPCODE_STVL:
+      case hir::OPCODE_STVR: f.shuffle = true; break;
+      case hir::OPCODE_ADD:
+      case hir::OPCODE_SUB: ++f.math; break;
+      case hir::OPCODE_MEMORY_BARRIER:
+      case hir::OPCODE_ATOMIC_COMPARE_EXCHANGE:
+        f.special = block_profile::kBarrier; break;
+      case hir::OPCODE_LOAD_CLOCK: f.special = block_profile::kClock; break;
+      case hir::OPCODE_CALL:
+      case hir::OPCODE_CALL_TRUE:
+        if (!f.special) f.special = block_profile::kDirect;
+        break;
+      case hir::OPCODE_CALL_INDIRECT:
+      case hir::OPCODE_CALL_INDIRECT_TRUE:
+        if (!f.special) f.special = block_profile::kIndirect;
+        break;
+      case hir::OPCODE_CALL_EXTERN:
+        if (!f.special) f.special = block_profile::kExternal;
+        break;
+      case hir::OPCODE_RETURN:
+      case hir::OPCODE_RETURN_TRUE:
+        if (!f.special) f.special = block_profile::kReturn;
+        break;
+      default: break;
+    }
+  }
+  return f;
 }
 
 bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
@@ -449,6 +513,19 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
 
     if (cvars::align_all_basic_blocks) {
       align(cvars::align_all_basic_blocks, true);
+    }
+    // At a real block boundary, before any local flag producer. Never
+    // instrument a compare/branch pair or a guest memory operation.
+    if (fuse_conditions && cvars::waw_block_profile && block->instr_head) {
+      const auto info = DescribeBlock(block->instr_head);
+      Xbyak::Label skip;
+      add(dword[GetContextReg() + offsetof(ppc::PPCContext, profile_phase)],
+          block_profile::kStep);
+      jnc(skip, T_NEAR);
+      mov(rax, reinterpret_cast<uintptr_t>(block_profile::CountFor(info)));
+      lock();
+      inc(dword[rax]);
+      L(skip);
     }
     // Process instructions.
     const Instr* instr = block->instr_head;

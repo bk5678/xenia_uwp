@@ -14,6 +14,7 @@
 #include <mutex>
 
 #include "xenia/base/mutex.h"
+#include "xenia/apu/voice_levels.h"
 #include "xenia/base/threading.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/xthread.h"
@@ -50,6 +51,8 @@ class AudioSystem {
                           size_t* out_index);
   void UnregisterClient(size_t index);
   void SubmitFrame(size_t index, float* samples);
+  static void ObserveVoiceBoundary(bool kick);
+  uint32_t TakeVoiceLevelMask(size_t index);
 
   // Creates an independent, non-registered driver instance.
   virtual AudioDriver* CreateDriver(xe::threading::Semaphore* semaphore,
@@ -88,6 +91,7 @@ class AudioSystem {
     AudioDriver* driver;
     uint64_t next_pump_us;
     uint64_t generation;
+    VoiceLevels levels;
     uint32_t callback;
     uint32_t callback_arg;
     uint32_t wrapped_callback_arg;

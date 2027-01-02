@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_THREAD_STATE_H_
 #define XENIA_CPU_THREAD_STATE_H_
 
+#include <memory>
 #include <string>
 
 #include "xenia/cpu/ppc/ppc_context.h"
@@ -17,6 +18,7 @@
 #include "xenia/memory.h"
 
 namespace xe {
+namespace mixer_audit { struct Voice; }
 namespace cpu {
 
 class Processor;
@@ -32,6 +34,8 @@ class ThreadState {
   void* backend_data() const { return backend_data_; }
   ppc::PPCContext* context() const { return context_; }
   uint32_t thread_id() const { return thread_id_; }
+
+  std::shared_ptr<xe::mixer_audit::Voice> voice_probe;
 
   static void Bind(ThreadState* thread_state);
   static ThreadState* Get();

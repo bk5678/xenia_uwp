@@ -9,10 +9,11 @@ bash "$here/run.sh" "$output"
 bash "$here/run_jit.sh" "$output"
 # Run the host-independent mix, write-watch and one-shot checks too.
 mkdir "$output/gameplay"
-for name in guest_menu mixer_audit geometry_windows render_signal render_queue write_locality stream_upload_window launch_once; do
+for name in guest_menu mixer_audit guest_cost voice_levels upload_survey geometry_windows render_signal render_queue write_locality stream_upload_window launch_once; do
   c++ -std=c++20 -O2 -I. -Isrc "tools/tests/${name}_test.cc" -o "$output/gameplay/$name"
   (cd "$output/gameplay" && "./$name" >"$name.log" && tail -n 1 "$name.log")
 done
+"$output/x64/jit" profile
 for pass in 1 2 3; do
   "$output/x64/jit" bench >"$output/x64/pass-$pass.txt"
   "$output/x64/jit" modes >"$output/x64/modes-$pass.txt"

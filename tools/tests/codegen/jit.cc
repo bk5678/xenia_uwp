@@ -5,12 +5,14 @@
 #include <immintrin.h>
 #include <chrono>
 #include <random>
+#include "xenia/base/block_profile.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
 #include "xenia/cpu/backend/x64/x64_emitter.h"
 #include "xenia/cpu/backend/code_cache_base.h"
 
 namespace xe { extern size_t lab_granularity; }
 namespace cvars {
+extern bool waw_block_profile;
 extern bool elide_e0_check, emit_inline_mmio_checks, waw_word_streams;
 extern bool waw_guest_math, waw_partial_vectors, waw_numeric_streams, waw_single_streams,
             waw_mode_paths, waw_dot_streams, waw_guest_links, waw_vector_chains;
@@ -763,6 +765,37 @@ int main(int argc, char** argv) {
   if (argc > 1 && !std::strcmp(argv[1],"words")) return ExerciseWords(bridge,argc>2);
   if (argc > 1 && !std::strcmp(argv[1],"vectors")) return ExerciseVectors(bridge);
   if (argc > 1 && !std::strcmp(argv[1],"modes")) return ExerciseModes(bridge);
+  if (argc > 1 && !std::strcmp(argv[1],"profile")) {
+    std::mt19937 rng(357);
+    unsigned cases = 0;
+    for (bool movbe : {false,true}) {
+      for (int group = 0; group <= kStore32; ++group) {
+        for (int variant = 0; variant < 4; ++variant) {
+          cvars::waw_block_profile = false;
+          Native normal(Kernel(group),7,variant,movbe,true);
+          cvars::waw_block_profile = true;
+          Native profiled(Kernel(group),7,variant,movbe,true);
+          xe::block_profile::Take();
+          for (unsigned j = 0; j < 64; ++j) {
+            State a{}, b{};
+            seed(a,rng,j);
+            a.cpu.profile_phase = j&1 ? UINT32_MAX : 0;
+            std::memcpy(&b,&a,sizeof(a));
+            auto f0 = execute(bridge,normal,a,1);
+            auto f1 = execute(bridge,profiled,b,1);
+            if (b.cpu.profile_phase == a.cpu.profile_phase) return 3;
+            b.cpu.profile_phase = a.cpu.profile_phase;
+            if (f0 != f1 || std::memcmp(&a,&b,sizeof(a))) return 4;
+            ++cases;
+          }
+          auto totals = xe::block_profile::Take();
+          if (totals.total != 32 || xe::block_profile::Take().total) return 5;
+        }
+      }
+    }
+    std::printf("PASS profiled and unprofiled guest state, %u comparisons\n",cases);
+    return cases ? 0 : 1;
+  }
   static_assert(std::is_trivially_copyable_v<State>);
   unsigned inputs=0,changed=0,pairs=0;
   std::mt19937 random(614061);

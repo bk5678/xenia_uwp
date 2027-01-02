@@ -23,6 +23,9 @@ inline std::atomic<bool> enabled{false};
 inline std::atomic<uint64_t> rings[kContexts]{};
 inline std::atomic<uint32_t> next_site{0};
 inline thread_local bool callback = false;
+// This bit controls translation only. Actual counters belong to a guest
+// ThreadState, stay valid for its lifetime and are normally null.
+inline thread_local bool compiling_voice = false;
 
 enum Operation : uint32_t { kLoad = 1, kLeft, kRight, kStore };
 struct Site {
@@ -151,6 +154,39 @@ struct Record {
     submissions = 0;
     counts[0] = counts[1] = {};
     totals.fill(Totals{});
+  }
+};
+
+struct Voice {
+  Record record;
+  uint32_t queries = 0, kicks = 0;
+  uint32_t observed = 0;
+
+  // High-frequency queries bracket guest mixing, not necessarily on the
+  // thread that submits the final six output planes. Use each sampled
+  // interval once. The phase walks through the 15-packet stereo period.
+  bool Finish(bool kick) {
+    if (kick) ++kicks;
+    else ++queries;
+    if (!record.sampled) return false;
+    bool direct = false;
+    const auto n = next_site.load(std::memory_order_relaxed);
+    for (unsigned i = 0; i < n && i < kSites; ++i) {
+      const auto& s = record.sites[i];
+      if (s.count && s.operation != kStore && Locate(s.last).source) {
+        direct = true;
+        break;
+      }
+    }
+    record.Observe(!direct);
+    record.End();
+    return ++observed == 64;
+  }
+
+  Site* Start() { return record.Begin(); }
+  void ResetWindow() {
+    record.ResetWindow();
+    queries = kicks = observed = 0;
   }
 };
 

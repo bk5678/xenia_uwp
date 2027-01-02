@@ -357,6 +357,9 @@ bool D3D12SharedMemory::UploadRangesImpl(
   if (!num_upload_page_ranges) {
     return true;
   }
+  const bool sampled = upload_survey_.Time();
+  bool first_part = true;
+  uint64_t start_ns = sampled ? UploadSurvey::Now() : 0;
   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
   command_processor_.SubmitBarriers();
   auto& command_list = command_processor_.GetDeferredCommandList();
@@ -414,7 +417,9 @@ bool D3D12SharedMemory::UploadRangesImpl(
         return false;
       }
       const uint32_t address = upload_range_start << page_size_log2();
+      const uint64_t ready_ns = sampled ? UploadSurvey::Now() : 0;
       MakeRangeValid(address, uint32_t(upload_buffer_size), false, held);
+      const uint64_t armed_ns = sampled ? UploadSurvey::Now() : 0;
       if (held) ++reused_locks_;
       uint8_t* source = memory().TranslatePhysical(address);
       upload_copy_.Copy(
@@ -433,11 +438,21 @@ bool D3D12SharedMemory::UploadRangesImpl(
                        std::chrono::steady_clock::now().time_since_epoch())
                 .count();
           });
+      const uint64_t copied_ns = sampled ? UploadSurvey::Now() : 0;
       command_list.D3DCopyBufferRegion(
           buffer_, upload_range_start << page_size_log2(), upload_buffer,
           UINT64(upload_buffer_offset), UINT64(upload_buffer_size));
       uint32_t upload_buffer_pages =
           uint32_t(upload_buffer_size >> page_size_log2());
+      if (sampled) {
+        upload_survey_.Part(upload_buffer_pages, first_part, start_ns,
+                            ready_ns, armed_ns, copied_ns, UploadSurvey::Now());
+        first_part = false;
+      }
+      if (held && held->owns_lock()) {
+        upload_survey_.Observe(upload_range_start, upload_buffer_pages, source);
+      }
+      if (sampled) start_ns = UploadSurvey::Now();
       upload_range_start += upload_buffer_pages;
       upload_range_length -= upload_buffer_pages;
     }

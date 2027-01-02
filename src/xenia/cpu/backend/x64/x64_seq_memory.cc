@@ -313,7 +313,10 @@ RegExp ComputeMemoryAddressOffset(X64Emitter& e, const T& guest,
 // extra guest load, native call, floating point work, or sample retention.
 static void ObserveMix(X64Emitter& e, const RegExp& address,
                        const Xbyak::Xmm& value, mixer_audit::Operation kind) {
-  if (!mixer_audit::callback || IsTracingData()) return;
+  if (!(mixer_audit::callback || mixer_audit::compiling_voice) ||
+      IsTracingData() || !mixer_audit::enabled.load(std::memory_order_relaxed)) {
+    return;
+  }
   using mixer_audit::Site;
   const auto id = mixer_audit::next_site.fetch_add(1, std::memory_order_relaxed);
   if (id >= mixer_audit::kSites) return;
