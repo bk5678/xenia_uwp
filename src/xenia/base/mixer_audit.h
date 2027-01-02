@@ -49,7 +49,7 @@ inline void Publish(uint32_t id, uint32_t base, uint32_t blocks,
 }
 
 struct Matches {
-  uint32_t physical = 0, source = 0, stereo = 0, small = 0;
+  uint32_t physical = 0, source = 0, stereo = 0, head_blocks = 0;
   uint32_t read_edge = 0, write_edge = 0;
 };
 
@@ -67,7 +67,7 @@ inline Matches Locate(uint32_t address) {
     if (delta >= n) continue;
     m.source = 1;
     m.stereo = uint32_t(v >> 56);
-    m.small = delta < 4;
+    m.head_blocks = delta < 4;
     const uint32_t read = (v >> 40) & 31, write = (v >> 48) & 31;
     m.read_edge = read + (m.stereo ? 4 : 2) >= n;
     m.write_edge = write + (m.stereo ? 8 : 4) >= n;
@@ -95,7 +95,7 @@ struct Bucket {
     source += m.source;
     source_active += m.source && site.present;
     stereo += m.stereo;
-    near_zero += m.small;
+    near_zero += m.head_blocks;
     read_edge += m.read_edge;
     write_edge += m.write_edge;
   }

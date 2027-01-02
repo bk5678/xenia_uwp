@@ -6,7 +6,10 @@
 #include <memory>
 #include <thread>
 #include "xenia/apu/xma_progress.h"
+// Windows RPC headers can precede the audit header in the UWP build.
+#define small char
 #include "xenia/base/mixer_audit.h"
+#undef small
 
 int main() {
   namespace m = xe::mixer_audit;
@@ -62,7 +65,7 @@ int main() {
     for (unsigned i = 0; i < 30 * 256; ++i) {
       auto a = m::Locate(base + 0x10000u + i);
       assert(a.read_edge && !a.write_edge && a.source && a.physical && a.stereo);
-      assert(bool(a.small) == (i < 1024));
+      assert(bool(a.head_blocks) == (i < 1024));
     }
     assert(!m::Locate(base + 0x10000u + 30 * 256).source);
     assert(!m::Locate(base + 0xFFFFu).source);
