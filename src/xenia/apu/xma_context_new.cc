@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "xenia/base/logging.h"
+#include "xenia/base/mixer_audit.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
 
@@ -35,6 +36,8 @@ extern "C" {
 
 namespace xe {
 namespace apu {
+
+static thread_local xma_progress::Counts xma_progress_stats;
 
 XmaContextNew::XmaContextNew() = default;
 
@@ -138,6 +141,29 @@ bool XmaContextNew::DecodeLocked(bool direct) {
   }
 
   RingBuffer output_rb = PrepareOutputRingBuffer(&data);
+  if (mixer_audit::enabled.load(std::memory_order_acquire)) {
+    const auto base = data.output_buffer_ptr & 0x1FFFFFFFu;
+    const uint32_t n = data.output_buffer_block_count;
+    if (data.is_stereo && base <= 0x20000000u - n * kOutputBytesPerBlock) {
+      auto& t = xma_progress_stats;
+      witness_.Before(base, n, data.output_buffer_read_offset,
+                      data.output_buffer_write_offset,
+                      memory()->TranslatePhysical(base), t);
+      if (t.updates >= 1024) {
+        XELOGI("WAW_RING kicks={} held={} wraps={} moved={} step4={} "
+               "step8={} low={} known={} active={} erased={} racing={}",
+               t.updates, t.equal, t.wraps, t.moved, t.delta4, t.delta8,
+               t.low, t.known, t.nonzero, t.cleared, t.conflict);
+        t = {};
+      }
+    } else {
+      witness_ = {};
+    }
+    mixer_audit::Publish(id(), data.output_buffer_ptr,
+                         data.output_buffer_block_count,
+                         data.output_buffer_read_offset,
+                         data.output_buffer_write_offset, data.is_stereo);
+  }
 
   if (data.IsConsumeOnlyContext()) {
     // Nothing to drain — don't touch the context or we'll reset the
@@ -255,6 +281,8 @@ void XmaContextNew::Clear() {
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
   ClearLocked(&data);
+  witness_ = {};
+  mixer_audit::Publish(id(), 0, 0, 0, 0, false);
   data.Store(context_ptr);
 }
 
@@ -282,6 +310,8 @@ void XmaContextNew::Release() {
   assert_true(is_allocated());
 
   set_is_allocated(false);
+  witness_ = {};
+  mixer_audit::Publish(id(), 0, 0, 0, 0, false);
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));  // Zero it.
 }
@@ -391,6 +421,10 @@ void XmaContextNew::Consume(RingBuffer* XE_RESTRICT output_rb,
              t.overruns, t.mono.longest_quiet, t.stereo.longest_quiet);
       t = {};
     }
+  }
+  if (witness_.blocks && data->is_stereo && subframes_to_write > 0) {
+    witness_.Wrote(unsigned(output_rb->write_offset() / kOutputBytesPerBlock),
+                   unsigned(subframes_to_write), samples);
   }
   output_rb->Write(samples, bytes);
 
@@ -1093,10 +1127,22 @@ void XmaContextNew::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   // DWORD 4: decoder owns current_buffer
   fresh.current_buffer = data.current_buffer;
 
-  // DWORD 9: decoder owns output_buffer_read_offset (reset by ClearLocked)
-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
-
-  fresh.Store(context_ptr);
+  if (check_output_.load(std::memory_order_relaxed)) {
+    // The guest mixer advances DWORD 9 concurrently, not the decoder.
+    // ClearLocked already performs its own full reset. Avoid a stale
+    // write even when the cursor moved again during the final merge.
+    if (fresh.output_buffer_read_offset != initial_data.output_buffer_read_offset &&
+        mixer_audit::enabled.load(std::memory_order_relaxed)) {
+      ++xma_progress_stats.conflict;
+    }
+    alignas(16) xma_progress::Encoded encoded{};
+    static_assert(sizeof(encoded) == sizeof(XMA_CONTEXT_DATA));
+    fresh.Store(encoded.data());
+    xma_progress::Commit(context_ptr, encoded);
+  } else {
+    fresh.output_buffer_read_offset = data.output_buffer_read_offset;
+    fresh.Store(context_ptr);
+  }
 }
 
 }  // namespace apu

@@ -16,6 +16,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/mixer_audit.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
 #include "xenia/cpu/backend/x64/x64_partial_vectors.h"
 #include "xenia/cpu/backend/x64/x64_numeric_stream.h"
@@ -307,6 +308,34 @@ RegExp ComputeMemoryAddressOffset(X64Emitter& e, const T& guest,
   }
 }
 
+// Only sites first translated on the optional render probe path need a
+// counter. Guest code shared with other threads sees a null pointer. No
+// extra guest load, native call, floating point work, or sample retention.
+static void ObserveMix(X64Emitter& e, const RegExp& address,
+                       const Xbyak::Xmm& value, mixer_audit::Operation kind) {
+  if (!mixer_audit::callback || IsTracingData()) return;
+  using mixer_audit::Site;
+  const auto id = mixer_audit::next_site.fetch_add(1, std::memory_order_relaxed);
+  if (id >= mixer_audit::kSites) return;
+  const int offset = int(id * sizeof(Site));
+  Xbyak::Label done;
+  // For these VMX memory selectors address uses RAX, RCX or a guest GPR.
+  // RDX is a reserved emitter scratch register.
+  e.mov(e.rdx, e.qword[e.GetContextReg() +
+                        offsetof(ppc::PPCContext, mix_counters)]);
+  e.test(e.rdx, e.rdx);
+  e.jz(done, e.T_NEAR);
+  e.lea(e.rax, e.ptr[address]);
+  e.sub(e.rax, e.GetMembaseReg());
+  e.mov(e.dword[e.rdx + offset + offsetof(Site, last)], e.eax);
+  e.mov(e.dword[e.rdx + offset + offsetof(Site, operation)], uint32_t(kind));
+  e.inc(e.dword[e.rdx + offset + offsetof(Site, count)]);
+  e.vptest(value, value);
+  e.jz(done, e.T_NEAR);
+  e.inc(e.dword[e.rdx + offset + offsetof(Site, present)]);
+  e.L(done);
+}
+
 struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     if (auto table = e.partial_vector_tables()) {
@@ -336,6 +365,7 @@ struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
     e.vpcmpgtb(e.xmm1, e.xmm2, i.dest);
     e.vpor(e.xmm0, e.xmm1, e.xmm2);
     e.vpshufb(i.dest, e.xmm3, e.xmm0);
+    ObserveMix(e, e.rcx, i.dest.reg(), mixer_audit::kLeft);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_LVL, LVL_V128);
@@ -374,6 +404,7 @@ struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
     e.vpor(e.xmm0, e.xmm1, e.xmm2);
     e.vpshufb(i.dest, e.xmm3, e.xmm0);
     e.L(endpoint);
+    ObserveMix(e, e.rcx, i.dest.reg(), mixer_audit::kRight);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_LVR, LVR_V128);
@@ -1980,6 +2011,7 @@ struct LOAD_V128 : Sequence<LOAD_V128, I<OPCODE_LOAD, V128Op, I64Op>> {
       e.lea(e.GetNativeParam(0), e.ptr[addr]);
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadV128));
     }
+    ObserveMix(e, addr, i.dest.reg(), mixer_audit::kLoad);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_LOAD, LOAD_I8, LOAD_I16, LOAD_I32, LOAD_I64,
@@ -2223,6 +2255,9 @@ struct STORE_V128
       e.lea(e.GetNativeParam(1), e.ptr[addr]);
       e.lea(e.GetNativeParam(0), e.ptr[addr]);
       e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreV128));
+    }
+    if (!i.src2.is_constant) {
+      ObserveMix(e, addr, i.src2.reg(), mixer_audit::kStore);
     }
   }
 };

@@ -76,6 +76,9 @@ DEFINE_bool(waw_write_locality, false,
             "WaW only. Keep watches on adjacent graphics pages after "
             "recurring writes. Requires streaming and geometry uploads.",
             "GPU");
+DEFINE_uint32(waw_geometry_windows, 0,
+              "WaW only. Reuse vertex demand across moving list boundaries "
+              "in a checked 64 KiB sector (0 off, 1 on, 2 compare).", "GPU");
 DEFINE_uint32(waw_geometry_uploads, 0,
               "WaW only. Group recurring CPU-invalidated geometry uploads. "
               "Requires waw_stream_uploads. 0 off, 1 on, 2 compare.", "GPU");
@@ -2489,6 +2492,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     replay_finish_ms_ = 0;
     shared_memory_->ConsumeRangeRequestStats();
     shared_memory_->ConsumeUploadWindowCounts();
+    shared_memory_->ConsumeGeometryWindows();
     shared_memory_->ConsumeWriteLocality();
     Clock::ConsumeTickReadEstimate();
     render_target_cache_->ConsumeHostTargetHits();
@@ -2796,6 +2800,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
              range_stats.resumed_uploads, range_stats.resumed_ranges,
              range_stats.resumed_groups, range_stats.resumed_extra,
              range_stats.joined_ranges);
+      const auto additional = shared_memory_->ConsumeGeometryWindows();
+      XELOGI("WAW_WINDOWS end={} frames={} requests={} crossing={} missing={} "
+             "stale={} cooling={} hits={} pages={}",
+             deadline.interval, additional.frames, additional.requests,
+             additional.crossing, additional.missing, additional.stale,
+             additional.cooling, additional.hits, additional.pages);
       const auto& ib = index_view_.stats;
       XELOGI("WAW_INDEX end={} enabled={} candidates={} copies={} pages={} "
              "reused={} limited={} unavailable={} retry={} draws={} continued={}",
@@ -2832,6 +2842,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       XELOGI("WAW_WORK end={} activity={} draws={} actions={}",
              deadline.interval, waw_work_.Activity(), waw_work_.Draws(),
              waw_work_.Actions());
+      if (waw_work_.HasTest()) {
+        XELOGI("WAW_TEST end={} phases={}", deadline.interval,
+               waw_work_.TestPhases());
+      }
       waw_work_.Reset();
       XELOGI("WAW_DEADLINE end={} n={} misses={} invalid={} max_ns={} "
              "longest={} late_draws={} late_uploads={} late_pages={} ns={}",
@@ -5300,7 +5314,10 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
                  (cvars::waw_geometry_uploads == 2 && waw_reporting_ &&
                   replay_compare_enabled_)),
         cvars::waw_geometry_footprints && !pix_capturing_,
-        safe && cvars::waw_write_locality);
+        safe && cvars::waw_write_locality,
+        safe && (cvars::waw_geometry_windows == 1 ||
+                 (cvars::waw_geometry_windows == 2 && waw_reporting_ &&
+                  replay_compare_enabled_)));
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {

@@ -30,6 +30,14 @@ inline void Mark(uint32_t signal = kActive) {
   }
 }
 
+// Test bits never participate in the physical-controller classification.
+// Phase transitions spanning a swap are marked mixed rather than assigned.
+inline void MarkTest(uint8_t phase, bool trigger) {
+  if (phase >= 1 && phase <= 5) {
+    Mark((uint32_t(1) << (phase + 3)) | (trigger ? 0x200u : 0u));
+  }
+}
+
 inline uint32_t Take() {
   return observed.exchange(0, std::memory_order_relaxed);
 }
@@ -62,6 +70,12 @@ class Work {
   void Record(size_t count, uint64_t total, uint32_t signal) {
     if (count && count <= N) {
       active_[count - 1] = uint8_t(signal & 15u);
+      const uint32_t test = signal & 0x3F0u;
+      test_[count - 1] = !test ? '0' : test == 16 ? '1' :
+                         test == 32 ? '2' : test == 64 ? '3' :
+                         test == 128 ? '4' : test == 640 ? 'F' :
+                         test == 256 ? '5' : 'X';
+      has_test_ |= test != 0;
       draws_[count - 1] = total >= previous_ ? total - previous_ : UINT64_MAX;
     }
     previous_ = total;
@@ -77,6 +91,13 @@ class Work {
     bits.reserve(N);
     for (uint8_t b : active_) bits.push_back("0123456789abcdef"[b]);
     return bits;
+  }
+  bool HasTest() const { return has_test_; }
+  std::string TestPhases() const {
+    std::string phases;
+    phases.reserve(N);
+    for (char c : test_) phases.push_back(c ? c : '0');
+    return phases;
   }
   std::string Draws() const {
     std::string text;
@@ -95,6 +116,8 @@ class Work {
   uint64_t previous_ = 0;
   std::array<uint64_t, N> draws_{};
   std::array<uint8_t, N> active_{};
+  std::array<char, N> test_{};
+  bool has_test_ = false;
 };
 
 }  // namespace xe::frame_activity

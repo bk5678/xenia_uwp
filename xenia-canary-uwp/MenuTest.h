@@ -50,6 +50,9 @@ class Session {
     uint16_t buttons = 0;
     uint32_t change = 0;
     unsigned step = 0;
+    uint8_t phase = 0;
+    int16_t look = 0;
+    uint8_t trigger = 0;
   };
 
   Pulse Read(uint32_t title, uint64_t now, bool manual, bool allow_step) {
@@ -58,6 +61,10 @@ class Session {
     if (!active()) return {};
     if (manual || title != kTitle || now - start_ >= kLifetimeMs) {
       return Stop();
+    }
+    if (sweep_) {
+      auto p = Sweep(now);
+      if (p.phase) return p;
     }
     if (held_ && now - pressed_ >= kPulseMs) {
       held_ = 0;
@@ -83,6 +90,22 @@ class Session {
             !std::filesystem::remove(file, ec)) {
           return Stop();
         }
+        // Optional one-shot solo performance test. Only accept the dedicated
+        // marker following the exact menu sequence and a loading interval.
+        // It cannot walk, select a menu, run a second time, or outlive the
+        // launch test. No input is stored. Manual input always cancels it.
+        constexpr std::string_view path = "SSDDAAA";
+        if (text[5] == 'T') {
+          if (!solo_ || seq_ != path.size() + 1 || now - pressed_ < 8000 ||
+              now - pressed_ > 120000 || now - start_ > kLifetimeMs - 25000) {
+            return Stop();
+          }
+          sweep_ = true;
+          pressed_ = now;
+          next_ = now + 16000;
+          return Sweep(now, seq_++);
+        }
+        if (seq_ > path.size() || text[5] != path[seq_ - 1]) solo_ = false;
         switch (text[5]) {
           case 'U': held_ = 0x0001; break;  // D-pad up
           case 'D': held_ = 0x0002; break;  // D-pad down
@@ -103,6 +126,38 @@ class Session {
   }
 
  private:
+  Pulse Sweep(uint64_t now, unsigned step = 0) {
+    const uint64_t t = now - pressed_;
+    // The same two full-stick pans with and without short trigger presses.
+    // Use real time so a slow frame never lengthens a test input.
+    uint8_t phase = 0;
+    int16_t look = 0;
+    uint8_t trigger = 0;
+    if (t < 1500) {
+      phase = 1;
+    } else if (t < 7500) {
+      phase = 2;
+      look = t < 4500 ? 29500 : -29500;
+    } else if (t < 8500) {
+      phase = 3;
+    } else if (t < 14500) {
+      phase = 4;
+      look = t < 11500 ? 29500 : -29500;
+      if (t < 11300 && ((t - 8500) % 350) < 160) trigger = 255;
+    } else if (t < 16000) {
+      phase = 5;
+    } else {
+      sweep_ = false;
+    }
+    if (phase != phase_ || look != look_ || trigger != trigger_) {
+      ++serial_;
+      phase_ = phase;
+      look_ = look;
+      trigger_ = trigger;
+    }
+    return {true, 0, serial_, step, phase, look, trigger};
+  }
+
   Pulse Stop() {
     held_ = 0;
     active_.store(false, std::memory_order_release);
@@ -111,6 +166,9 @@ class Session {
   std::mutex mutex_;
   std::atomic<bool> active_{false};
   bool seen_ = false;
+  bool solo_ = true, sweep_ = false;
+  uint8_t phase_ = 0, trigger_ = 0;
+  int16_t look_ = 0;
   std::filesystem::path root_;
   std::string prefix_;
   unsigned seq_ = 1;

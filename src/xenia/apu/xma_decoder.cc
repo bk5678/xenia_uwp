@@ -18,6 +18,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/mixer_audit.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/ring_buffer.h"
 #include "xenia/base/string_buffer.h"
@@ -56,6 +57,10 @@ extern "C" {
 DEFINE_bool(ffmpeg_verbose, false, "Verbose FFmpeg output (debug and above)",
             "APU");
 
+DEFINE_bool(waw_mix_audit, false,
+            "WaW only. Count vector load and store results on selected "
+            "render callbacks. No samples are logged. Restart to change.",
+            "APU");
 DEFINE_bool(waw_direct_xma, false,
             "WaW only. Decode synchronous XMA kicks on the requester with "
             "the new decoder. Preserves samples, masks and completion order.",
@@ -211,6 +216,9 @@ void XmaDecoder::BeginTitle(uint32_t title_id) {
     if (context) context->SetOutputChecks(title_id == 0x4156081C);
     supported = supported && context != nullptr;
   }
+  const bool audit = title_id == 0x4156081C && cvars::waw_mix_audit;
+  mixer_audit::Configure(audit);
+  if (audit) XELOGI("WaW render callback counters enabled");
   direct_dispatch_.Configure(title_id, cvars::waw_direct_xma, supported);
   ready_contexts_.Configure(title_id, supported, cvars::waw_direct_xma);
   if (ready_contexts_.active()) {

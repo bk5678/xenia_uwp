@@ -98,7 +98,8 @@ class SharedMemory {
     return page_epoch_.Unchanged(index.stamp());
   }
   void BeginStreamUploadFrame(bool enabled, bool geometry = false,
-                              bool footprints = false, bool locality = false) {
+                              bool footprints = false, bool locality = false,
+                              bool windows = false) {
     footprint_.Begin(enabled && footprints && stream_checks_ && geometry &&
                      memory_invalidation_callback_handle_ &&
                      page_size_log2_ == 12 &&
@@ -117,7 +118,10 @@ class SharedMemory {
     // by RequestRange, or in the permanently resident buffer.
     geometry_upload_.Begin(enabled && geometry && page_size_log2_ == 12 &&
                            host_gpu_memory_sparse_granularity_log2_ >= 16 &&
-                           memory_invalidation_callback_handle_);
+                           memory_invalidation_callback_handle_, windows);
+  }
+  GeometryUpload::WindowStats ConsumeGeometryWindows() {
+    return geometry_upload_.TakeWindows();
   }
   WriteLocality::Stats ConsumeWriteLocality() {
     auto lock = global_critical_region_.Acquire();

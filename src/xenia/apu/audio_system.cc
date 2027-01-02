@@ -11,6 +11,11 @@
 
 #include <cstring>
 #include <limits>
+#include <memory>
+
+#include "xenia/apu/audio_flow.h"
+#include "xenia/base/mixer_audit.h"
+#include "xenia/cpu/ppc/ppc_context.h"
 
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/audio_driver.h"
@@ -56,6 +61,40 @@ namespace apu {
 // threads may be suspended by the emulator while it holds the global
 // critical region, so they must still take that lock before submitting.
 static thread_local const void* callback_slot = nullptr;
+static thread_local std::unique_ptr<mixer_audit::Record> mix_record;
+
+static void ReportMix(mixer_audit::Record& record) {
+  for (unsigned q = 0; q < 2; ++q) {
+    const auto& b = record.counts[q];
+    XELOGI("WAW_VMX quiet={} samples={} sites={} touched={} visits={} "
+           "active={} physical={} source={} source_active={} stereo={} "
+           "start={} read_edge={} write_edge={} stores={} store_active={}",
+           q, b.samples, mixer_audit::next_site.load(std::memory_order_relaxed),
+           b.touched, b.visits, b.active, b.physical, b.source, b.source_active,
+           b.stereo, b.near_zero, b.read_edge, b.write_edge, b.stores,
+           b.stores_active);
+  }
+
+  // Index by translation sequence within this process. Do not log any
+  // guest addresses, instructions or sound data. Limit rows per window.
+  if (record.counts[0].samples >= 5 && record.counts[1].samples >= 5) {
+    unsigned rows = 0;
+    for (int pass = 0; pass < 2 && rows < 32; ++pass) {
+      for (unsigned i = 0; i < mixer_audit::kSites && rows < 32; ++i) {
+        const auto& t = record.totals[i];
+        const bool direct = t.direct[0] || t.direct[1];
+        if ((pass == 0) != direct || (!t.hits[0] && !t.hits[1])) continue;
+        if (!direct && (t.hits[0] + t.hits[1] < 240 ||
+                        bool(t.nonempty[0]) == bool(t.nonempty[1]))) continue;
+        XELOGI("WAW_VECTOR site={} op={} live={},{},{},{} quiet={},{},{},{}",
+               i, t.type, t.frames[0], t.hits[0], t.nonempty[0], t.direct[0],
+               t.frames[1], t.hits[1], t.nonempty[1], t.direct[1]);
+        ++rows;
+      }
+    }
+  }
+  record.ResetWindow();
+}
 
 AudioSystem::AudioSystem(cpu::Processor* processor)
     : memory_(processor->memory()),
@@ -261,10 +300,21 @@ void AudioSystem::WorkerThreadMain() {
 
       SCOPE_profile_cpu_i("apu", "xe::apu::AudioSystem->client_callback");
       uint64_t args[] = {client_callback_arg};
+      auto* context = worker_thread_->thread_state()->context();
+      if (mixer_audit::enabled.load(std::memory_order_acquire)) {
+        if (!mix_record) mix_record = std::make_unique<mixer_audit::Record>();
+        mixer_audit::callback = true;
+        context->mix_counters = mix_record->Begin();
+      }
       callback_slot = reserve_at_submit ? &client : nullptr;
       processor_->Execute(worker_thread_->thread_state(), client_callback, args,
                           xe::countof(args));
       callback_slot = nullptr;
+      if (mixer_audit::callback) {
+        context->mix_counters = nullptr;
+        mixer_audit::callback = false;
+        mix_record->End();
+      }
     }
   }
   priority(false);
@@ -392,6 +442,10 @@ void AudioSystem::SubmitFrame(size_t index, float* samples) {
     return;
   }
   auto& client = clients_[index];
+  if (mixer_audit::callback && mix_record->sampled && samples &&
+      mix_record->Observe(AudioFlow::Empty(samples, AudioDriver::kFrameSizeMax))) {
+    ReportMix(*mix_record);
+  }
   client.driver->SubmitFrame(samples);
   // A guest callback may have delegated the work. In that case the worker
   // can already be waiting on the old deadline. Schedule only one bounded

@@ -16,6 +16,7 @@
 #include <queue>
 
 #include "xenia/apu/xma_context.h"
+#include "xenia/apu/xma_progress.h"
 #include "xenia/base/bit_stream.h"
 #include "xenia/base/ring_buffer.h"
 #include "xenia/memory.h"
@@ -71,6 +72,7 @@ class XmaContextNew : public XmaContext {
   void Release() override;
 
  private:
+  xma_progress::Witness witness_{};
   std::atomic<bool> check_output_{false};
   bool DecodeLocked(bool direct);
   void ClearLocked(XMA_CONTEXT_DATA* data);

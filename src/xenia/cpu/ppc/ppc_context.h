@@ -429,6 +429,8 @@ typedef struct alignas(64) PPCContext_s {
   uint64_t reserved_val;
   ThreadState* thread_state;
   uint8_t* virtual_membase;
+  // Host only. Null outside an explicitly sampled audio callback.
+  void* mix_counters;
 
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) XE_RESTRICT const {

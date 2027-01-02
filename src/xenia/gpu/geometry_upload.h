@@ -30,7 +30,22 @@ class GeometryUpload {
   };
 
   // Begin and Reset are called on the command thread with the global lock.
-  void Begin(bool enabled) {
+  struct WindowStats {
+    uint32_t frames = 0, requests = 0, crossing = 0, missing = 0;
+    uint32_t stale = 0, cooling = 0, hits = 0, pages = 0;
+  };
+
+  WindowStats TakeWindows() {
+    auto result = windows_;
+    windows_ = {};
+    return result;
+  }
+
+  void Begin(bool enabled, bool extend = false) {
+    extend_ = enabled && extend;
+    if (extend_) ++windows_.frames;
+    budget_ = 128;
+
     if (enabled_ != enabled) {
       Reset();
       enabled_ = enabled;
@@ -46,8 +61,16 @@ class GeometryUpload {
   // The command thread records the pages actually requested by geometry,
   // including hits on grouped uploads. Never count prefetched bytes as demand.
   void Observe(uint32_t first, uint32_t last) {
-    if (!enabled_ || last < first || (last >> 6) >= kBlocks ||
-        last - first >= 16) return;
+    if (!enabled_ || last < first || (last >> 6) >= kBlocks) return;
+    if (last - first >= 16) {
+      // A long vertex descriptor can share a sector with the next draw.
+      // Its two edges are genuine demand. Never walk a large descriptor.
+      if (extend_) {
+        Record(first, first | 15u);
+        Record(last & ~15u, last);
+      }
+      return;
+    }
     if ((first >> 4) != (last >> 4)) {
       Record(first, first | 15u);
       first = last & ~15u;
@@ -155,6 +178,57 @@ class GeometryUpload {
   // already fully allocated on the GPU, and never cross an aligned 64 KiB
   // window. The caller verifies current physical access over the full span.
   Span Plan(Span request, uint64_t valid, uint64_t gpu_written) {
+    Span normal = Standard(request, valid, gpu_written);
+    if (!extend_ || normal != request || !budget_) return normal;
+
+    // A rotating buffer often needs a different partition of the same
+    // allocation every frame. Only recover neighbouring bytes inside a
+    // previously requested AND CPU-revoked part of that same 64 KiB sector.
+    // Never grow across a live page, GPU output or a protection boundary.
+    const uint32_t a = request.first, b = request.last;
+    ++windows_.requests;
+    if (a > b || (b >> 6) >= kBlocks || (a >> 4) != (b >> 4)) {
+      ++windows_.crossing;
+      return request;
+    }
+    History& h = history_[a >> 4];
+    const Fault& f = faults_[a >> 6];
+    if (h.frame != frame_ || !h.prior) {
+      ++windows_.missing;
+      return request;
+    }
+    if (frame_ - f.frame > 2) {
+      ++windows_.stale;
+      return request;
+    }
+    if (f.cooling || h.cooldown || (h.predicted && h.variable)) {
+      ++windows_.cooling;
+      return request;
+    }
+    const uint64_t previous = uint64_t(h.prior) << (a & 48u);
+    const uint64_t available = f.revoked & previous & ~(valid | gpu_written);
+    const uint64_t wanted = Mask(a, b);
+    if ((wanted & (valid | gpu_written)) || !(wanted & f.revoked))
+      return request;
+    // Only the extras need a prediction. Demand itself can move into a
+    // new page. Follow increasing addresses first for DMA index streams.
+    const uint64_t combined = available | wanted;
+    const uint32_t right = std::countr_one(combined >> (b & 63)) - 1;
+    const uint32_t left = std::countl_one(combined << (63 - (a & 63))) - 1;
+    const uint32_t limit = std::min(budget_, h.stable == h.prior ? 8u : 4u);
+    const uint32_t after = std::min(right, limit);
+    const uint32_t before = std::min(left, limit - after);
+    if (!before && !after) return request;
+    // Reserve a cap even when access checks later refuse or shorten a
+    // proposal. WAW_TRANSFER reports the actual committed copies.
+    budget_ -= before + after;
+    ++windows_.hits;
+    windows_.pages += before + after;
+    return {a - before, b + after};
+  }
+
+ private:
+  Span Standard(Span request, uint64_t valid, uint64_t gpu_written) {
     const uint32_t a = request.first;
     const uint32_t b = request.last;
     if (!enabled_ || b < a || b - a >= 8 || (a >> 4) != (b >> 4) ||
@@ -191,6 +265,7 @@ class GeometryUpload {
     return {a + 1 - before, b + after - 1};
   }
 
+ public:
   // Only the command thread commits a planned range. Never count demand
   // already seen in this frame as a successful prediction.
   void Commit(Span requested, Span installed) {
@@ -233,6 +308,9 @@ class GeometryUpload {
   std::array<History, kBlocks * 4> history_{};
   std::array<Fault, kBlocks> faults_{};
   uint32_t frame_ = 0;
+  uint32_t budget_ = 0;
+  WindowStats windows_{};
+  bool extend_ = false;
   bool enabled_ = false;
 };
 }  // namespace xe::gpu

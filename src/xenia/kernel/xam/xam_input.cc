@@ -182,6 +182,14 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
       if (input_state) {
         if (result == X_ERROR_DEVICE_NOT_CONNECTED) input_state.Zero();
         input_state->gamepad.buttons = pulse.buttons;
+        if (pulse.phase) {
+          input_state->gamepad.thumb_rx = pulse.look;
+          input_state->gamepad.right_trigger = pulse.trigger;
+          // Flag these separately from actual controller activity.
+          if (cvars::waw_frame_report) {
+            frame_activity::MarkTest(pulse.phase, pulse.trigger != 0);
+          }
+        }
         input_state->packet_number =
             uint32_t(input_state->packet_number) + pulse.change;
       }
