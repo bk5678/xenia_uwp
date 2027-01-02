@@ -106,6 +106,7 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
 
 void AudioSystem::BeginTitle(uint32_t title_id) {
   auto global_lock = global_critical_region_.Acquire();
+  check_mix_ = title_id == 0x4156081C;
   render_target_ = RenderQueue::Target(title_id, cvars::waw_audio_queue);
   // The worker may briefly raise its own priority on a measured shortage.
 }

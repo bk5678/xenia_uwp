@@ -37,6 +37,9 @@ X_STATUS XAudio2AudioSystem::CreateDriver(size_t index,
                                           AudioDriver** out_driver) {
   assert_not_null(out_driver);
   auto driver = std::make_unique<XAudio2AudioDriver>(semaphore);
+  if (check_mix_.load(std::memory_order_relaxed)) {
+    driver->EnableChecks();
+  }
   if (render_target_.load(std::memory_order_relaxed) &&
       cvars::waw_output_stereo) {
     driver->EnableStereo();

@@ -16,6 +16,7 @@
 
 #include "xenia/apu/audio_driver.h"
 #include "xenia/apu/render_queue.h"
+#include "xenia/apu/audio_flow.h"
 #include "xenia/apu/render_signal.h"
 #include "xenia/apu/xaudio2/xaudio2_api.h"
 #include "xenia/base/platform.h"
@@ -38,6 +39,7 @@ class XAudio2AudioDriver : public AudioDriver {
   ~XAudio2AudioDriver() override;
 
   // Selected only by the registered WaW game mixer before Initialize.
+  void EnableChecks() { check_mix_ = true; }
   void EnableStereo() { stereo_ = true; }
   bool Initialize() override;
   // Must not be called from COM STA threads as MTA XAudio2 will be used. It's
@@ -117,6 +119,8 @@ class XAudio2AudioDriver : public AudioDriver {
   uint32_t current_frame_ = 0;
   RenderQueue queue_;
   RenderSignal signal_;
+  AudioFlow incoming_;
+  bool check_mix_ = false;
   bool stereo_ = false;
   bool have_previous_ = false;
   uint32_t last_glitches_ = 0;

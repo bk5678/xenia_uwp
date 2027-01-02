@@ -23,6 +23,8 @@ class RenderSignal {
   struct Stats {
     uint32_t packets = 0, silent = 0, repeated = 0, invalid = 0;
     uint32_t over = 0, jumps = 0, edges = 0, active = 0;
+    double energy = 0, internal_delta = 0, edge_delta = 0;
+    uint32_t adjacent = 0, seams = 0;
   };
 
   static uint32_t AbsBits(float value) {
@@ -75,7 +77,16 @@ class RenderSignal {
       }
       if (Jump(data, previous + count - channels)) ++pending_.edges;
     }
+    if (previous) {
+      pending_.edge_delta += Difference(data, previous + count - channels);
+      ++pending_.seams;
+    }
     for (unsigned i = 0; i < count; i += channels) {
+      if (i) {
+        pending_.internal_delta += Difference(data + i, data + i - channels);
+        ++pending_.adjacent;
+      }
+      pending_.energy += data[i] * data[i] + data[i + 1] * data[i + 1];
       pending_.active += AbsBits(data[i]) > 0x37800000u ||
                          AbsBits(data[i + 1]) > 0x37800000u;
       if (i && Jump(data + i, data + i - channels)) ++pending_.jumps;
@@ -91,6 +102,11 @@ class RenderSignal {
     totals_.jumps += pending_.jumps;
     totals_.edges += pending_.edges;
     totals_.active += pending_.active;
+    totals_.energy += pending_.energy;
+    totals_.internal_delta += pending_.internal_delta;
+    totals_.edge_delta += pending_.edge_delta;
+    totals_.adjacent += pending_.adjacent;
+    totals_.seams += pending_.seams;
     pending_ = {};
   }
   void Discard() { pending_ = {}; }
@@ -101,6 +117,10 @@ class RenderSignal {
   }
 
  private:
+  static float Difference(const float* a, const float* b) {
+    const float l = a[0] - b[0], r = a[1] - b[1];
+    return l * l + r * r;
+  }
   static float Limit(float a) { return a < -1 ? -1 : a > 1 ? 1 : a; }
   static bool Quiet(const float* data, unsigned count) {
     for (unsigned i = 0; i < count; ++i) {

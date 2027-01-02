@@ -100,6 +100,7 @@ class AudioSystem {
   // under this lock. Lifecycle calls still use the global critical region.
   std::mutex render_mutex_;
   std::atomic<uint32_t> render_target_{0};
+  std::atomic<bool> check_mix_{false};
   void RetireClient(size_t index);
   void ConfigureRenderQueue(AudioDriver* driver);
   int FindFreeClient();

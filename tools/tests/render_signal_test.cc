@@ -1,4 +1,5 @@
 // Released under the BSD license. See LICENSE for details.
+#include "xenia/apu/audio_flow.h"
 #include "xenia/apu/render_signal.h"
 
 #include <array>
@@ -85,6 +86,44 @@ int main() {
   s.Observe(b.data(), p.data(), 6);
   s.Commit();
   assert(s.Take().jumps == 2);
+  // Failed submissions must not move boundaries or change run lengths.
+  Signal t;
+  b.fill(.05f);
+  p.fill(-.05f);
+  t.Prepare(b.data(), false);
+  t.Observe(b.data(), p.data(), 6);
+  t.Discard();
+  t.Prepare(b.data(), false);
+  t.Observe(b.data(), p.data(), 6);
+  t.Commit();
+  a = t.Take();
+  assert(a.seams == 1 && a.adjacent == 255 && a.internal_delta == 0);
+  assert(a.edge_delta > .019 && a.edge_delta < .021);
+  assert(a.energy > 1.27 && a.energy < 1.29);
+
+  using Flow = xe::apu::AudioFlow;
+  Flow run;
+  uint8_t raw[260] = {};
+  assert(Flow::Empty(raw + 1, 256));
+  for (unsigned i = 0; i < 257; ++i) {
+    raw[1 + i] = 1;
+    assert(Flow::Empty(raw + 1, i));
+    assert(!Flow::Empty(raw + 1, i + 1));
+    raw[1 + i] = 0;
+  }
+  for (int i = 0; i < 1024; ++i) run.Push(i % 15 >= 2);
+  auto r = run.Take();
+  assert(r.starts == 69 && r.zeros == 886 && r.after13 == 68);
+  assert(r.longest_quiet == 13 && r.longest_active == 2 && r.adjacent == 69);
+  for (int i = 1024; i < 2048; ++i) run.Push(i % 15 >= 2);
+  r = run.Take();
+  assert(r.starts == 68 && r.zeros == 888 && r.after13 == 68);
+  Flow cadence;
+  for (int i = 0; i < 1024; ++i) cadence.Push(i % 15 != 0 && i % 15 != 7);
+  r = cadence.Take();
+  assert(r.zeros == 887 && r.after6 == 68 && r.after7 == 68);
+  assert(r.longest_quiet == 7 && r.longest_active == 1 && !r.adjacent);
+  std::puts("PASS raw PCM tests, long runs, separated gaps, seam energy");
   std::puts("PASS six planes, stereo packing, silence, repeats, invalid input, "
             "peaks, polarity, channel isolation, packet continuity and retry");
 }

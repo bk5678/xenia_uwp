@@ -241,9 +241,12 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
     memcpy(output_frame, frame, frame_size_);
   }
 
-  const bool measure = queue_.active() && need_format_conversion_ &&
+  const bool measure = check_mix_ && need_format_conversion_ &&
                        frame_channels_ == RenderSignal::kChannels &&
                        channel_samples_ == RenderSignal::kFrames;
+  // Compare untouched bytes and the converted signal. No sample values
+  // leave the submitter. Do not advance run counts on a failed submission.
+  const bool all_zero = measure && AudioFlow::Empty(frame, frame_size_);
   const unsigned channels = stereo_ ? 2 : frame_channels_;
   if (measure || stereo_) {
     signal_.Prepare(output_frame, stereo_);
@@ -278,6 +281,7 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
   }
 
   if (measure || stereo_) {
+    if (measure) incoming_.Push(all_zero);
     signal_.Commit();
     have_previous_ = true;
   }
@@ -298,31 +302,46 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
              stats.avg_x100, stats.empty, stats.starved, stats.errors,
              stats.held, stats.max_gap_us, stats.elapsed_us, stats.max_late_us,
              stats.decisions, stats.unanswered, stats.rescues, stats.refills);
-      // These are three different stages. A full source queue can still
-      // contain clipped/silent samples or miss a device processing deadline.
-      if (measure && api_minor_version_ >= 8) {
-        api::XAUDIO2_PERFORMANCE_DATA perf{};
-        api::XAUDIO2_VOICE_STATE voice{};
-        float ratio = 0.0f;
-        objects_.api_2_8.audio->GetPerformanceData(&perf);
-        objects_.api_2_8.pcm_voice->GetState(&voice);
-        objects_.api_2_8.pcm_voice->GetFrequencyRatio(&ratio);
-        const auto s = signal_.Take();
-        const uint64_t played = voice.SamplesPlayed;
-        const uint32_t glitches = perf.glitches;
-        XELOGI("WAW_SIGNAL packets={} channels={} rate={} silent={} "
-               "repeated={} invalid={} over={} active={} jumps={} edges={} "
-               "played={} ratio={} glitches={} latency={} resamplers={} "
-               "matrices={} audio_cycles={} total_cycles={}",
-               s.packets, channels, frame_frequency_, s.silent, s.repeated,
-               s.invalid, s.over, s.active, s.jumps, s.edges,
-               played < last_played_ ? 0 : played - last_played_, ratio,
-               glitches - last_glitches_, uint32_t(perf.latency_samples),
-               uint32_t(perf.resamplers), uint32_t(perf.matrix_mixes),
-               uint64_t(perf.audio_cycles), uint64_t(perf.total_cycles));
-        last_played_ = played;
-        last_glitches_ = glitches;
-      }
+    }
+  }
+  // Same interval for both pacing modes, including startup.
+  if (measure && incoming_.units >= 1024) {
+    const auto f = incoming_.Take();
+    const auto s = signal_.Take();
+    XELOGI("WAW_MIX inputs={} zeros={} onsets={} ends={} quiet={} "
+           "loud={} adjacent={} after6={} after7={} after13={} queue={}",
+           f.units, f.zeros, f.starts, f.ends, f.longest_quiet,
+           f.longest_active, f.adjacent, f.after6, f.after7, f.after13,
+           int(queue_.active()));
+    // Normalize seam and within-packet changes by their observation counts.
+    // Volume alone cannot flag a quiet + discontinuous mix.
+    const double energy = s.energy / (2.0 * s.packets * RenderSignal::kFrames);
+    const double inside = s.internal_delta / (2.0 * s.adjacent);
+    const double seam = s.seams ? s.edge_delta / (2.0 * s.seams) : 0;
+    XELOGI("WAW_CONTINUITY level={:.8f} inside={:.8f} seam={:.8f} "
+           "relative={:.3f}", energy, inside, seam,
+           inside > 1.0e-12 ? seam / inside : 0);
+    if (api_minor_version_ >= 8) {
+      api::XAUDIO2_PERFORMANCE_DATA perf{};
+      api::XAUDIO2_VOICE_STATE voice{};
+      float ratio = 0.0f;
+      objects_.api_2_8.audio->GetPerformanceData(&perf);
+      objects_.api_2_8.pcm_voice->GetState(&voice);
+      objects_.api_2_8.pcm_voice->GetFrequencyRatio(&ratio);
+      const uint64_t played = voice.SamplesPlayed;
+      const uint32_t glitches = perf.glitches;
+      XELOGI("WAW_SIGNAL packets={} channels={} rate={} silent={} "
+             "repeated={} invalid={} over={} active={} jumps={} edges={} "
+             "played={} ratio={} glitches={} latency={} resamplers={} "
+             "matrices={} audio_cycles={} total_cycles={}",
+             s.packets, channels, frame_frequency_, s.silent, s.repeated,
+             s.invalid, s.over, s.active, s.jumps, s.edges,
+             played < last_played_ ? 0 : played - last_played_, ratio,
+             glitches - last_glitches_, uint32_t(perf.latency_samples),
+             uint32_t(perf.resamplers), uint32_t(perf.matrix_mixes),
+             uint64_t(perf.audio_cycles), uint64_t(perf.total_cycles));
+      last_played_ = played;
+      last_glitches_ = glitches;
     }
   }
 

@@ -8,6 +8,7 @@
 */
 
 #include "xenia/apu/xma_context_new.h"
+#include "xenia/apu/audio_flow.h"
 #include "xenia/apu/xma_helpers.h"
 
 #include <cstring>
@@ -355,9 +356,43 @@ void XmaContextNew::Consume(RingBuffer* XE_RESTRICT output_rb,
       ((kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo) -
       current_frame_remaining_subframes_;
 
-  output_rb->Write(
-      raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset),
-      subframes_to_write * kOutputBytesPerBlock);
+  const auto* samples =
+      raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset);
+  const auto bytes = subframes_to_write * kOutputBytesPerBlock;
+  if (check_output_.load(std::memory_order_relaxed) && subframes_to_write > 0) {
+    // Count only the part of each decoded frame actually handed off.
+    // Collect separate distributions for stereo streams and mono effects.
+    struct Batches {
+      AudioFlow mono, stereo;
+      uint32_t calls = 0, blocks = 0, wraps = 0, overruns = 0;
+      uint32_t min_size = 32, max_size = 0, starting = 0;
+    };
+    static thread_local Batches t;
+    ++t.calls;
+    const uint32_t size = data->output_buffer_block_count;
+    const auto offset = output_rb->write_offset();
+    t.wraps += offset + bytes >= size * kOutputBytesPerBlock;
+    t.starting += !offset;
+    t.overruns += bytes > output_rb->write_count();
+    if (size < t.min_size) t.min_size = size;
+    if (size > t.max_size) t.max_size = size;
+    auto& flow = data->is_stereo ? t.stereo : t.mono;
+    for (int i = 0; i < subframes_to_write; ++i) {
+      flow.Push(AudioFlow::Empty(samples + i * kOutputBytesPerBlock,
+                                 kOutputBytesPerBlock));
+    }
+    t.blocks += subframes_to_write;
+    if (t.blocks >= 8192) {
+      XELOGI("WAW_PCM blocks={} calls={} mono={} mono_zero={} stereo={} "
+             "stereo_zero={} min_size={} max_size={} wraps={} at_start={} "
+             "overruns={} longest_mono={} longest_stereo={}",
+             t.blocks, t.calls, t.mono.units, t.mono.zeros, t.stereo.units,
+             t.stereo.zeros, t.min_size, t.max_size, t.wraps, t.starting,
+             t.overruns, t.mono.longest_quiet, t.stereo.longest_quiet);
+      t = {};
+    }
+  }
+  output_rb->Write(samples, bytes);
 
   // Reserve extra blocks as headroom when unk_skip_decode is set.
   // Only apply when the frame is fully consumed to avoid double-counting.
@@ -615,7 +650,7 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data, bool direct) {
     struct Totals {
       uint32_t count = 0, stereo = 0, no_frame = 0, reopens = 0;
       uint32_t short_frame = 0, invalid = 0, over = 0, tested = 0;
-      uint32_t missing = 0;
+      uint32_t missing = 0, active = 0;
     };
     static thread_local Totals t;
     ++t.count;
@@ -635,6 +670,7 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data, bool direct) {
           std::memcpy(&bits, av_frame_->data[c] + i * sizeof(float), 4);
           bits &= 0x7FFFFFFFu;
           t.invalid += bits >= 0x7F800000u;
+          t.active += bits > 0x37800000u && bits < 0x7F800000u;
           t.over += bits > 0x3F800000u && bits < 0x7F800000u;
         }
         t.tested += kSamplesPerFrame;
@@ -642,9 +678,9 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data, bool direct) {
     }
     if (t.count == 4096) {
       XELOGI("WAW_XMA attempts={} stereo={} no_frame={} reopens={} "
-             "short={} missing={} tested={} invalid={} over={}",
+             "short={} missing={} tested={} invalid={} over={} active={}",
              t.count, t.stereo, t.no_frame, t.reopens, t.short_frame,
-             t.missing, t.tested, t.invalid, t.over);
+             t.missing, t.tested, t.invalid, t.over, t.active);
       t = {};
     }
   }
